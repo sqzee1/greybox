@@ -1,182 +1,186 @@
 # Greybox
 
-Modelador 3D feito só para **blockout**: montar mapas com blocos cinzas, rápido, com
-textura de grade de protótipo, controles no estilo do Roblox Studio e exportação para
-FBX, GLB, glTF, OBJ e RBXM.
+A 3D modeler built only for **blockouts**: put maps together quickly out of grey blocks,
+with a prototype grid texture, Roblox Studio-style controls and export to FBX, GLB,
+glTF, OBJ and RBXM.
 
-![Vista 3D](docs/3d.png)
-![Vista de planta](docs/planta.png)
+![3D view](docs/3d.png)
+![Floor plan view](docs/plan.png)
 
-## Rodar
+## Running
 
-Binários prontos em `dist/`:
-
-- Linux: `dist/greybox-linux-x86_64`
-- Windows 10/11: `dist/greybox-windows-x86_64.exe` (arquivo único, sem instalador)
-
-Compilar do código:
+Build it with Rust (stable). The result is a single executable with no installer:
+`target/release/greybox` on Linux and `greybox.exe` on Windows 10/11.
 
 ```sh
-cargo run --release                                   # Linux ou Windows
-cargo build --release --target x86_64-pc-windows-gnu  # .exe a partir do Linux (precisa do mingw-w64)
+cargo run --release                                   # Linux or Windows
+cargo build --release --target x86_64-pc-windows-gnu  # .exe from Linux (needs mingw-w64)
 ```
 
-Para aparecer no lançador de aplicativos do Linux:
+To show up in the Linux app launcher:
 
 ```sh
 install -m755 target/release/greybox ~/.local/bin/greybox
 rsvg-convert -w 256 -h 256 assets/greybox.svg -o ~/.local/share/icons/hicolor/256x256/apps/greybox.png
-# e um ~/.local/share/applications/greybox.desktop com Exec, Icon=greybox e StartupWMClass=greybox
+# plus a ~/.local/share/applications/greybox.desktop with Exec, Icon=greybox and StartupWMClass=greybox
 ```
 
-Precisa de OpenGL 3.3 ou mais novo. No Linux roda em Wayland e em X11.
+Requires OpenGL 3.3 or newer. On Linux it runs on both Wayland and X11.
 
-## Controles
+## Language
 
-Os atalhos abaixo são os de fábrica. Todos podem ser trocados em
-**Arquivo → Configurações e atalhos** (Ctrl+,): clique no atalho e pressione a nova
-tecla. Cada ação aceita dois atalhos, e os menus e dicas passam a mostrar o que você
-escolheu.
+The interface is in English by default. Brazilian Portuguese can be chosen in
+**File → Settings and Shortcuts → General → Language**.
 
-![Editor de atalhos](docs/atalhos.png)
+## Controls
 
-**Câmera (igual ao Roblox Studio)**
+The shortcuts below are the defaults. All of them can be changed in
+**File → Settings and Shortcuts** (Ctrl+,): click a shortcut and press the new key.
+Each action accepts two shortcuts, and the menus and tooltips then show whatever you
+picked.
 
-| Ação | Controle |
+![Shortcut editor](docs/shortcuts.png)
+
+**Camera (same as Roblox Studio)**
+
+| Action | Control |
 | --- | --- |
-| Olhar em volta | segurar o botão direito e mover |
-| Voar | W A S D, Q desce, E sobe (Shift = devagar) |
-| Zoom | roda do mouse |
-| Deslizar a vista | botão do meio |
-| Focar a seleção | F |
-| Alternar 3D / planta | V (ou os botões 3D · Planta · Frente · Lado) |
+| Look around | hold the right mouse button and move |
+| Fly | W A S D, Q down, E up (Shift = slow) |
+| Zoom | mouse wheel |
+| Pan the view | middle mouse button |
+| Focus the selection | F |
+| Toggle 3D / floor plan | V (or the 3D · Plan · Front · Side buttons) |
 
-**Ferramentas**
+**Tools**
 
-| Tecla | Ferramenta |
+| Key | Tool |
 | --- | --- |
-| 1 · 2 · 3 · 4 | Selecionar · Mover · Escala · Girar (Ctrl+1–4 também) |
-| 5 | Bloco: arraste um retângulo no chão, em cima de uma peça ou numa parede (aí ele nasce saindo dela) |
-| 6 | Parede: clique ponto a ponto; clique de novo no último ponto, botão direito ou Enter para terminar |
-| 7 | Sala: arraste um retângulo, saem as quatro paredes (piso e teto opcionais) |
-| 8 · 9 · 0 | Piso (arraste um retângulo) · Escada e Rampa (arraste na direção da subida) |
-| barra | Pilar (clique no chão) · Porta (clique numa parede) · Janela (clique em qualquer ponto de parede, piso ou teto) |
+| 1 · 2 · 3 · 4 | Select · Move · Scale · Rotate (Ctrl+1–4 also work) |
+| 5 | Block: drag a rectangle on the ground, on top of a part or on a wall (it then grows out of the wall) |
+| 6 | Wall: click point by point; click the last point again, right-click or press Enter to finish |
+| 7 | Room: drag a rectangle to get all four walls (floor and ceiling optional) |
+| 8 · 9 · 0 | Floor (drag a rectangle) · Stairs and Ramp (drag in the direction of the climb) |
+| toolbar | Pillar (click the ground) · Door (click a wall) · Window (click anywhere on a wall, floor or ceiling) |
 
-**Altura com o mouse:** enquanto desenha um bloco, sala, piso, escada, rampa ou parede,
-segure **Ctrl** e mova o mouse: a base fica travada e o mouse passa a puxar a altura.
-Soltou o Ctrl, volta a ajustar a base. A tecla pode ser trocada para Shift ou Alt nas
-configurações.
+**Height with the mouse:** while drawing a block, room, floor, stairs, ramp or wall,
+hold **Ctrl** and move the mouse: the base stays locked and the mouse pulls the height
+instead. Release Ctrl to go back to adjusting the base. The key can be changed to Shift
+or Alt in the settings.
 
-**Janelas:** a janela abre onde você clicar, na altura que quiser. Para todas ficarem na
-mesma altura, ligue "Peitoril fixo" na barra da ferramenta.
+**Windows:** a window opens wherever you click, at whatever height you like. To keep
+them all at the same height, turn on "Fixed sill" in the tool bar.
 
-**Edição**
+**Editing**
 
-| Ação | Atalho |
+| Action | Shortcut |
 | --- | --- |
-| Desfazer / refazer | Ctrl+Z / Ctrl+Y |
-| Copiar, recortar, colar, duplicar | Ctrl+C / X / V / D |
-| Girar 90° / tombar 90° | R / T |
-| Renomear | F2 ou duplo clique no explorador |
-| Agrupar em modelo / desagrupar | Ctrl+G / Ctrl+U |
-| Unir / separar / marcar como negativa | Ctrl+Shift+G / Ctrl+Shift+U / Ctrl+Shift+N |
-| Editar malha (vértices, arestas, faces) | M |
-| Entrar no modelo para editar uma peça | duplo clique no modelo, Esc para sair |
-| Excluir | Del |
-| Salvar / abrir / novo / exportar | Ctrl+S / Ctrl+O / Ctrl+N / Ctrl+E |
-| Salvar a seleção como preset | Ctrl+P |
-| Ajuda | F1 |
+| Undo / redo | Ctrl+Z / Ctrl+Y |
+| Copy, cut, paste, duplicate | Ctrl+C / X / V / D |
+| Rotate 90° / tilt 90° | R / T |
+| Rename | F2 or double-click in the explorer |
+| Group as model / ungroup | Ctrl+G / Ctrl+U |
+| Union / separate / mark as negative | Ctrl+Shift+G / Ctrl+Shift+U / Ctrl+Shift+N |
+| Edit mesh (vertices, edges, faces) | M |
+| Enter a model to edit one part | double-click the model, Esc to leave |
+| Delete | Del |
+| Save / open / new / export | Ctrl+S / Ctrl+O / Ctrl+N / Ctrl+E |
+| Save the selection as a preset | Ctrl+P |
+| Help | F1 |
 
-Arrastar uma peça com a ferramenta Selecionar faz ela deslizar sobre as outras
-superfícies: chão, topo de outras peças e também as laterais (passe o mouse na face da
-parede e a peça gruda nela). Com **Encostar** ligado na barra, a peça para rente às
-vizinhas em vez de atravessá-las; desligue para sobrepor peças de propósito.
-Arrastar no vazio faz seleção em caixa. Shift ou Ctrl+clique soma à seleção.
+Dragging a part with the Select tool slides it over other surfaces: the ground, the
+tops of other parts and their sides too (hover over a wall's face and the part sticks
+to it). With **Collide** turned on in the tool bar, the part stops flush against its
+neighbors instead of passing through them; turn it off to overlap parts on purpose.
+Dragging over empty space does a box selection. Shift or Ctrl+click adds to the
+selection.
 
-![Encostar na parede](docs/encostar.png)
+![Collide against a wall](docs/collide.png)
 
 ## Presets
 
-Presets são estruturas guardadas para colocar de novo com um clique.
+Presets are saved structures you can place again with one click.
 
-1. Selecione uma peça, várias peças ou um modelo e use **Salvar seleção como preset**
-   (aba Presets, botão direito na cena ou Ctrl+P).
-2. Na aba **Presets**, clique no preset. Uma prévia segue o mouse.
-3. Clique na cena para colocar. Ele encosta no chão, em cima de outras peças ou numa
-   parede. A tecla de girar (R) vira a prévia em 90°.
+1. Select a part, several parts or a model and use **Save selection as preset**
+   (Presets tab, right-click in the scene, or Ctrl+P).
+2. In the **Presets** tab, click the preset. A preview follows the mouse.
+3. Click in the scene to place it. It rests on the ground, on top of other parts or
+   against a wall. The rotate key (R) turns the preview by 90°.
 
-Cada preset pode variar sozinho a cada clique:
+Each preset can vary on its own with every click:
 
-- **Rotação sorteada:** até quantos graus para cada lado, por eixo; com "Passo" em 90 só
-  saem giros de 90°.
-- **Tamanho sorteado:** fator mínimo e máximo por eixo, ou a mesma proporção nos três.
-- **Cor sorteada:** variação de matiz, saturação e brilho.
+- **Random rotation:** up to how many degrees to each side, per axis; with "Step" set to
+  90, only 90° turns come out.
+- **Random size:** minimum and maximum factor per axis, or the same proportion on all
+  three.
+- **Random color:** hue, saturation and brightness variation.
 
-A prévia já mostra o sorteio que será colocado; "Sortear de novo" troca. Os presets
-ficam em `~/.config/greybox/presets.json` e valem para todos os projetos. O app já vem
-com alguns de exemplo (bloco azul 8×8, caixote, cobertura, pedra e árvore).
+The preview already shows the roll that will be placed; "Reroll" picks another one.
+Presets are stored in `~/.config/greybox/presets.json` (`%APPDATA%\greybox\presets.json`
+on Windows) and are shared by all projects. The app ships with a few examples (blue
+block 8×8, crate, cover, rock and tree).
 
 ![Presets](docs/presets.png)
 
-## Organização
+## Organizing
 
-No explorador dá para renomear, arrastar peças para dentro de pastas e modelos, ocultar
-(bolinha à direita da linha) e travar. A cor da peça fica no painel de propriedades.
-**Pasta** só organiza; **Modelo** se comporta como uma peça só, e com duplo clique você
-entra nele para mexer em uma peça específica.
+In the explorer you can rename items, drag parts into folders and models, hide them
+(the dot on the right of the row) and lock them. A part's color is in the properties
+panel. A **Folder** only organizes; a **Model** behaves like a single part, and
+double-clicking it lets you go inside to work on a specific part.
 
-## Unir e cortar
+## Union and cutting
 
-- **Unir** funde as peças selecionadas em uma malha só.
-- Marque uma peça como **negativa** e una com outra para cortar um buraco.
-- **Separar** devolve as peças originais.
-- **Porta** e **Janela** fazem esse corte direto na parede.
+- **Union** merges the selected parts into a single mesh.
+- Mark a part as **negative** and union it with another to cut a hole.
+- **Separate** gives back the original parts.
+- **Door** and **Window** make that cut straight into the wall.
 
-## Exportar
+## Exporting
 
-`Arquivo → Exportar` (Ctrl+E). Em FBX, GLB, glTF e OBJ a escala multiplica o tamanho:
-`1` mantém 1 stud = 1 unidade, `0,28` converte studs do Roblox para metros. O RBXM não
-tem escala: o mapa entra no Roblox 1 para 1, cada unidade do Greybox é 1 stud.
+`File → Export` (Ctrl+E). In FBX, GLB, glTF and OBJ the scale multiplies the size:
+`1` keeps 1 stud = 1 unit, `0.28` converts Roblox studs to meters. RBXM has no scale:
+the map goes into Roblox 1:1, and each Greybox unit is 1 stud.
 
-| Formato | O que sai |
+| Format | What comes out |
 | --- | --- |
-| FBX | binário 7.4, hierarquia, UVs, um material por cor |
-| GLB / glTF | glTF 2.0, hierarquia, UVs, um material por cor |
-| OBJ | geometria + arquivo `.mtl` |
-| RBXM | Model com Part e WedgePart, ancoradas, com nome, cor e pastas |
+| FBX | binary 7.4, hierarchy, UVs, one material per color |
+| GLB / glTF | glTF 2.0, hierarchy, UVs, one material per color |
+| OBJ | geometry + an `.mtl` file |
+| RBXM | a Model with anchored Parts and WedgeParts, with names, colors and folders |
 
-Limites do RBXM, porque o Roblox não aceita malha livre nesse formato:
+RBXM limitations, because Roblox does not accept free-form meshes in this format:
 
-- uniões saem como Model com as peças de origem (as negativas ficam vermelhas e
-  translúcidas, com "(negativa)" no nome), para refazer a união no Studio;
-- peças com a malha editada saem como um Part do tamanho da caixa que as envolve.
+- unions come out as a Model with the source parts (negative ones are red and
+  translucent, with "(negative)" in the name), so you can redo the union in Studio;
+- parts with an edited mesh come out as a Part the size of their bounding box.
 
-Também funciona sem abrir a janela:
+It also works without opening the window:
 
 ```sh
-greybox --export mapa.greybox mapa.fbx        # o formato vem da extensão
-greybox --export mapa.greybox mapa.glb 0.28   # terceiro argumento = escala (ignorada em .rbxm)
+greybox --export map.greybox map.fbx        # the format comes from the extension
+greybox --export map.greybox map.glb 0.28   # third argument = scale (ignored for .rbxm)
 ```
 
-## Temas
+## Themes
 
-Menu **Tema**: Grafite, Meia-noite, Carbono, Studio, Nord, Dracula, Gruvbox, Solarized,
-Claro e Papel. A escolha fica salva em `~/.config/greybox/config.json`
-(`%APPDATA%\greybox\config.json` no Windows).
+**Theme** menu: Graphite, Midnight, Carbon, Studio, Nord, Dracula, Gruvbox, Solarized,
+Light and Paper. The choice is saved in `~/.config/greybox/config.json`
+(`%APPDATA%\greybox\config.json` on Windows).
 
-## Desempenho
+## Performance
 
-- A janela só redesenha quando algo muda: parado, o uso de processador é zero.
-- Renderização em OpenGL com as peças agrupadas em poucos lotes; a grade é calculada
-  no shader, sem nenhuma textura carregada.
-- Desfazer guarda só o que mudou, então o histórico quase não ocupa memória.
+- The window only redraws when something changes: when idle, CPU usage is zero.
+- OpenGL rendering with the parts batched into a few draw calls; the grid is computed
+  in the shader, with no textures loaded.
+- Undo only stores what changed, so the history takes almost no memory.
 
-## Testes
+## Tests
 
 ```sh
 cargo test
 ```
 
-Cobre o corte/união de sólidos, os atalhos (padrões sem conflito, troca e gravação), o
-sorteio dos presets, a leitura do RBXM gerado com a biblioteca do Rojo (`rbx_binary`) e
-grava uma cena de exemplo em todos os formatos em `target/export_test/`.
+Covers solid cutting/union, the shortcuts (conflict-free defaults, rebinding and
+saving), preset randomization, reading the generated RBXM with Rojo's library
+(`rbx_binary`), and writes an example scene in every format to `target/export_test/`.

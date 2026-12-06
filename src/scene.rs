@@ -1,5 +1,5 @@
-//! Cena: árvore de pastas, modelos e peças. Os nós ficam em `Rc`, então um
-//! snapshot para desfazer custa só uma cópia de ponteiros.
+//! Scene: a tree of folders, models and parts. Nodes live in `Rc`, so an
+//! undo snapshot only costs a copy of pointers.
 
 use crate::mesh::{self, PolyMesh};
 use glam::{Mat3, Quat, Vec3};
@@ -28,7 +28,7 @@ impl Shape {
     }
 }
 
-/// Peças de origem de uma união, guardadas relativas ao centro dela.
+/// Source parts of a union, stored relative to its center.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Merged {
     pub sources: Vec<Tree>,
@@ -62,7 +62,7 @@ impl Part {
         [m.x_axis, m.y_axis, m.z_axis]
     }
 
-    /// Meia extensão da caixa alinhada ao mundo.
+    /// Half extent of the world-aligned box.
     pub fn half_extent(&self) -> Vec3 {
         let m = Mat3::from_quat(self.rot);
         let h = self.size * 0.5;
@@ -74,13 +74,13 @@ impl Part {
         (self.pos - e, self.pos + e)
     }
 
-    /// Interseção com um raio no espaço do mundo: (t, normal no mundo).
+    /// Intersection with a ray in world space: (t, world normal).
     pub fn ray(&self, o: Vec3, d: Vec3) -> Option<(f32, Vec3)> {
         let inv = self.rot.inverse();
         let lo = inv * (o - self.pos);
         let ld = inv * d;
         let h = self.size * 0.5;
-        // Teste de fatias contra a caixa local.
+        // Slab test against the local box.
         let mut tmin = f32::NEG_INFINITY;
         let mut tmax = f32::INFINITY;
         let mut n = Vec3::ZERO;
@@ -114,7 +114,7 @@ impl Part {
         }
         if let Shape::Block = self.shape {
             if tmin < 1e-5 {
-                return None; // câmera dentro da caixa
+                return None; // camera inside the box
             }
             return Some((tmin, self.rot * n));
         }
@@ -135,7 +135,7 @@ impl Part {
         best
     }
 
-    /// Índice da face atingida pelo raio (para o modo de edição de malha).
+    /// Index of the face hit by the ray (for mesh edit mode).
     pub fn ray_face(&self, o: Vec3, d: Vec3) -> Option<usize> {
         let inv = self.rot.inverse();
         let lo = inv * (o - self.pos);
@@ -157,8 +157,8 @@ impl Part {
         best.map(|b| b.1)
     }
 
-    /// Recalcula pos/size/malha a partir de vértices no espaço do mundo
-    /// (mantendo a topologia atual).
+    /// Recomputes pos/size/mesh from world-space vertices
+    /// (keeping the current topology).
     pub fn set_world_verts(&mut self, world: &[Vec3]) {
         let inv = self.rot.inverse();
         let local: Vec<Vec3> = world.iter().map(|w| inv * *w).collect();
@@ -176,8 +176,8 @@ impl Part {
         self.shape = Shape::Mesh(Rc::new(PolyMesh { verts: local.iter().map(|v| (*v - c) / s).collect(), faces }));
     }
 
-    /// Se a malha editada voltou a ser um bloco ou rampa perfeitos, usa a
-    /// forma primitiva (exporta melhor para o Roblox).
+    /// If the edited mesh is a perfect block or wedge again, switch back to the
+    /// primitive shape (it exports better to Roblox).
     pub fn simplify_shape(&mut self) {
         if let Shape::Mesh(m) = &self.shape {
             if self.merged.is_some() {
@@ -192,8 +192,8 @@ impl Part {
     }
 }
 
-/// Converte uma peça de origem (guardada relativa à união) para o espaço do
-/// mundo, acompanhando o que a união foi movida, girada ou redimensionada.
+/// Converts a source part (stored relative to the union) to world space,
+/// following however the union was moved, rotated or resized.
 pub fn place_source(sp: &mut Part, union: &Part, s: Vec3) {
     let m = Mat3::from_quat(sp.rot);
     sp.size *= Vec3::new((m.x_axis * s).length(), (m.y_axis * s).length(), (m.z_axis * s).length());
@@ -224,7 +224,7 @@ impl Node {
     }
 }
 
-/// Subárvore destacada da cena (arquivo salvo, área de transferência, fontes de união).
+/// A subtree detached from the scene (saved file, clipboard, union sources).
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Tree {
     pub name: String,
@@ -296,11 +296,11 @@ impl Scene {
     }
 
     pub fn node(&self, id: Id) -> &Node {
-        self.nodes[id as usize].as_deref().expect("nó inexistente")
+        self.nodes[id as usize].as_deref().expect("node does not exist")
     }
 
     pub fn node_mut(&mut self, id: Id) -> &mut Node {
-        Rc::make_mut(self.nodes[id as usize].as_mut().expect("nó inexistente"))
+        Rc::make_mut(self.nodes[id as usize].as_mut().expect("node does not exist"))
     }
 
     pub fn part(&self, id: Id) -> Option<&Part> {
@@ -377,7 +377,7 @@ impl Scene {
         self.drop_subtree(id);
     }
 
-    /// `anc` é o próprio `id` ou um ancestral dele.
+    /// `anc` is `id` itself or one of its ancestors.
     pub fn is_ancestor(&self, anc: Id, mut id: Id) -> bool {
         loop {
             if id == anc {
@@ -422,7 +422,7 @@ impl Scene {
         self.nodes.iter().flatten().filter(|n| matches!(n.kind, Kind::Part(_))).count()
     }
 
-    /// Verdadeiro se os dois snapshots compartilham exatamente os mesmos nós.
+    /// True if both snapshots share exactly the same nodes.
     pub fn same_as(&self, other: &Scene) -> bool {
         self.nodes.len() == other.nodes.len()
             && self.nodes.iter().zip(&other.nodes).all(|(a, b)| match (a, b) {
@@ -432,7 +432,7 @@ impl Scene {
             })
     }
 
-    /// Remove da lista os nós que têm um ancestral também na lista.
+    /// Removes from the list the nodes that have an ancestor also in the list.
     pub fn top_level(&self, ids: &[Id]) -> Vec<Id> {
         ids.iter()
             .copied()
@@ -444,7 +444,7 @@ impl Scene {
             .collect()
     }
 
-    /// Caixa alinhada ao mundo que envolve todas as peças dadas.
+    /// World-aligned box enclosing all the given parts.
     pub fn bounds(&self, parts: &[Id]) -> Option<(Vec3, Vec3)> {
         let mut lo = Vec3::splat(f32::INFINITY);
         let mut hi = Vec3::splat(f32::NEG_INFINITY);

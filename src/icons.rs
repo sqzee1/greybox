@@ -1,4 +1,4 @@
-//! Ícones vetoriais desenhados com o painter (sem imagens nem fontes extras).
+//! Vector icons drawn with the painter (no images or extra fonts).
 
 use eframe::egui::{self, pos2, Color32, Rect, Shape, Stroke};
 

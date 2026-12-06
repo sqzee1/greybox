@@ -1,4 +1,4 @@
-//! Ferramentas de layout: geram peças a partir de pontos desenhados na planta.
+//! Layout tools: generate parts from points drawn on the floor plan.
 
 use crate::scene::{Kind, Part, Shape, Tree, DEFAULT_COLOR};
 use glam::{Mat3, Quat, Vec3};
@@ -15,12 +15,12 @@ pub struct Params {
     pub win_w: f32,
     pub win_h: f32,
     pub win_sill: f32,
-    /// Janela sempre na altura do peitoril (senão ela segue o cursor).
+    /// Window always at sill height (otherwise it follows the cursor).
     pub win_fixed: bool,
     pub room_floor: bool,
     pub room_ceiling: bool,
     pub extend: bool,
-    /// Nível (altura Y) em que a planta é desenhada.
+    /// Level (Y height) at which the floor plan is drawn.
     pub base_y: f32,
     pub color: [u8; 3],
 }
@@ -61,13 +61,13 @@ fn boxed(name: &str, center: Vec3, size: Vec3, color: [u8; 3]) -> Tree {
 pub fn block(a: Vec3, b: Vec3, y: f32, p: &Params) -> Option<Tree> {
     let (lo, hi) = rect(a, b)?;
     let c = (lo + hi) * 0.5;
-    Some(boxed("Bloco", Vec3::new(c.x, y + p.height * 0.5, c.z), Vec3::new(hi.x - lo.x, p.height, hi.z - lo.z), p.color))
+    Some(boxed(tr!("Block", "Bloco"), Vec3::new(c.x, y + p.height * 0.5, c.z), Vec3::new(hi.x - lo.x, p.height, hi.z - lo.z), p.color))
 }
 
 pub fn floor(a: Vec3, b: Vec3, y: f32, p: &Params) -> Option<Tree> {
     let (lo, hi) = rect(a, b)?;
     let c = (lo + hi) * 0.5;
-    Some(boxed("Piso", Vec3::new(c.x, y + p.floor * 0.5, c.z), Vec3::new(hi.x - lo.x, p.floor, hi.z - lo.z), p.color))
+    Some(boxed(tr!("Floor", "Piso"), Vec3::new(c.x, y + p.floor * 0.5, c.z), Vec3::new(hi.x - lo.x, p.floor, hi.z - lo.z), p.color))
 }
 
 pub fn wall(a: Vec3, b: Vec3, y: f32, p: &Params) -> Option<Tree> {
@@ -83,7 +83,7 @@ pub fn wall(a: Vec3, b: Vec3, y: f32, p: &Params) -> Option<Tree> {
         p.color,
     );
     part.rot = Quat::from_rotation_y((-d.z).atan2(d.x));
-    Some(Tree::part("Parede", part))
+    Some(Tree::part(tr!("Wall", "Parede"), part))
 }
 
 pub fn room(a: Vec3, b: Vec3, y: f32, p: &Params) -> Option<Tree> {
@@ -95,22 +95,22 @@ pub fn room(a: Vec3, b: Vec3, y: f32, p: &Params) -> Option<Tree> {
     let c = (lo + hi) * 0.5;
     let cy = y + h * 0.5;
     let mut ch = vec![
-        boxed("Parede norte", Vec3::new(c.x, cy, lo.z + t * 0.5), Vec3::new(w, h, t), p.color),
-        boxed("Parede sul", Vec3::new(c.x, cy, hi.z - t * 0.5), Vec3::new(w, h, t), p.color),
-        boxed("Parede oeste", Vec3::new(lo.x + t * 0.5, cy, c.z), Vec3::new(t, h, d - 2.0 * t), p.color),
-        boxed("Parede leste", Vec3::new(hi.x - t * 0.5, cy, c.z), Vec3::new(t, h, d - 2.0 * t), p.color),
+        boxed(tr!("North wall", "Parede norte"), Vec3::new(c.x, cy, lo.z + t * 0.5), Vec3::new(w, h, t), p.color),
+        boxed(tr!("South wall", "Parede sul"), Vec3::new(c.x, cy, hi.z - t * 0.5), Vec3::new(w, h, t), p.color),
+        boxed(tr!("West wall", "Parede oeste"), Vec3::new(lo.x + t * 0.5, cy, c.z), Vec3::new(t, h, d - 2.0 * t), p.color),
+        boxed(tr!("East wall", "Parede leste"), Vec3::new(hi.x - t * 0.5, cy, c.z), Vec3::new(t, h, d - 2.0 * t), p.color),
     ];
     let inner = Vec3::new(w - 2.0 * t, p.floor, d - 2.0 * t);
     if p.room_floor {
-        ch.push(boxed("Piso", Vec3::new(c.x, y + p.floor * 0.5, c.z), inner, p.color));
+        ch.push(boxed(tr!("Floor", "Piso"), Vec3::new(c.x, y + p.floor * 0.5, c.z), inner, p.color));
     }
     if p.room_ceiling {
-        ch.push(boxed("Teto", Vec3::new(c.x, y + h - p.floor * 0.5, c.z), inner, p.color));
+        ch.push(boxed(tr!("Ceiling", "Teto"), Vec3::new(c.x, y + h - p.floor * 0.5, c.z), inner, p.color));
     }
-    Some(Tree::group("Sala", Kind::Model, ch))
+    Some(Tree::group(tr!("Room", "Sala"), Kind::Model, ch))
 }
 
-/// Direção dominante do arrasto: (eixo é X?, sinal, comprimento, largura).
+/// Dominant drag direction: (axis is X?, sign, length, width).
 fn run_dir(a: Vec3, b: Vec3) -> Option<(bool, f32, f32, f32)> {
     let d = b - a;
     let along_x = d.x.abs() >= d.z.abs();
@@ -133,9 +133,9 @@ pub fn stairs(a: Vec3, b: Vec3, y: f32, p: &Params) -> Option<Tree> {
         } else {
             (Vec3::new(c.x, y + h * 0.5, a.z + off), Vec3::new(width, h, tread))
         };
-        ch.push(boxed(&format!("Degrau {}", i + 1), pos, size, p.color));
+        ch.push(boxed(&trf!("Step {}", "Degrau {}", i + 1), pos, size, p.color));
     }
-    Some(Tree::group("Escada", Kind::Model, ch))
+    Some(Tree::group(tr!("Stairs", "Escada"), Kind::Model, ch))
 }
 
 pub fn ramp(a: Vec3, b: Vec3, y: f32, p: &Params) -> Option<Tree> {
@@ -156,14 +156,14 @@ pub fn ramp(a: Vec3, b: Vec3, y: f32, p: &Params) -> Option<Tree> {
         negative: false,
         merged: None,
     };
-    Some(Tree::part("Rampa", part))
+    Some(Tree::part(tr!("Ramp", "Rampa"), part))
 }
 
 pub fn pillar(pt: Vec3, y: f32, p: &Params) -> Tree {
-    boxed("Pilar", Vec3::new(pt.x, y + p.height * 0.5, pt.z), Vec3::new(p.pillar, p.height, p.pillar), p.color)
+    boxed(tr!("Pillar", "Pilar"), Vec3::new(pt.x, y + p.height * 0.5, pt.z), Vec3::new(p.pillar, p.height, p.pillar), p.color)
 }
 
-/// Face sobre a qual se desenha: ponto, dois eixos na face e a normal.
+/// Face being drawn on: a point, two axes on the face and the normal.
 #[derive(Clone, Copy)]
 pub struct Plane {
     pub o: Vec3,
@@ -183,7 +183,7 @@ impl Plane {
         Plane { o, u, v: n.cross(u), n }
     }
 
-    /// Ponto da face sob o raio, com as duas coordenadas passadas por `snap`.
+    /// Point on the face under the ray, with both coordinates passed through `snap`.
     pub fn point(&self, ro: Vec3, rd: Vec3, snap: impl Fn(f32) -> f32) -> Option<Vec3> {
         let den = rd.dot(self.n);
         if den.abs() < 1e-5 {
@@ -202,7 +202,7 @@ impl Plane {
     }
 }
 
-/// Bloco desenhado sobre uma face qualquer (parede, teto, rampa), saindo dela.
+/// Block drawn on any face (wall, ceiling, ramp), extruding out of it.
 pub fn block_on(pl: &Plane, a: Vec3, b: Vec3, p: &Params) -> Option<Tree> {
     let d = b - a;
     let (du, dv) = (d.dot(pl.u).abs(), d.dot(pl.v).abs());
@@ -211,7 +211,7 @@ pub fn block_on(pl: &Plane, a: Vec3, b: Vec3, p: &Params) -> Option<Tree> {
     }
     let center = (a + b) * 0.5 + pl.n * (p.height * 0.5);
     let part = if pl.axis_aligned() {
-        // Face alinhada aos eixos: bloco sem rotação, com o tamanho já nos eixos do mundo.
+        // Axis-aligned face: unrotated block, with the size already in world axes.
         let size = pl.u.abs() * du + pl.v.abs() * dv + pl.n.abs() * p.height;
         Part::block(center, size, p.color)
     } else {
@@ -219,16 +219,16 @@ pub fn block_on(pl: &Plane, a: Vec3, b: Vec3, p: &Params) -> Option<Tree> {
         part.rot = Quat::from_mat3(&Mat3::from_cols(pl.u, pl.v, pl.n)).normalize();
         part
     };
-    Some(Tree::part("Bloco", part))
+    Some(Tree::part(tr!("Block", "Bloco"), part))
 }
 
-/// Peça negativa para abrir uma porta ou janela na face clicada.
-/// `sill`: None = porta (encostada na base da parede); Some(None) = janela
-/// livre, centrada no cursor; Some(Some(h)) = janela com peitoril fixo.
+/// Negative part that cuts a door or window into the clicked face.
+/// `sill`: None = door (resting on the bottom of the wall); Some(None) = free
+/// window, centered on the cursor; Some(Some(h)) = window with a fixed sill.
 pub fn opening(target: &Part, point: Vec3, normal: Vec3, w: f32, h: f32, sill: Option<Option<f32>>, snap: f32) -> Option<Part> {
     let wall = normal.y.abs() < 0.7;
     if !wall && !matches!(sill, Some(None)) {
-        // Porta e peitoril fixo só fazem sentido em paredes.
+        // Doors and a fixed sill only make sense on walls.
         return None;
     }
     let n = if wall { Vec3::new(normal.x, 0.0, normal.z).normalize_or_zero() } else { Vec3::new(0.0, normal.y.signum(), 0.0) };
@@ -239,7 +239,7 @@ pub fn opening(target: &Part, point: Vec3, normal: Vec3, w: f32, h: f32, sill: O
     let axes = target.axes();
     let thick: f32 = (0..3).map(|i| axes[i].dot(n).abs() * target.size[i]).sum();
     let edge = |x: f32| if snap > 0.0 { (x / snap).round() * snap } else { x };
-    // Na horizontal e na vertical, a borda da abertura cai na grade.
+    // Horizontally and vertically, the edge of the opening lands on the grid.
     let cu = edge(point.dot(pl.u) - w * 0.5) + w * 0.5;
     let bottom = target.aabb().0.y;
     let (cv, height) = match sill {
@@ -259,7 +259,7 @@ pub fn opening(target: &Part, point: Vec3, normal: Vec3, w: f32, h: f32, sill: O
     })
 }
 
-/// Cena de exemplo para mostrar as ferramentas.
+/// Example scene to show off the tools.
 pub fn demo() -> Vec<Tree> {
     let p = Params::default();
     let v = |x: f32, z: f32| Vec3::new(x, 0.0, z);
@@ -269,17 +269,17 @@ pub fn demo() -> Vec<Tree> {
     };
     let mut out = Vec::new();
     let mut base = floor(v(-40.0, -32.0), v(40.0, 32.0), -1.0, &p).unwrap();
-    base.name = "Chão".into();
+    base.name = tr!("Ground", "Chão").into();
     out.push(tint(base, [120, 122, 126]));
 
     out.push(room(v(-32.0, -24.0), v(-8.0, 0.0), 0.0, &p).unwrap());
     let mut hall = room(v(-8.0, -24.0), v(20.0, -8.0), 0.0, &p).unwrap();
-    hall.name = "Corredor".into();
+    hall.name = tr!("Hallway", "Corredor").into();
     out.push(hall);
 
     let high = Params { height: 6.0, ..p.clone() };
     let mut plat = block(v(8.0, 4.0), v(32.0, 24.0), 0.0, &high).unwrap();
-    plat.name = "Plataforma".into();
+    plat.name = tr!("Platform", "Plataforma").into();
     out.push(tint(plat, [108, 142, 191]));
     out.push(tint(stairs(v(-4.0, 10.0), v(8.0, 18.0), 0.0, &high).unwrap(), [224, 152, 72]));
     out.push(tint(ramp(v(14.0, -8.0), v(24.0, 4.0), 0.0, &high).unwrap(), [224, 152, 72]));
@@ -289,12 +289,12 @@ pub fn demo() -> Vec<Tree> {
     for (x, z) in [(-22.0, 10.0), (-14.0, 18.0), (-26.0, 22.0)] {
         covers.push(tint(block(v(x, z), v(x + 4.0, z + 2.0), 0.0, &cover).unwrap(), [122, 176, 122]));
     }
-    out.push(Tree::group("Coberturas", Kind::Folder, covers));
+    out.push(Tree::group(tr!("Cover", "Coberturas"), Kind::Folder, covers));
 
     let mut pillars = Vec::new();
     for x in [12.0, 20.0, 28.0] {
         pillars.push(pillar(v(x, 28.0), 0.0, &p));
     }
-    out.push(Tree::group("Pilares", Kind::Folder, pillars));
+    out.push(Tree::group(tr!("Pillars", "Pilares"), Kind::Folder, pillars));
     out
 }

@@ -1,4 +1,4 @@
-//! Exportação para FBX, glTF/GLB, OBJ e RBXM.
+//! Export to FBX, glTF/GLB, OBJ and RBXM.
 
 mod fbx;
 mod gltf;
@@ -34,7 +34,7 @@ impl Format {
     pub fn label(self) -> &'static str {
         match self {
             Format::Fbx => "FBX (Unreal, Unity, Blender)",
-            Format::Glb => "GLB (glTF binário)",
+            Format::Glb => tr!("GLB (binary glTF)", "GLB (glTF binário)"),
             Format::Gltf => "glTF (+ .bin)",
             Format::Obj => "OBJ (+ .mtl)",
             Format::Rbxm => "RBXM (Roblox Studio)",
@@ -46,14 +46,14 @@ impl Format {
     }
 }
 
-/// Malha de uma peça pronta para exportar (vértices locais já na escala final).
+/// A part's mesh ready for export (local vertices already at the final scale).
 pub struct ExMesh {
     pub pos: Vec3,
     pub rot: Quat,
     pub color: [u8; 3],
     pub verts: Vec<Vec3>,
     pub faces: Vec<Vec<u32>>,
-    /// Fator para UV: 1 unidade de UV = 1 stud.
+    /// UV factor: 1 UV unit = 1 stud.
     uv_k: f32,
 }
 
@@ -73,7 +73,7 @@ impl ExMesh {
         }
     }
 
-    /// Mesma projeção de grade usada na viewport.
+    /// Same grid projection used in the viewport.
     pub fn uv(&self, n: Vec3, p: Vec3) -> Vec2 {
         let u = if n.y.abs() > 0.999 { Vec3::X } else { Vec3::Y.cross(n).normalize() };
         let v = n.cross(u);
@@ -129,7 +129,7 @@ fn collect(trees: &[Tree], scale: f32, out: &mut Vec<ExNode>) {
     }
 }
 
-/// Lista as cores distintas (um material por cor).
+/// Lists the distinct colors (one material per color).
 fn materials(nodes: &[ExNode], out: &mut Vec<[u8; 3]>) {
     for n in nodes {
         match &n.kind {
@@ -166,23 +166,23 @@ fn count(nodes: &[ExNode]) -> (usize, usize) {
     (parts, tris)
 }
 
-/// Exporta as árvores dadas. Retorna um resumo para mostrar ao usuário.
+/// Exports the given trees. Returns a summary to show the user.
 pub fn export(trees: &[Tree], path: &Path, fmt: Format, scale: f32) -> Result<String, String> {
-    let io = |e: std::io::Error| format!("Não foi possível gravar o arquivo: {e}");
+    let io = |e: std::io::Error| trf!("Could not write the file: {e}", "Não foi possível gravar o arquivo: {e}");
     if fmt == Format::Rbxm {
-        // No Roblox a unidade é o stud: o mapa sai sempre 1 para 1, sem escala.
+        // In Roblox the unit is the stud: the map always comes out 1:1, unscaled.
         let _ = scale;
         let (bytes, stats) = rbxm::write(trees, 1.0);
         if stats.instances == 0 {
-            return Err("Não há peças visíveis para exportar.".into());
+            return Err(tr!("There are no visible parts to export.", "Não há peças visíveis para exportar.").into());
         }
         std::fs::write(path, bytes).map_err(io)?;
-        let mut msg = format!("{} instâncias exportadas", stats.instances);
+        let mut msg = trf!("{} instances exported", "{} instâncias exportadas", stats.instances);
         if stats.approx > 0 {
-            msg += &format!(" · {} malha(s) editada(s) viraram blocos aproximados", stats.approx);
+            msg += &trf!(" · {} edited mesh(es) became approximate blocks", " · {} malha(s) editada(s) viraram blocos aproximados", stats.approx);
         }
         if stats.unions > 0 {
-            msg += &format!(" · {} união(ões) exportadas como modelo com as peças de origem", stats.unions);
+            msg += &trf!(" · {} union(s) exported as a model with the source parts", " · {} união(ões) exportadas como modelo com as peças de origem", stats.unions);
         }
         return Ok(msg);
     }
@@ -190,7 +190,7 @@ pub fn export(trees: &[Tree], path: &Path, fmt: Format, scale: f32) -> Result<St
     collect(trees, scale, &mut nodes);
     let (parts, tris) = count(&nodes);
     if parts == 0 {
-        return Err("Não há peças visíveis para exportar.".into());
+        return Err(tr!("There are no visible parts to export.", "Não há peças visíveis para exportar.").into());
     }
     match fmt {
         Format::Obj => obj::write(&nodes, path).map_err(io)?,
@@ -199,7 +199,7 @@ pub fn export(trees: &[Tree], path: &Path, fmt: Format, scale: f32) -> Result<St
         Format::Fbx => std::fs::write(path, fbx::write(&nodes)).map_err(io)?,
         Format::Rbxm => unreachable!(),
     }
-    Ok(format!("{parts} peças · {tris} triângulos"))
+    Ok(trf!("{parts} parts · {tris} triangles", "{parts} peças · {tris} triângulos"))
 }
 
 #[cfg(test)]
@@ -217,7 +217,7 @@ mod tests {
     fn rbxm_roundtrip() {
         let trees = layout::demo();
         let bytes = rbxm_bytes(&trees);
-        let dom = rbx_binary::from_reader(bytes.as_slice()).expect("rbxm inválido");
+        let dom = rbx_binary::from_reader(bytes.as_slice()).expect("invalid rbxm");
         let root = dom.get_by_ref(dom.root().children()[0]).unwrap();
         assert_eq!(root.class.as_str(), "Model");
         assert_eq!(root.name, "Greybox");
@@ -241,41 +241,41 @@ mod tests {
         }
         assert_eq!(parts + wedges, expected);
         assert_eq!(wedges, 1);
-        assert_eq!(models, 1 + 3); // raiz + Sala + Corredor + Escada
+        assert_eq!(models, 1 + 3); // root + Room + Hallway + Stairs
         assert_eq!(folders, 2);
 
-        // A plataforma azul: posição, tamanho e cor devem bater.
-        let plat = dom.descendants().find(|i| i.name == "Plataforma").unwrap();
+        // The blue platform: position, size and color must match.
+        let plat = dom.descendants().find(|i| i.name == "Platform").unwrap();
         let get = |name: &str| plat.properties.iter().find(|(k, _)| k.as_str() == name).map(|(_, v)| v.clone());
         match get("CFrame") {
             Some(Variant::CFrame(cf)) => {
                 assert_eq!((cf.position.x, cf.position.y, cf.position.z), (20.0, 3.0, 14.0));
                 assert_eq!(cf.orientation.x.x, 1.0);
             }
-            other => panic!("CFrame ausente: {other:?}"),
+            other => panic!("missing CFrame: {other:?}"),
         }
         match get("Size") {
             Some(Variant::Vector3(s)) => assert_eq!((s.x, s.y, s.z), (24.0, 6.0, 20.0)),
-            other => panic!("Size ausente: {other:?}"),
+            other => panic!("missing Size: {other:?}"),
         }
         match get("Color") {
             Some(Variant::Color3uint8(c)) => assert_eq!((c.r, c.g, c.b), (108, 142, 191)),
-            other => panic!("Color ausente: {other:?}"),
+            other => panic!("missing Color: {other:?}"),
         }
         assert!(matches!(get("Anchored"), Some(Variant::Bool(true))));
 
-        // A rampa é girada: a matriz de rotação precisa sobreviver à viagem.
+        // The ramp is rotated: the rotation matrix must survive the round trip.
         let ramp = dom.descendants().find(|i| i.class.as_str() == "WedgePart").unwrap();
         match ramp.properties.iter().find(|(k, _)| k.as_str() == "CFrame").map(|(_, v)| v.clone()) {
             Some(Variant::CFrame(cf)) => {
-                // Rampa do exemplo sobe na direção +Z (rotação identidade).
+                // The example ramp rises toward +Z (identity rotation).
                 assert!((cf.orientation.z.z - 1.0).abs() < 1e-5, "{:?}", cf.orientation);
             }
-            other => panic!("CFrame ausente: {other:?}"),
+            other => panic!("missing CFrame: {other:?}"),
         }
     }
 
-    /// O RBXM sai sempre 1 para 1 em studs, qualquer que seja a escala pedida.
+    /// RBXM always comes out 1:1 in studs, whatever scale is requested.
     #[test]
     fn rbxm_ignores_scale() {
         let dir = std::env::temp_dir().join(format!("greybox_rbxm_{}", std::process::id()));
@@ -285,26 +285,26 @@ mod tests {
         export(&trees, &a, Format::Rbxm, 1.0).unwrap();
         export(&trees, &b, Format::Rbxm, 0.28).unwrap();
         let (a, b) = (std::fs::read(a).unwrap(), std::fs::read(b).unwrap());
-        assert!(a == b, "a escala alterou o RBXM");
+        assert!(a == b, "the scale changed the RBXM");
         assert!(a == rbxm_bytes(&trees));
         let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
     fn rbxm_many_parts_compress() {
-        // Muitas peças iguais exercitam o compressor LZ4 com repetições longas.
+        // Many identical parts exercise the LZ4 compressor with long repeats.
         let p = layout::Params::default();
         let mut trees = Vec::new();
         for i in 0..500 {
             trees.push(layout::pillar(glam::Vec3::new(i as f32 * 3.0, 0.0, (i % 7) as f32), 0.0, &p));
         }
         let bytes = rbxm_bytes(&trees);
-        let dom = rbx_binary::from_reader(bytes.as_slice()).expect("rbxm inválido");
+        let dom = rbx_binary::from_reader(bytes.as_slice()).expect("invalid rbxm");
         assert_eq!(dom.descendants().filter(|i| i.class.as_str() == "Part").count(), 500);
         let last = dom.descendants().filter(|i| i.class.as_str() == "Part").last().unwrap();
         match last.properties.iter().find(|(k, _)| k.as_str() == "CFrame").map(|(_, v)| v.clone()) {
             Some(Variant::CFrame(cf)) => assert_eq!(cf.position.x, 499.0 * 3.0),
-            other => panic!("CFrame ausente: {other:?}"),
+            other => panic!("missing CFrame: {other:?}"),
         }
     }
 }
@@ -317,21 +317,21 @@ mod file_tests {
     use glam::{Quat, Vec3};
     use std::rc::Rc;
 
-    /// Cena com peças giradas, rampa, união com corte e pastas aninhadas.
+    /// Scene with rotated parts, a ramp, a union with a cut and nested folders.
     fn rich_scene() -> Vec<Tree> {
         let p = layout::Params::default();
         let mut trees = layout::demo();
         trees.push(layout::wall(Vec3::new(30.0, 0.0, -30.0), Vec3::new(38.0, 0.0, -22.0), 0.0, &p).unwrap());
         let mut tilted = Part::block(Vec3::new(-36.0, 9.0, 28.0), Vec3::new(2.0, 6.0, 4.0), [196, 84, 84]);
         tilted.rot = Quat::from_rotation_y(0.7) * Quat::from_rotation_x(0.5) * Quat::from_rotation_z(-0.3);
-        trees.push(Tree::part("Inclinado", tilted));
+        trees.push(Tree::part("Tilted", tilted));
 
-        // Parede com porta recortada (união com peça negativa).
+        // Wall with a door cut out (union with a negative part).
         let wall = Part::block(Vec3::new(0.0, 6.0, 30.0), Vec3::new(20.0, 12.0, 1.0), [163, 162, 165]);
         let door = layout::opening(&wall, Vec3::new(2.0, 3.0, 30.5), Vec3::Z, 5.0, 8.0, None, 1.0).unwrap();
         let polys = csg::subtract(csg::part_polys(&wall), csg::part_polys(&door));
         let (c, size, mesh) = csg::to_mesh(&polys).unwrap();
-        let mut sources = vec![Tree::part("Parede", wall), Tree::part("Porta", door)];
+        let mut sources = vec![Tree::part("Wall", wall), Tree::part("Door", door)];
         for s in &mut sources {
             s.each_part_mut(&mut |p| p.pos -= c);
         }
@@ -344,7 +344,7 @@ mod file_tests {
             negative: false,
             merged: Some(Rc::new(crate::scene::Merged { sources, size0: size })),
         };
-        trees.push(Tree::group("Fachada", Kind::Folder, vec![Tree::part("Parede com porta", merged)]));
+        trees.push(Tree::group("Facade", Kind::Folder, vec![Tree::part("Wall with door", merged)]));
         trees
     }
 
@@ -367,13 +367,13 @@ mod file_tests {
         }
         std::fs::write(dir.join("expected.txt"), format!("{n} {} {} {} {} {} {}\n", lo.x, lo.y, lo.z, hi.x, hi.y, hi.z)).unwrap();
         for fmt in Format::ALL {
-            let path = dir.join(format!("cena.{}", fmt.ext()));
+            let path = dir.join(format!("scene.{}", fmt.ext()));
             let msg = export(&trees, &path, fmt, 1.0).unwrap();
             println!("{}: {msg}", fmt.ext());
             assert!(std::fs::metadata(&path).unwrap().len() > 500);
         }
         std::fs::write(
-            dir.join("cena.greybox"),
+            dir.join("scene.greybox"),
             format!("{{\"greybox\":1,\"root\":{}}}", serde_json::to_string(&trees).unwrap()),
         )
         .unwrap();

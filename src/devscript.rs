@@ -1,9 +1,9 @@
-//! Roteiro de entrada para testes automatizados (variável GREYBOX_SCRIPT).
+//! Input script for automated tests (GREYBOX_SCRIPT variable).
 //!
-//! Cada linha é um passo: `move x y`, `down`, `up`, `click x y [right|middle]`,
-//! `dclick x y`, `drag x1 y1 x2 y2 [right|middle]`, `key Nome [ctrl] [shift] [alt]`,
-//! `mods [ctrl] [shift] [alt]`, `scroll dy`, `text abc`, `shot arquivo.ppm`,
-//! `wait quadros`, `sleep ms` e `quit`.
+//! Each line is one step: `move x y`, `down`, `up`, `click x y [right|middle]`,
+//! `dclick x y`, `drag x1 y1 x2 y2 [right|middle]`, `key Name [ctrl] [shift] [alt]`,
+//! `mods [ctrl] [shift] [alt]`, `scroll dy`, `text abc`, `shot file.ppm`,
+//! `wait frames`, `sleep ms`, `copy`, `cut`, `paste` and `quit`.
 
 use eframe::egui::{self, pos2, Event, Modifiers, PointerButton, Pos2};
 use std::collections::VecDeque;
@@ -93,7 +93,7 @@ impl Script {
                         steps.push_back(Step::Key(k, false));
                         steps.push_back(Step::Mods(Modifiers::NONE));
                     } else {
-                        eprintln!("roteiro: tecla desconhecida em '{line}'");
+                        eprintln!("script: unknown key in '{line}'");
                     }
                 }
                 "mods" => steps.push_back(Step::Mods(mods_from(&w[1..]))),
@@ -116,7 +116,7 @@ impl Script {
         Some(Script { steps, shots: VecDeque::new(), mods: Modifiers::NONE, pos: Pos2::ZERO, wait: 6, want_shot: false, quit: false })
     }
 
-    /// Injeta o próximo passo na entrada bruta do quadro.
+    /// Injects the next step into the frame's raw input.
     pub fn feed(&mut self, raw: &mut egui::RawInput) {
         raw.modifiers = self.mods;
         if self.wait > 0 {

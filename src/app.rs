@@ -1,4 +1,4 @@
-//! Estado do aplicativo e ações de edição.
+//! Application state and editing actions.
 
 use crate::camera::{Camera, View};
 use crate::config::Config;
@@ -31,7 +31,7 @@ pub enum Tool {
     Pillar,
     Door,
     Window,
-    /// Carimba o preset escolhido onde se clica.
+    /// Places the chosen preset where the user clicks.
     Stamp,
 }
 
@@ -42,20 +42,47 @@ impl Tool {
 
     pub fn hint(self) -> &'static str {
         match self {
-            Tool::Select => "Clique para selecionar · arraste uma peça para movê-la sobre as superfícies · arraste no vazio para seleção em caixa · duplo clique entra no modelo",
-            Tool::Move => "Arraste as setas para mover no eixo · Shift/Ctrl+clique soma à seleção",
-            Tool::Scale => "Arraste as esferas para redimensionar · Ctrl redimensiona dos dois lados",
-            Tool::Rotate => "Arraste os anéis para girar em torno do eixo",
-            Tool::Block => "Arraste um retângulo no chão, em cima de uma peça ou numa parede · segure {tecla} e mova para puxar a altura",
-            Tool::Wall => "Clique para iniciar e a cada canto da parede · Shift trava em 45° · Enter, Esc, botão direito ou clicar de novo no último ponto termina",
-            Tool::Room => "Arraste um retângulo para criar uma sala com quatro paredes · segure {tecla} e mova para puxar a altura",
-            Tool::Floor => "Arraste um retângulo para criar um piso · segure {tecla} e mova para puxar a espessura",
-            Tool::Stairs => "Arraste na direção da subida para criar uma escada · segure {tecla} e mova para puxar a altura",
-            Tool::Ramp => "Arraste na direção da subida para criar uma rampa · segure {tecla} e mova para puxar a altura",
-            Tool::Pillar => "Clique para colocar um pilar",
-            Tool::Door => "Clique na face de uma parede para abrir uma porta",
-            Tool::Window => "Clique em qualquer ponto de uma parede, piso ou teto para abrir uma janela ali",
-            Tool::Stamp => "Clique para colocar o preset · gire com a tecla de girar · cada clique sorteia de novo as variações",
+            Tool::Select => tr!(
+                "Click to select · drag a part to move it over surfaces · drag on empty space for box selection · double-click enters the model",
+                "Clique para selecionar · arraste uma peça para movê-la sobre as superfícies · arraste no vazio para seleção em caixa · duplo clique entra no modelo",
+            ),
+            Tool::Move => tr!("Drag the arrows to move along an axis · Shift/Ctrl+click adds to the selection", "Arraste as setas para mover no eixo · Shift/Ctrl+clique soma à seleção"),
+            Tool::Scale => tr!("Drag the spheres to resize · Ctrl resizes from both sides", "Arraste as esferas para redimensionar · Ctrl redimensiona dos dois lados"),
+            Tool::Rotate => tr!("Drag the rings to rotate around an axis", "Arraste os anéis para girar em torno do eixo"),
+            Tool::Block => tr!(
+                "Drag a rectangle on the ground, on top of a part or on a wall · hold {key} and move to pull the height",
+                "Arraste um retângulo no chão, em cima de uma peça ou numa parede · segure {key} e mova para puxar a altura",
+            ),
+            Tool::Wall => tr!(
+                "Click to start and at each corner of the wall · Shift locks to 45° · Enter, Esc, right-click or clicking the last point again finishes",
+                "Clique para iniciar e a cada canto da parede · Shift trava em 45° · Enter, Esc, botão direito ou clicar de novo no último ponto termina",
+            ),
+            Tool::Room => tr!(
+                "Drag a rectangle to create a room with four walls · hold {key} and move to pull the height",
+                "Arraste um retângulo para criar uma sala com quatro paredes · segure {key} e mova para puxar a altura",
+            ),
+            Tool::Floor => tr!(
+                "Drag a rectangle to create a floor · hold {key} and move to pull the thickness",
+                "Arraste um retângulo para criar um piso · segure {key} e mova para puxar a espessura",
+            ),
+            Tool::Stairs => tr!(
+                "Drag in the climbing direction to create stairs · hold {key} and move to pull the height",
+                "Arraste na direção da subida para criar uma escada · segure {key} e mova para puxar a altura",
+            ),
+            Tool::Ramp => tr!(
+                "Drag in the climbing direction to create a ramp · hold {key} and move to pull the height",
+                "Arraste na direção da subida para criar uma rampa · segure {key} e mova para puxar a altura",
+            ),
+            Tool::Pillar => tr!("Click to place a pillar", "Clique para colocar um pilar"),
+            Tool::Door => tr!("Click a wall face to cut a door", "Clique na face de uma parede para abrir uma porta"),
+            Tool::Window => tr!(
+                "Click anywhere on a wall, floor or ceiling to cut a window there",
+                "Clique em qualquer ponto de uma parede, piso ou teto para abrir uma janela ali",
+            ),
+            Tool::Stamp => tr!(
+                "Click to place the preset · rotate with the rotate key · each click rerolls the variations",
+                "Clique para colocar o preset · gire com a tecla de girar · cada clique sorteia de novo as variações",
+            ),
         }
     }
 }
@@ -67,7 +94,7 @@ pub enum Elem {
     Face,
 }
 
-/// Modo de edição de malha de uma peça.
+/// Mesh editing mode for a part.
 pub struct MeshEdit {
     pub part: Id,
     pub mode: Elem,
@@ -117,7 +144,7 @@ pub enum Act {
     Help,
     Settings,
     SavePreset,
-    /// Escolhe um preset e ativa o carimbo.
+    /// Picks a preset and activates the place-preset tool.
     Stamp(usize),
 }
 
@@ -127,10 +154,10 @@ pub enum LeftTab {
     Presets,
 }
 
-/// Janela de configurações (aba aberta e atalho sendo gravado).
+/// Settings window (open tab and shortcut being recorded).
 pub struct SettingsDlg {
     pub tab: usize,
-    /// (comando, posição) aguardando a nova tecla.
+    /// (command, slot) waiting for the new key.
     pub capture: Option<(usize, usize)>,
     pub note: String,
     pub filter: String,
@@ -174,7 +201,7 @@ pub struct App {
     undo: Vec<Scene>,
     redo: Vec<Scene>,
     pub sel: Vec<Id>,
-    /// Modelo sendo editado por dentro (ROOT = nenhum).
+    /// Model being edited from the inside (ROOT = none).
     pub edit_root: Id,
     pub cam: Camera,
     pub tool: Tool,
@@ -224,7 +251,7 @@ pub struct App {
     pub preset_sel: Option<usize>,
     pub stamp_seed: u64,
     pub stamp_yaw: i32,
-    /// Ajuste de altura em andamento: ponto travado e altura ainda sem encaixe.
+    /// Height adjustment in progress: locked point and height before snapping.
     pub lift: Option<(Vec3, f32)>,
 
     script: Option<crate::devscript::Script>,
@@ -232,6 +259,7 @@ pub struct App {
 
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, cfg: Config, open: Option<String>) -> App {
+        crate::i18n::set(crate::i18n::Lang::from_code(&cfg.language));
         let theme = theme::index_of(&cfg.theme);
         theme::apply(&cc.egui_ctx, &theme::THEMES[theme]);
         let keys = Keymap::load(&cfg.keys);
@@ -299,7 +327,7 @@ impl App {
         &theme::THEMES[self.theme]
     }
 
-    // ---- estado básico -----------------------------------------------------
+    // ---- basic state -------------------------------------------------------
 
     pub fn push_undo(&mut self) {
         if self.undo.last().map_or(false, |s| s.same_as(&self.scene)) {
@@ -312,7 +340,7 @@ impl App {
         self.redo.clear();
     }
 
-    /// Registra no histórico uma alteração já aplicada (dado o estado anterior).
+    /// Records an already-applied change in the history (given the previous state).
     pub fn scene_changed_from(&mut self, before: Scene) {
         self.undo.push(before);
         self.redo.clear();
@@ -341,7 +369,7 @@ impl App {
         self.toast = Some((msg.into(), now, error));
     }
 
-    /// Todas as peças contidas na seleção atual.
+    /// All parts contained in the current selection.
     pub fn selected_parts(&self) -> Vec<Id> {
         let mut out = Vec::new();
         for id in self.scene.top_level(&self.sel) {
@@ -387,7 +415,7 @@ impl App {
         }
     }
 
-    /// Onde novas peças são criadas: dentro do modelo em edição, se houver.
+    /// Where new parts are created: inside the model being edited, if any.
     pub fn insert_parent(&self) -> Id {
         if self.scene.exists(self.edit_root) {
             self.edit_root
@@ -404,7 +432,7 @@ impl App {
         }
     }
 
-    // ---- ações de edição ---------------------------------------------------
+    // ---- editing actions ---------------------------------------------------
 
     fn group(&mut self, kind: Kind, name: &str) {
         let tops = self.scene.top_level(&self.sel);
@@ -488,8 +516,8 @@ impl App {
             return;
         }
         self.clipboard = tops.iter().map(|t| self.scene.to_tree(*t)).collect();
-        // Garante que o sistema gere o evento de colar depois.
-        ctx.copy_text(format!("Greybox: {} item(ns)", self.clipboard.len()));
+        // Makes sure the system generates the paste event later.
+        ctx.copy_text(trf!("Greybox: {} item(s)", "Greybox: {} item(ns)", self.clipboard.len()));
     }
 
     fn paste(&mut self) {
@@ -520,7 +548,7 @@ impl App {
         self.set_sel(ids);
     }
 
-    /// Une as peças (e subtrai as negativas), guardando as origens para separar depois.
+    /// Unions the parts (and subtracts the negative ones), keeping the sources so they can be separated later.
     pub fn merge_nodes(&mut self, tops: &[Id]) -> Result<Id, &'static str> {
         let mut ids = Vec::new();
         for t in tops {
@@ -529,7 +557,10 @@ impl App {
         let parts: Vec<&Part> = ids.iter().filter_map(|i| self.scene.part(*i)).collect();
         let positive: Vec<&&Part> = parts.iter().filter(|p| !p.negative).collect();
         if parts.len() < 2 || positive.is_empty() {
-            return Err("Selecione pelo menos duas peças, sendo uma delas não negativa.");
+            return Err(tr!(
+                "Select at least two parts, at least one of them not negative.",
+                "Selecione pelo menos duas peças, sendo uma delas não negativa.",
+            ));
         }
         let mut acc = csg::part_polys(positive[0]);
         for p in &positive[1..] {
@@ -538,7 +569,7 @@ impl App {
         for p in parts.iter().filter(|p| p.negative) {
             acc = csg::subtract(acc, csg::part_polys(p));
         }
-        let (center, size, mesh) = csg::to_mesh(&acc).ok_or("A união ficou vazia.")?;
+        let (center, size, mesh) = csg::to_mesh(&acc).ok_or(tr!("The union came out empty.", "A união ficou vazia."))?;
         let color = positive[0].color;
         let mut sources: Vec<Tree> = tops.iter().map(|t| self.scene.to_tree(*t)).collect();
         for s in &mut sources {
@@ -557,7 +588,7 @@ impl App {
         let first_node = self.scene.node(first);
         let name = match &first_node.kind {
             Kind::Part(p) if !p.negative => first_node.name.clone(),
-            _ => "União".to_string(),
+            _ => tr!("Union", "União").to_string(),
         };
         let parent = first_node.parent;
         let idx = self.scene.index_in_parent(first);
@@ -590,7 +621,7 @@ impl App {
             .filter(|id| self.scene.part(*id).map_or(false, |p| p.merged.is_some()))
             .collect();
         if merged.is_empty() {
-            self.say("Selecione uma união para separar.", true, now);
+            self.say(tr!("Select a union to separate.", "Selecione uma união para separar."), true, now);
             return;
         }
         self.push_undo();
@@ -626,7 +657,7 @@ impl App {
         self.touch();
     }
 
-    /// Gira a seleção em torno do centro dela.
+    /// Rotates the selection around its center.
     pub fn rotate_sel(&mut self, q: Quat) {
         let parts = self.selected_parts();
         let Some((lo, hi)) = self.scene.bounds(&parts) else { return };
@@ -667,11 +698,11 @@ impl App {
         }
         let parts = self.selected_parts();
         if parts.len() != 1 {
-            self.say("Selecione uma única peça para editar a malha.", true, now);
+            self.say(tr!("Select a single part to edit its mesh.", "Selecione uma única peça para editar a malha."), true, now);
             return;
         }
         if self.scene.part(parts[0]).map_or(true, |p| p.merged.is_some()) {
-            self.say("Separe a união antes de editar a malha.", true, now);
+            self.say(tr!("Separate the union before editing the mesh.", "Separe a união antes de editar a malha."), true, now);
             return;
         }
         self.tool = Tool::Select;
@@ -694,7 +725,7 @@ impl App {
             return;
         }
         let model = self.edit_root;
-        // Sobe um nível: para o modelo pai, se houver.
+        // Go up one level: to the parent model, if any.
         let mut p = self.scene.get(model).map_or(ROOT, |n| n.parent);
         while p != ROOT && !matches!(self.scene.node(p).kind, Kind::Model) {
             p = self.scene.node(p).parent;
@@ -703,7 +734,7 @@ impl App {
         self.set_sel(if self.scene.exists(model) { vec![model] } else { Vec::new() });
     }
 
-    /// Esc: cancela o que estiver em andamento, um nível por vez.
+    /// Esc: cancels whatever is in progress, one level at a time.
     pub fn escape(&mut self) {
         if self.settings.is_some() {
             self.settings = None;
@@ -726,7 +757,7 @@ impl App {
         }
     }
 
-    /// A tecla de ajustar altura (configurável) está pressionada?
+    /// Is the (configurable) height adjustment key held down?
     pub fn lift_down(&self, m: egui::Modifiers) -> bool {
         match self.cfg.lift_key.as_str() {
             "Shift" => m.shift,
@@ -742,14 +773,18 @@ impl App {
 
     // ---- presets -----------------------------------------------------------
 
-    /// Guarda a seleção atual como um preset novo.
+    /// Stores the current selection as a new preset.
     fn save_preset(&mut self, now: f64) {
         let tops = self.scene.top_level(&self.sel);
         if tops.is_empty() {
-            self.say("Selecione as peças ou o modelo que quer guardar como preset.", true, now);
+            self.say(
+                tr!("Select the parts or the model you want to save as a preset.", "Selecione as peças ou o modelo que quer guardar como preset."),
+                true,
+                now,
+            );
             return;
         }
-        let name = if tops.len() == 1 { self.scene.node(tops[0]).name.clone() } else { format!("Preset {}", self.presets.len() + 1) };
+        let name = if tops.len() == 1 { self.scene.node(tops[0]).name.clone() } else { trf!("Preset {}", "Preset {}", self.presets.len() + 1) };
         let trees = tops.iter().map(|t| self.scene.to_tree(*t)).collect();
         match Preset::from_trees(&name, trees) {
             Some(p) => {
@@ -757,13 +792,20 @@ impl App {
                 self.preset_sel = Some(self.presets.len() - 1);
                 self.left_tab = LeftTab::Presets;
                 presets::save(&self.presets);
-                self.say(format!("Preset \"{name}\" salvo · escolha-o na aba Presets e clique na cena para colocar"), false, now);
+                self.say(
+                    trf!(
+                        "Preset \"{name}\" saved · pick it in the Presets tab and click in the scene to place it",
+                        "Preset \"{name}\" salvo · escolha-o na aba Presets e clique na cena para colocar"
+                    ),
+                    false,
+                    now,
+                );
             }
-            None => self.say("A seleção não tem peças para guardar.", true, now),
+            None => self.say(tr!("The selection has no parts to save.", "A seleção não tem peças para guardar."), true, now),
         }
     }
 
-    /// Troca o conteúdo de um preset pela seleção atual, mantendo nome e variações.
+    /// Replaces a preset's contents with the current selection, keeping its name and variations.
     pub fn update_preset(&mut self, i: usize, now: f64) {
         let tops = self.scene.top_level(&self.sel);
         let trees: Vec<Tree> = tops.iter().map(|t| self.scene.to_tree(*t)).collect();
@@ -773,9 +815,13 @@ impl App {
                 p.rand = old.rand.clone();
                 self.presets[i] = p;
                 presets::save(&self.presets);
-                self.say("Preset atualizado com a seleção", false, now);
+                self.say(tr!("Preset updated with the selection", "Preset atualizado com a seleção"), false, now);
             }
-            None => self.say("Selecione as peças que vão substituir o conteúdo do preset.", true, now),
+            None => self.say(
+                tr!("Select the parts that will replace the preset's contents.", "Selecione as peças que vão substituir o conteúdo do preset."),
+                true,
+                now,
+            ),
         }
     }
 
@@ -809,7 +855,7 @@ impl App {
         self.tool = t;
     }
 
-    // ---- arquivos ----------------------------------------------------------
+    // ---- files -------------------------------------------------------------
 
     fn reset_scene(&mut self, scene: Scene) {
         self.scene = scene;
@@ -850,7 +896,7 @@ impl App {
                 self.path = Some(path.to_path_buf());
                 self.focus();
             }
-            Err(e) => self.say(format!("Não foi possível abrir o arquivo: {e}"), true, now),
+            Err(e) => self.say(trf!("Could not open the file: {e}", "Não foi possível abrir o arquivo: {e}"), true, now),
         }
     }
 
@@ -861,9 +907,9 @@ impl App {
             Ok(()) => {
                 self.path = Some(path.to_path_buf());
                 self.modified = false;
-                self.say("Projeto salvo", false, now);
+                self.say(tr!("Project saved", "Projeto salvo"), false, now);
             }
-            Err(e) => self.say(format!("Não foi possível salvar: {e}"), true, now),
+            Err(e) => self.say(trf!("Could not save: {e}", "Não foi possível salvar: {e}"), true, now),
         }
     }
 
@@ -878,23 +924,26 @@ impl App {
             .path
             .as_ref()
             .and_then(|p| p.file_stem().map(|s| s.to_string_lossy().to_string()))
-            .unwrap_or_else(|| "mapa".to_string());
+            .unwrap_or_else(|| tr!("map", "mapa").to_string());
+        let filter = tr!("Greybox project", "Projeto Greybox");
+        let (open_title, save_title, export_title) =
+            (tr!("Open project", "Abrir projeto"), tr!("Save project", "Salvar projeto"), tr!("Export", "Exportar"));
         std::thread::spawn(move || {
             let mut d = rfd::FileDialog::new();
             if let Some(dir) = dir {
                 d = d.set_directory(dir);
             }
             let res = match what {
-                Ask::Open => d.add_filter("Projeto Greybox", &["greybox"]).set_title("Abrir projeto").pick_file(),
+                Ask::Open => d.add_filter(filter, &["greybox"]).set_title(open_title).pick_file(),
                 Ask::Save => d
-                    .add_filter("Projeto Greybox", &["greybox"])
+                    .add_filter(filter, &["greybox"])
                     .set_file_name(format!("{stem}.greybox"))
-                    .set_title("Salvar projeto")
+                    .set_title(save_title)
                     .save_file(),
                 Ask::Export(f) => d
                     .add_filter(f.label(), &[f.ext()])
                     .set_file_name(format!("{stem}.{}", f.ext()))
-                    .set_title("Exportar")
+                    .set_title(export_title)
                     .save_file(),
             };
             let _ = tx.send((what, res));
@@ -922,7 +971,7 @@ impl App {
                 }
                 let trees = std::mem::take(&mut self.export_trees);
                 match export::export(&trees, &path, fmt, self.export_scale) {
-                    Ok(msg) => self.say(format!("Exportado para {} · {msg}", path.display()), false, now),
+                    Ok(msg) => self.say(trf!("Exported to {} · {msg}", "Exportado para {} · {msg}", path.display()), false, now),
                     Err(e) => self.say(e, true, now),
                 }
             }
@@ -939,7 +988,7 @@ impl App {
         self.ask(ctx, Ask::Export(dlg.format));
     }
 
-    /// Ações que descartam a cena pedem confirmação se houver alterações.
+    /// Actions that discard the scene ask for confirmation if there are unsaved changes.
     fn guarded(&mut self, c: Confirm, ctx: &egui::Context) {
         if self.modified && self.scene.count_parts() > 0 {
             self.confirm = Some(c);
@@ -991,8 +1040,8 @@ impl App {
             Act::Duplicate => self.duplicate(),
             Act::Delete => self.delete(),
             Act::SelectAll => self.select_all(),
-            Act::GroupModel => self.group(Kind::Model, "Modelo"),
-            Act::GroupFolder => self.group(Kind::Folder, "Pasta"),
+            Act::GroupModel => self.group(Kind::Model, tr!("Model", "Modelo")),
+            Act::GroupFolder => self.group(Kind::Folder, tr!("Folder", "Pasta")),
             Act::Ungroup => self.ungroup(),
             Act::Union => self.union(now),
             Act::Negate => self.negate(),
@@ -1036,7 +1085,7 @@ impl App {
         }
     }
 
-    /// Executa um comando vindo de um atalho ou de um item de menu.
+    /// Runs a command coming from a shortcut or a menu item.
     pub fn run_cmd(&mut self, c: Cmd) {
         let act = match c {
             Cmd::New => Act::New,
@@ -1102,14 +1151,14 @@ impl App {
             Cmd::ViewFront => Act::View(View::Front),
             Cmd::ViewSide => Act::View(View::Side),
             Cmd::Help => Act::Help,
-            // Teclas de câmera valem enquanto pressionadas (ver camera_input).
+            // Camera keys act while held down (see camera_input).
             Cmd::CamForward | Cmd::CamBack | Cmd::CamLeft | Cmd::CamRight | Cmd::CamUp | Cmd::CamDown => return,
         };
         self.acts.push(act);
     }
 
     fn shortcuts(&mut self, ctx: &egui::Context) {
-        // Digitando num campo ou gravando um atalho novo: nada dispara.
+        // Typing in a field or recording a new shortcut: nothing fires.
         if ctx.wants_keyboard_input() || self.settings.as_ref().map_or(false, |s| s.capture.is_some()) {
             return;
         }
@@ -1141,7 +1190,7 @@ impl App {
             .path
             .as_ref()
             .and_then(|p| p.file_name().map(|s| s.to_string_lossy().to_string()))
-            .unwrap_or_else(|| "Sem título".to_string());
+            .unwrap_or_else(|| tr!("Untitled", "Sem título").to_string());
         let title = format!("{}{} — Greybox", name, if self.modified { " •" } else { "" });
         if title != self.title {
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
@@ -1149,7 +1198,7 @@ impl App {
         }
     }
 
-    /// Roteiro de testes (GREYBOX_SCRIPT): capturas de tela e encerramento.
+    /// Test script (GREYBOX_SCRIPT): screenshots and shutdown.
     fn script_hook(&mut self, ctx: &egui::Context) {
         let Some(script) = &mut self.script else { return };
         if std::mem::take(&mut script.want_shot) {
@@ -1220,7 +1269,7 @@ impl eframe::App for App {
     }
 }
 
-/// Conversão sem interface: `greybox --export entrada.greybox saida.fbx [escala]`.
+/// Headless conversion: `greybox --export input.greybox output.fbx [scale]`.
 pub fn export_cli(input: &str, output: &str, scale: f32) -> Result<String, String> {
     let trees = if input == "--demo" {
         layout::demo()
@@ -1232,6 +1281,9 @@ pub fn export_cli(input: &str, output: &str, scale: f32) -> Result<String, Strin
     let fmt = out
         .extension()
         .and_then(|e| export::Format::from_ext(&e.to_string_lossy()))
-        .ok_or("Formato de saída desconhecido (use .fbx, .glb, .gltf, .obj ou .rbxm)")?;
+        .ok_or(tr!(
+            "Unknown output format (use .fbx, .glb, .gltf, .obj or .rbxm)",
+            "Formato de saída desconhecido (use .fbx, .glb, .gltf, .obj ou .rbxm)",
+        ))?;
     export::export(&trees, out, fmt, scale)
 }

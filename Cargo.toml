@@ -2,7 +2,7 @@
 name = "greybox"
 version = "0.1.0"
 edition = "2021"
-description = "Editor 3D leve para blockout (greybox) de mapas"
+description = "Lightweight 3D editor for map blockouts (greyboxing)"
 
 [dependencies]
 eframe = { version = "0.31.1", default-features = false, features = ["glow", "x11", "wayland", "default_fonts"] }

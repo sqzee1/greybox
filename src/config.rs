@@ -1,4 +1,4 @@
-//! Preferências salvas entre sessões.
+//! Preferences saved between sessions.
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -8,7 +8,7 @@ use std::path::PathBuf;
 #[serde(default)]
 pub struct Config {
     pub theme: String,
-    /// Amostras de anti-aliasing (0, 2, 4 ou 8). Vale a partir da próxima abertura.
+    /// Anti-aliasing samples (0, 2, 4 or 8). Takes effect on the next launch.
     pub msaa: u8,
     pub move_snap: f32,
     pub move_snap_on: bool,
@@ -17,18 +17,20 @@ pub struct Config {
     pub show_grid: bool,
     pub tex_grid: bool,
     pub cam_speed: f32,
-    /// Ao arrastar, as peças encostam nas vizinhas em vez de atravessá-las.
+    /// When dragging, parts rest against their neighbors instead of passing through them.
     pub collide: bool,
-    /// Tecla que, segurada ao desenhar, ajusta a altura: "Ctrl", "Shift" ou "Alt".
+    /// Key that, held while drawing, adjusts the height: "Ctrl", "Shift" or "Alt".
     pub lift_key: String,
-    /// Atalhos que diferem do padrão (comando → combinações).
+    /// Shortcuts that differ from the defaults (command → key combos).
     pub keys: BTreeMap<String, Vec<String>>,
+    /// Interface language: "en" or "pt-BR".
+    pub language: String,
 }
 
 impl Default for Config {
     fn default() -> Self {
         Config {
-            theme: "Grafite".into(),
+            theme: "Graphite".into(),
             msaa: 4,
             move_snap: 1.0,
             move_snap_on: true,
@@ -40,13 +42,14 @@ impl Default for Config {
             collide: true,
             lift_key: "Ctrl".into(),
             keys: BTreeMap::new(),
+            language: "en".into(),
         }
     }
 }
 
-/// Pasta de configuração do aplicativo.
+/// The app's config folder.
 pub fn dir() -> Option<PathBuf> {
-    // Permite usar outra pasta (testes, instalações portáteis).
+    // Allows using another folder (tests, portable installs).
     if let Some(d) = std::env::var_os("GREYBOX_CONFIG_DIR").map(PathBuf::from).filter(|p| p.is_absolute()) {
         return Some(d);
     }

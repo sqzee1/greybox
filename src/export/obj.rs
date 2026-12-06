@@ -1,4 +1,4 @@
-//! Wavefront OBJ com arquivo .mtl (um material por cor).
+//! Wavefront OBJ with an .mtl file (one material per color).
 
 use super::{mat_name, materials, ExKind, ExNode};
 use std::io::{BufWriter, Write};

@@ -1,5 +1,5 @@
-//! FBX 7.4 binário, com hierarquia, normais, UVs e materiais por cor.
-//! Unidade do arquivo: metros (UnitScaleFactor = 100), eixo Y para cima.
+//! Binary FBX 7.4, with hierarchy, normals, UVs and per-color materials.
+//! File unit: meters (UnitScaleFactor = 100), Y axis up.
 
 use super::{mat_name, materials, ExKind, ExNode};
 use glam::EulerRot;
@@ -25,7 +25,7 @@ fn s(v: &str) -> Prop {
     Prop::Str(v.as_bytes().to_vec())
 }
 
-/// Nome de objeto no formato binário: "Nome\0\x01Classe".
+/// Object name in the binary format: "Name\0\x01Class".
 fn obj_name(name: &str, class: &str) -> Prop {
     let mut b = name.as_bytes().to_vec();
     b.extend([0, 1]);
@@ -41,7 +41,7 @@ fn leaf(name: &'static str, props: Vec<Prop>) -> Node {
     Node { name, props, children: Vec::new() }
 }
 
-/// Entrada "P" de um bloco Properties70.
+/// A "P" entry of a Properties70 block.
 fn p(name: &str, ty: &str, ty2: &str, flags: &str, values: Vec<Prop>) -> Node {
     let mut props = vec![s(name), s(ty), s(ty2), s(flags)];
     props.extend(values);
@@ -113,7 +113,7 @@ const SENTINEL: [u8; 13] = [0; 13];
 
 fn write_node(out: &mut Vec<u8>, n: &Node, is_last: bool) {
     let start = out.len();
-    out.extend([0u8; 12]); // end offset, nº de propriedades, tamanho das propriedades
+    out.extend([0u8; 12]); // end offset, property count, property list length
     out.push(n.name.len() as u8);
     out.extend(n.name.as_bytes());
     let props_start = out.len();
@@ -206,7 +206,7 @@ impl Scene {
                 for f in &m.faces {
                     let nrm = m.face_normal(f);
                     for (k, i) in f.iter().enumerate() {
-                        // O último índice de cada polígono é marcado com complemento bit a bit.
+                        // The last index of each polygon is marked with a bitwise complement.
                         index.push(if k + 1 == f.len() { !(*i as i32) } else { *i as i32 });
                         normals.extend(nrm.as_dvec3().to_array());
                         let uv = m.uv(nrm, m.verts[*i as usize]);
@@ -527,7 +527,7 @@ pub fn write(nodes: &[ExNode]) -> Vec<u8> {
         write_node(&mut out, n, i == last);
     }
     out.extend(SENTINEL);
-    // Rodapé no mesmo formato gravado pelo exportador do Blender.
+    // Footer in the same format written by Blender's exporter.
     out.extend([0xfa, 0xbc, 0xab, 0x09, 0xd0, 0xc8, 0xd4, 0x66, 0xb1, 0x76, 0xfb, 0x83, 0x1c, 0xf7, 0x26, 0x7e]);
     out.extend([0u8; 4]);
     let pad = ((out.len() + 15) & !15) - out.len();

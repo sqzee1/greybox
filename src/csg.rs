@@ -1,4 +1,4 @@
-//! Operações booleanas (unir / subtrair) com árvore BSP, no estilo do csg.js.
+//! Boolean operations (union / subtract) with a BSP tree, in the style of csg.js.
 
 use crate::mesh::PolyMesh;
 use crate::scene::Part;
@@ -249,14 +249,14 @@ pub fn subtract(a: Vec<Poly>, b: Vec<Poly>) -> Vec<Poly> {
     out
 }
 
-/// Polígonos de uma peça no espaço do mundo.
+/// Polygons of a part in world space.
 pub fn part_polys(part: &Part) -> Vec<Poly> {
     let m = part.shape.mesh();
     let w: Vec<DVec3> = part.world_verts().iter().map(|v| v.as_dvec3()).collect();
     let mut out = Vec::new();
     for f in &m.faces {
         if f.len() == 4 || f.len() == 3 {
-            // Quadriláteros editados podem não ser planos: nesse caso vira dois triângulos.
+            // Edited quads may not be planar: in that case they become two triangles.
             let pts: Vec<DVec3> = f.iter().map(|i| w[*i as usize]).collect();
             if let Some(p) = Poly::new(pts.clone()) {
                 let planar = pts.iter().all(|v| (p.plane.n.dot(*v) - p.plane.w).abs() < 1e-4);
@@ -273,7 +273,7 @@ pub fn part_polys(part: &Part) -> Vec<Poly> {
     out
 }
 
-/// Converte o resultado para uma malha normalizada: (centro, tamanho, malha).
+/// Converts the result to a normalized mesh: (center, size, mesh).
 pub fn to_mesh(polys: &[Poly]) -> Option<(Vec3, Vec3, PolyMesh)> {
     let mut lo = DVec3::splat(f64::INFINITY);
     let mut hi = DVec3::splat(f64::NEG_INFINITY);

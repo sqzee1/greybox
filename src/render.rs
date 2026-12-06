@@ -1,5 +1,5 @@
-//! Renderizador OpenGL: peças em lote com grade de protótipo procedural,
-//! grade do chão e linhas grossas para contornos. Nenhuma textura é usada.
+//! OpenGL renderer: batched parts with a procedural prototype grid texture,
+//! the ground grid and thick lines for outlines. No textures are used.
 
 use eframe::glow::{self, HasContext};
 use glam::{Mat4, Vec3};
@@ -27,7 +27,7 @@ pub struct MeshBuf {
     pub idx: Vec<u32>,
 }
 
-/// Empurra um segmento como um quadrilátero expandido no vertex shader.
+/// Pushes a segment as a quad that is expanded in the vertex shader.
 pub fn push_seg(out: &mut Vec<LineVtx>, a: Vec3, b: Vec3, color: [u8; 4], width: f32) {
     let (a, b) = (a.to_array(), b.to_array());
     let v = |p: [f32; 3], q: [f32; 3], s: f32| LineVtx { a: p, b: q, side: [s, width], color };
@@ -43,13 +43,13 @@ pub struct FrameParams {
     pub ortho: bool,
     pub show_grid: bool,
     pub tex_grid: bool,
-    /// Origem e eixos do plano da grade de chão.
+    /// Origin and axes of the ground grid plane.
     pub grid_origin: Vec3,
     pub grid_u: Vec3,
     pub grid_v: Vec3,
     pub grid_color: [f32; 4],
     pub grid_extent: f32,
-    /// Faixa de profundidade da cena ao longo da vista (min, max, intensidade).
+    /// Depth range of the scene along the view (min, max, strength).
     pub depth: [f32; 3],
 }
 
@@ -71,7 +71,7 @@ struct Gl {
     line_count: i32,
 }
 
-/// Índices dos lotes.
+/// Batch indices.
 pub const STATIC_OPAQUE: usize = 0;
 pub const STATIC_ALPHA: usize = 1;
 pub const DYN_OPAQUE: usize = 2;
@@ -136,7 +136,7 @@ void main() {
     float chk = mod(cell.x + cell.y, 2.0);
     vec3 col = v_color.rgb * light * (1.0 + (chk - 0.5) * 0.045 * u_gridk);
 
-    // Vistas ortográficas: o que está mais perto da câmera fica mais claro.
+    // Orthographic views: whatever is closer to the camera is lighter.
     float near = clamp((dot(v_wpos, -u_fwd) - u_depth.x) / max(u_depth.y - u_depth.x, 1e-3), 0.0, 1.0);
     col *= mix(1.0, mix(0.62, 1.12, near), u_depth.z);
 
@@ -238,7 +238,7 @@ void main() { o_color = v_color; }
 "#;
 
 fn bytes<T: Copy>(v: &[T]) -> &[u8] {
-    // SAFETY: tipos `repr(C)` sem padding (só f32/u8/u32 alinhados em 4).
+    // SAFETY: `repr(C)` types without padding (only 4-aligned f32/u8/u32).
     unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, std::mem::size_of_val(v)) }
 }
 
@@ -316,7 +316,7 @@ impl Gl {
 }
 
 impl Renderer {
-    /// Chamado dentro do callback de pintura do egui (contexto GL ativo).
+    /// Called inside egui's paint callback (GL context current).
     pub fn paint(&mut self, gl: &glow::Context, view_px: [f32; 2], p: &FrameParams) {
         if self.error.is_some() {
             return;
@@ -326,7 +326,7 @@ impl Renderer {
                 match Gl::new(gl) {
                     Ok(g) => self.gl = Some(g),
                     Err(e) => {
-                        eprintln!("greybox: erro de shader: {e}");
+                        eprintln!("greybox: shader error: {e}");
                         self.error = Some(e);
                         return;
                     }
@@ -379,7 +379,7 @@ impl Renderer {
                 gl.depth_mask(true);
             };
 
-            // Nas vistas ortográficas a grade fica como fundo, atrás de tudo.
+            // In the orthographic views the grid is a background, behind everything.
             if p.show_grid && p.ortho {
                 gl.disable(glow::DEPTH_TEST);
                 draw_grid(gl);

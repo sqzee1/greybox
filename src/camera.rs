@@ -1,4 +1,4 @@
-//! Câmera livre em perspectiva (estilo Roblox Studio) e vistas ortográficas.
+//! Free perspective camera (Roblox Studio style) and orthographic views.
 
 use glam::{Mat4, Vec2, Vec3};
 
@@ -16,9 +16,9 @@ pub struct Camera {
     pub yaw: f32,
     pub pitch: f32,
     pub fov: f32,
-    /// Ponto focado nas vistas ortográficas.
+    /// Focus point in the orthographic views.
     pub center: Vec3,
-    /// Altura visível (em studs) nas vistas ortográficas.
+    /// Visible height (in studs) in the orthographic views.
     pub ortho_h: f32,
 }
 
@@ -91,7 +91,7 @@ impl Camera {
         proj * view
     }
 
-    /// Raio do mundo para um ponto em NDC (-1..1, y para cima).
+    /// World ray for a point in NDC (-1..1, y up).
     pub fn ray(&self, ndc: Vec2, aspect: f32) -> (Vec3, Vec3) {
         if self.is_ortho() {
             let h = self.ortho_h * 0.5;
@@ -104,7 +104,7 @@ impl Camera {
         }
     }
 
-    /// Tamanho no mundo de um pixel na posição `p` (para gizmos de tamanho fixo na tela).
+    /// World size of one pixel at position `p` (for fixed screen-size gizmos).
     pub fn world_per_px(&self, p: Vec3, viewport_h: f32) -> f32 {
         if self.is_ortho() {
             self.ortho_h / viewport_h
@@ -114,7 +114,7 @@ impl Camera {
         }
     }
 
-    /// Enquadra uma caixa mantendo a direção atual.
+    /// Frames a box while keeping the current direction.
     pub fn frame(&mut self, lo: Vec3, hi: Vec3) {
         let c = (lo + hi) * 0.5;
         let r = ((hi - lo).length() * 0.5).max(1.0);
@@ -132,7 +132,7 @@ impl Camera {
             return;
         }
         if self.view == View::Persp {
-            // Leva o ponto observado para a vista ortográfica.
+            // Carries the observed point over to the orthographic view.
             let f = self.forward();
             let dist = if f.y < -0.05 { (self.pos.y / -f.y).clamp(5.0, 400.0) } else { 40.0 };
             self.center = self.pos + f * dist;

@@ -1,4 +1,4 @@
-//! Viewport 3D: câmera, seleção, gizmos, ferramentas de layout e edição de malha.
+//! 3D viewport: camera, selection, gizmos, layout tools and mesh editing.
 
 use crate::app::{Act, App, Elem, FlatPart, Tool};
 use crate::keys::Cmd;
@@ -57,7 +57,7 @@ pub enum Drag {
     BoxSelect { start: Pos2 },
     Free { starts: Vec<Start>, grab: Vec3, center0: Vec3, half: Vec3, pushed: bool },
     Axis(AxisDrag),
-    /// Desenho de layout: `plane` é a face (parede, teto) quando não é o chão.
+    /// Layout drawing: `plane` is the face (wall, ceiling) when it is not the ground.
     Draw { start: Vec3, y: f32, plane: Option<Plane> },
     EditMove { axis: Vec3, origin: Vec3, t0: f32, start: Vec<Vec3>, moved: Vec<u32>, pushed: bool },
 }
@@ -126,7 +126,7 @@ fn seg_dist(p: Pos2, a: Pos2, b: Pos2) -> f32 {
     (a + ab * t).distance(p)
 }
 
-/// Parâmetro, ao longo da reta (lo + s·ld), do ponto mais próximo do raio.
+/// Parameter along the line (lo + s·ld) of the point closest to the ray.
 fn line_param(ro: Vec3, rd: Vec3, lo: Vec3, ld: Vec3) -> f32 {
     let w = lo - ro;
     let (a, b, c) = (ld.dot(ld), ld.dot(rd), rd.dot(rd));
@@ -255,8 +255,8 @@ impl App {
         best.map(|(t, id, n)| Hit { id, point: ro + rd * t, normal: n })
     }
 
-    /// O que um clique na peça seleciona: o modelo mais externo dentro do
-    /// modelo em edição, ou a própria peça (Alt).
+    /// What a click on a part selects: the outermost model inside the model
+    /// being edited, or the part itself (Alt).
     pub fn select_target(&self, part: Id, direct: bool) -> Id {
         let mut best = part;
         if direct {
@@ -333,7 +333,7 @@ impl App {
             .collect()
     }
 
-    /// Alça do gizmo sob o mouse: (índice do eixo, direção).
+    /// Gizmo handle under the mouse: (axis index, direction).
     fn handle_at(&self, v: &Vp, f: &Frame, mouse: Pos2) -> Option<(usize, Vec3)> {
         let mut best: Option<(f32, usize, Vec3)> = None;
         match self.tool {
@@ -442,7 +442,7 @@ impl App {
                     p.pos = if sym { s.pos } else { s.pos + d.dir * (real * 0.5) };
                 }
                 AxisKind::Scale => {
-                    // Vários itens: escala uniforme a partir da face oposta (como modelos no Roblox).
+                    // Several items: uniform scale from the opposite face (like models in Roblox).
                     let ext = (d.half[d.idx] * 2.0).max(1e-3);
                     let f = ((ext + delta * k) / ext).max(0.01);
                     let anchor = if sym { d.center } else { d.center - d.dir * d.half[d.idx] };
@@ -464,7 +464,7 @@ impl App {
         }
     }
 
-    /// Deslocamento ao arrastar livremente: desliza sobre as superfícies sob o mouse.
+    /// Offset for a free drag: slides over the surfaces under the mouse.
     fn free_delta(&self, ro: Vec3, rd: Vec3, grab: Vec3, center0: Vec3, half: Vec3) -> Option<Vec3> {
         if self.cam.is_ortho() {
             let n = self.cam.forward();
@@ -503,8 +503,8 @@ impl App {
         Some(d)
     }
 
-    /// Com "Encostar" ligado, tira a caixa arrastada de dentro das peças
-    /// vizinhas, deslizando-a pelos eixos livres até ficar rente a elas.
+    /// With "Collide" on, pushes the dragged box out of neighboring parts,
+    /// sliding it along the free axes until it sits flush against them.
     fn push_out(&self, mut c: Vec3, half: Vec3, free: [bool; 3]) -> Vec3 {
         const EPS: f32 = 0.02;
         if !self.cfg.collide {
@@ -517,7 +517,7 @@ impl App {
                     continue;
                 }
                 let Some(p) = self.scene.part(f.id) else { continue };
-                // Só peças retas: rampas, malhas editadas e peças giradas não bloqueiam.
+                // Only straight parts: ramps, edited meshes and rotated parts do not block.
                 let straight = p.axes().iter().all(|a| a.abs().max_element() > 0.999);
                 if p.negative || !straight || matches!(p.shape, Shape::Wedge) {
                     continue;
@@ -525,7 +525,7 @@ impl App {
                 if let (Shape::Mesh(_), None) = (&p.shape, &p.merged) {
                     continue;
                 }
-                // Uniões: os vãos (portas, janelas) deixam passar.
+                // Unions: the openings (doors, windows) let things through.
                 if let Some(m) = &p.merged {
                     let s = p.size / m.size0;
                     let mut in_gap = false;
@@ -555,7 +555,7 @@ impl App {
                     }
                     let (plus, minus) = (hi[i] - blo[i], bhi[i] - lo[i]);
                     let d = if plus < minus { plus } else { -minus };
-                    // Não teleporta para o outro lado de peças grandes.
+                    // Does not teleport to the other side of large parts.
                     if d.abs() <= half[i] * 2.0 + EPS && best.map_or(true, |b| d.abs() < b.1.abs()) {
                         best = Some((i, d));
                     }
@@ -598,7 +598,7 @@ impl App {
         id
     }
 
-    // ---- entrada -----------------------------------------------------------
+    // ---- input -------------------------------------------------------------
 
     fn camera_input(&mut self, ctx: &egui::Context, inp: &In, over: bool, v: &Vp) {
         let ortho = self.cam.is_ortho();
@@ -802,9 +802,9 @@ impl App {
             let Some(part) = self.scene.part(h.id) else { return };
             let p = &self.params;
             let (w, hh, sill, name) = if tool == Tool::Door {
-                (p.door_w, p.door_h, None, "Porta")
+                (p.door_w, p.door_h, None, tr!("Door", "Porta"))
             } else {
-                (p.win_w, p.win_h, Some(p.win_fixed.then_some(p.win_sill)), "Janela")
+                (p.win_w, p.win_h, Some(p.win_fixed.then_some(p.win_sill)), tr!("Window", "Janela"))
             };
             let Some(neg) = layout::opening(part, h.point, axis_snap(h.normal), w, hh, sill, step) else { return };
             if inp.p_pressed {
@@ -837,7 +837,7 @@ impl App {
             if !over {
                 return;
             }
-            // Encosta na face sob o mouse (chão, topo, parede ou teto); no vazio, no nível de desenho.
+            // Rests on the face under the mouse (ground, top, wall or ceiling); over empty space, on the drawing level.
             let (point, normal) = match &hit {
                 Some(h) => (h.point, axis_snap(h.normal)),
                 None => {
@@ -859,13 +859,13 @@ impl App {
             return;
         }
 
-        // O bloco pode ser desenhado sobre qualquer face: paredes, tetos e rampas.
+        // The block can be drawn on any face: walls, ceilings and ramps.
         let face = match (&self.drag, &hit) {
             (Drag::Draw { plane, .. }, _) => *plane,
             (_, Some(h)) if tool == Tool::Block && !self.cam.is_ortho() && axis_snap(h.normal).y < 0.9 => Some(Plane::new(h.point, axis_snap(h.normal))),
             _ => None,
         };
-        // Plano de desenho: o nível configurado ou, na vista 3D, o topo da peça sob o mouse.
+        // Drawing plane: the configured level or, in the 3D view, the top of the part under the mouse.
         let y = match (&self.drag, self.wall_from) {
             (Drag::Draw { y, .. }, _) => *y,
             (_, Some((_, y))) if tool == Tool::Wall => y,
@@ -888,7 +888,7 @@ impl App {
         }
         let Some(mut pt) = pt else { return };
 
-        // Tecla de altura: trava a base onde está e o mouse passa a puxar a altura.
+        // Height key: locks the base where it is and the mouse then pulls the height.
         let can_lift = drawing || (tool == Tool::Wall && self.wall_from.is_some());
         let mut lifted = false;
         if can_lift && self.lift_down(inp.mods) {
@@ -898,7 +898,7 @@ impl App {
             let raw = if rd.dot(axis).abs() < 0.97 {
                 line_param(ro, rd, anchor, axis)
             } else {
-                // Olhando de frente para o eixo (planta): o movimento vertical do mouse vale como altura.
+                // Looking straight down the axis (floor plan): vertical mouse movement counts as height.
                 raw - inp.delta.y * self.cam.world_per_px(anchor, v.rect.height())
             };
             self.lift = Some((anchor, raw));
@@ -916,7 +916,7 @@ impl App {
         self.cursor_pt = Some(pt);
         let lift_note = |app: &App| {
             if lifted {
-                format!(" · altura {:.2}", if tool == Tool::Floor { app.params.floor } else { app.params.height })
+                trf!(" · height {:.2}", " · altura {:.2}", if tool == Tool::Floor { app.params.floor } else { app.params.height })
             } else {
                 String::new()
             }
@@ -941,7 +941,7 @@ impl App {
                                 self.wall_from = Some((pt, y));
                                 self.lift = None;
                             }
-                            // Clicar de novo no último ponto encerra a sequência.
+                            // Clicking the last point again ends the sequence.
                             None => self.wall_from = None,
                         }
                     } else if let Some(t) = &wall {
@@ -1012,7 +1012,7 @@ impl App {
         let sel_verts = elem_verts(&mesh, mode, &edit.elems);
 
         if matches!(self.drag, Drag::None) && over && inp.p_pressed {
-            // Setas do gizmo têm prioridade sobre a seleção de elementos.
+            // Gizmo arrows take priority over element selection.
             let mut started = false;
             if !sel_verts.is_empty() {
                 let origin = sel_verts.iter().map(|i| wv[*i as usize]).sum::<Vec3>() / sel_verts.len() as f32;
@@ -1117,7 +1117,7 @@ impl App {
         }
     }
 
-    // ---- lotes de desenho --------------------------------------------------
+    // ---- draw batches ------------------------------------------------------
 
     fn walk_flat(&self, id: Id, sel: &HashSet<Id>, mut selected: bool, mut inside: bool, mut locked: bool, out: &mut Vec<FlatPart>) {
         let n = self.scene.node(id);
@@ -1162,7 +1162,7 @@ impl App {
             if p.negative {
                 push_part(p, [255, 84, 84, if f.dim { 50 } else { 105 }], &mut bufs[base + 1]);
             } else if f.dim {
-                // Fora do modelo em edição: esmaecido na direção da cor de fundo.
+                // Outside the model being edited: faded toward the background color.
                 let bg = t.sky_bottom;
                 let mix = |a: u8, b: u8| ((a as u16 * 2 + b as u16 * 3) / 5) as u8;
                 push_part(p, [mix(p.color[0], bg.r()), mix(p.color[1], bg.g()), mix(p.color[2], bg.b()), 255], &mut bufs[base]);
@@ -1236,7 +1236,7 @@ impl App {
                 None => {}
             }
         }
-        // Contorno do modelo em edição.
+        // Outline of the model being edited.
         if self.edit_root != ROOT && self.scene.exists(self.edit_root) {
             let mut ids = Vec::new();
             self.scene.parts_under(self.edit_root, &mut ids);
@@ -1259,7 +1259,7 @@ impl App {
         out
     }
 
-    // ---- quadro ------------------------------------------------------------
+    // ---- frame -------------------------------------------------------------
 
     pub fn viewport(&mut self, ui: &mut egui::Ui) {
         let rect = ui.available_rect_before_wrap();
@@ -1324,7 +1324,12 @@ impl App {
                 ui.set_min_width(220.0);
                 self.selection_items(ui);
                 ui.separator();
-                for (label, cmd) in [("Duplicar", Cmd::Duplicate), ("Excluir", Cmd::Delete), ("Focar", Cmd::Focus), ("Salvar como preset", Cmd::SavePreset)] {
+                for (label, cmd) in [
+                    (tr!("Duplicate", "Duplicar"), Cmd::Duplicate),
+                    (tr!("Delete", "Excluir"), Cmd::Delete),
+                    (tr!("Focus", "Focar"), Cmd::Focus),
+                    (tr!("Save as Preset", "Salvar como preset"), Cmd::SavePreset),
+                ] {
                     if ui.add(egui::Button::new(label).shortcut_text(self.keys.text(cmd))).clicked() {
                         self.run_cmd(cmd);
                         ui.close_menu();
@@ -1352,7 +1357,7 @@ impl App {
                 (Vec3::new(e.x, y, e.z), Vec3::X, Vec3::Z)
             }
         };
-        // Faixa de profundidade para o sombreamento das vistas ortográficas.
+        // Depth range for shading the orthographic views.
         let mut depth = [0.0, 1.0, 0.0];
         if self.cam.is_ortho() {
             let ids: Vec<Id> = self.flat.iter().map(|f| f.id).collect();
@@ -1392,7 +1397,7 @@ impl App {
         self.viewport_ui(ui, rect, error);
     }
 
-    // ---- sobreposição 2D ---------------------------------------------------
+    // ---- 2D overlay --------------------------------------------------------
 
     fn overlay(&mut self, ui: &egui::Ui, v: &Vp, inp: &In, over: bool) {
         let t = self.theme();
@@ -1506,7 +1511,7 @@ impl App {
         }
     }
 
-    /// Controles flutuantes sobre a viewport.
+    /// Floating controls over the viewport.
     fn viewport_ui(&mut self, ui: &mut egui::Ui, rect: Rect, error: Option<String>) {
         let t = self.theme();
         let mut rects = Vec::new();
@@ -1518,10 +1523,10 @@ impl App {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 2.0;
                     for (view, label, tip) in [
-                        (View::Persp, "3D", "Vista em perspectiva"),
-                        (View::Top, "Planta", "Vista de cima, como uma planta 2D"),
-                        (View::Front, "Frente", "Vista frontal"),
-                        (View::Side, "Lado", "Vista lateral"),
+                        (View::Persp, "3D", tr!("Perspective view", "Vista em perspectiva")),
+                        (View::Top, tr!("Plan", "Planta"), tr!("Top-down view, like a 2D floor plan", "Vista de cima, como uma planta 2D")),
+                        (View::Front, tr!("Front", "Frente"), tr!("Front view", "Vista frontal")),
+                        (View::Side, tr!("Side", "Lado"), tr!("Side view", "Vista lateral")),
                     ] {
                         if ui.selectable_label(self.cam.view == view, label).on_hover_text(tip).clicked() {
                             self.acts.push(Act::View(view));
@@ -1540,9 +1545,9 @@ impl App {
             let out = ui.allocate_new_ui(egui::UiBuilder::new().max_rect(r).layout(egui::Layout::top_down(egui::Align::Center)), |ui| {
                 frame.show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new("Editando modelo").color(t.text_dim));
+                        ui.label(egui::RichText::new(tr!("Editing model", "Editando modelo")).color(t.text_dim));
                         ui.label(egui::RichText::new(name).strong().color(t.accent));
-                        if ui.button("Sair").on_hover_text("Voltar a selecionar o modelo inteiro (Esc)").clicked() {
+                        if ui.button(tr!("Exit", "Sair")).on_hover_text(tr!("Go back to selecting the whole model (Esc)", "Voltar a selecionar o modelo inteiro (Esc)")).clicked() {
                             self.acts.push(Act::ExitModel);
                         }
                     });
@@ -1557,7 +1562,7 @@ impl App {
             ui.painter_at(rect).text(
                 rect.center(),
                 Align2::CENTER_CENTER,
-                format!("Não foi possível iniciar o renderizador:\n{e}"),
+                trf!("Could not start the renderer:\n{e}", "Não foi possível iniciar o renderizador:\n{e}"),
                 FontId::proportional(14.0),
                 Color32::from_rgb(235, 110, 110),
             );
@@ -1569,7 +1574,7 @@ impl App {
             ui.painter_at(rect).text(
                 pos2(rect.center().x, rect.bottom() - 18.0),
                 Align2::CENTER_BOTTOM,
-                "Desenhe na vista 3D ou na Planta",
+                tr!("Draw in the 3D view or the Plan view", "Desenhe na vista 3D ou na Planta"),
                 FontId::proportional(13.0),
                 t.text_dim,
             );

@@ -1,5 +1,5 @@
-//! Malha poligonal simples usada pelas peças. Os vértices ficam normalizados
-//! em -0.5..0.5 e são escalados pelo `size` da peça.
+//! Simple polygon mesh used by parts. Vertices are normalized to
+//! -0.5..0.5 and scaled by the part's `size`.
 
 use glam::Vec3;
 use serde::{Deserialize, Serialize};
@@ -33,7 +33,7 @@ impl PolyMesh {
         PolyMesh { verts, faces }
     }
 
-    /// Rampa no padrão do WedgePart do Roblox: lado alto em +Z.
+    /// Wedge following Roblox's WedgePart convention: the high side is at +Z.
     pub fn wedge() -> PolyMesh {
         let verts = vec![
             Vec3::new(-0.5, -0.5, -0.5),
@@ -45,10 +45,10 @@ impl PolyMesh {
         ];
         let faces = vec![
             vec![0, 1, 3, 2], // base
-            vec![2, 3, 5, 4], // fundo
-            vec![0, 4, 5, 1], // rampa
-            vec![0, 2, 4],    // lado -X
-            vec![1, 5, 3],    // lado +X
+            vec![2, 3, 5, 4], // back
+            vec![0, 4, 5, 1], // slope
+            vec![0, 2, 4],    // side -X
+            vec![1, 5, 3],    // side +X
         ];
         PolyMesh { verts, faces }
     }
@@ -67,7 +67,7 @@ impl PolyMesh {
         out
     }
 
-    /// Normal da face (método de Newell) com os vértices escalados por `size`.
+    /// Face normal (Newell's method) with vertices scaled by `size`.
     pub fn face_normal(&self, face: usize, size: Vec3) -> Vec3 {
         let f = &self.faces[face];
         let mut n = Vec3::ZERO;
@@ -83,7 +83,7 @@ impl PolyMesh {
         n.normalize_or_zero()
     }
 
-    /// Compara com outra malha de mesma topologia dentro de uma tolerância.
+    /// Compares with another mesh of the same topology within a tolerance.
     pub fn approx_eq(&self, other: &PolyMesh, eps: f32) -> bool {
         self.faces == other.faces
             && self.verts.len() == other.verts.len()
@@ -108,7 +108,7 @@ pub fn wedge_mesh() -> Rc<PolyMesh> {
     WEDGE.with(|m| m.clone())
 }
 
-/// Interseção raio x triângulo (apenas faces de frente). Retorna `t`.
+/// Ray/triangle intersection (front faces only). Returns `t`.
 pub fn ray_tri(o: Vec3, d: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Option<f32> {
     let e1 = b - a;
     let e2 = c - a;

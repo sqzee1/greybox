@@ -1,8 +1,8 @@
-//! Modelo binário do Roblox (.rbxm): Part, WedgePart, Model e Folder.
+//! Roblox binary model (.rbxm): Part, WedgePart, Model and Folder.
 //!
-//! Malhas editadas não têm equivalente em Part: viram um bloco do tamanho da
-//! caixa envolvente. Uniões viram um Model com as peças de origem (as
-//! negativas saem translúcidas, prontas para usar Union/Negate no Studio).
+//! Edited meshes have no Part equivalent: they become a block the size of
+//! their bounding box. Unions become a Model with the source parts (negative
+//! ones come out translucent, ready for Union/Negate in Studio).
 
 use crate::scene::{Kind, Part, Shape, Tree};
 use glam::{Mat3, Quat, Vec3};
@@ -54,7 +54,7 @@ impl Ctx {
 
     fn part(&mut self, name: &str, p: &Part, parent: i32) {
         if let Some(m) = &p.merged {
-            // União: exporta as peças de origem reposicionadas dentro de um Model.
+            // Union: exports the source parts, repositioned, inside a Model.
             self.stats.unions += 1;
             let id = self.push(MODEL, name, parent);
             let s = p.size / m.size0;
@@ -64,7 +64,7 @@ impl Ctx {
                 self.tree(&t, id);
             }
             if p.negative {
-                // Uma união negativa inteira: marca todas as peças como negativas.
+                // A whole negative union: marks every part as negative.
                 let from = id as usize + 1;
                 for i in &mut self.insts[from..] {
                     if i.class <= WEDGE {
@@ -92,7 +92,7 @@ impl Ctx {
         if p.negative {
             inst.transparency = 0.6;
             inst.color = [255, 90, 90];
-            inst.name = format!("{name} (negativa)");
+            inst.name = trf!("{name} (negative)", "{name} (negativa)");
         }
     }
 
@@ -113,15 +113,15 @@ impl Ctx {
     }
 }
 
-// ---- codificação ---------------------------------------------------------
+// ---- encoding -------------------------------------------------------------
 
 fn string(out: &mut Vec<u8>, s: &str) {
     out.extend((s.len() as u32).to_le_bytes());
     out.extend(s.as_bytes());
 }
 
-/// Grava inteiros de 4 bytes em big-endian intercalado (todos os primeiros
-/// bytes, depois todos os segundos...).
+/// Writes 4-byte integers as interleaved big-endian (all the first bytes,
+/// then all the second bytes...).
 fn interleave(out: &mut Vec<u8>, values: &[u32]) {
     for shift in [24, 16, 8, 0] {
         out.extend(values.iter().map(|v| (v >> shift) as u8));
@@ -137,7 +137,7 @@ fn ints(out: &mut Vec<u8>, values: &[i32]) {
     interleave(out, &t);
 }
 
-/// Referentes: diferenças acumuladas, depois zigzag + intercalado.
+/// Referents: accumulated differences, then zigzag + interleaved.
 fn referents(out: &mut Vec<u8>, values: &[i32]) {
     let mut prev = 0;
     let deltas: Vec<i32> = values
@@ -151,13 +151,13 @@ fn referents(out: &mut Vec<u8>, values: &[i32]) {
     ints(out, &deltas);
 }
 
-/// Float no formato do Roblox: bit de sinal girado para o fim.
+/// Float in Roblox's format: sign bit rotated to the end.
 fn floats(out: &mut Vec<u8>, values: &[f32]) {
     let t: Vec<u32> = values.iter().map(|v| v.to_bits().rotate_left(1)).collect();
     interleave(out, &t);
 }
 
-/// Compressão LZ4 (formato de bloco) simples e gulosa.
+/// Simple, greedy LZ4 compression (block format).
 fn lz4(src: &[u8]) -> Vec<u8> {
     fn emit(out: &mut Vec<u8>, lit: &[u8], m: Option<(usize, usize)>) {
         let ll = lit.len();
@@ -241,7 +241,7 @@ pub fn write(trees: &[Tree], scale: f32) -> (Vec<u8>, Stats) {
     let mut stats = ctx.stats;
     stats.instances = insts.len() - 1;
 
-    // Só as classes realmente usadas entram no arquivo, com ids compactos.
+    // Only the classes actually used go into the file, with compact ids.
     let used: Vec<usize> = (0..4).filter(|c| insts.iter().any(|i| i.class == *c)).collect();
 
     let mut out = Vec::new();
@@ -314,7 +314,7 @@ pub fn write(trees: &[Tree], scale: f32) -> (Vec<u8>, Stats) {
         floats(&mut d, &list.iter().map(|i| i.transparency).collect::<Vec<_>>());
         chunk(&mut out, b"PROP", &d);
 
-        // Material = SmoothPlastic (272); superfícies lisas.
+        // Material = SmoothPlastic (272); smooth surfaces.
         for (name, value) in [("Material", 272u32), ("TopSurface", 0), ("BottomSurface", 0)] {
             let mut d = prop_header(cid, name, 0x12);
             interleave(&mut d, &vec![value; list.len()]);

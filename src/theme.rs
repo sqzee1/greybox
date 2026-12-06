@@ -1,4 +1,4 @@
-//! Temas da interface e da viewport.
+//! Interface and viewport themes.
 
 use eframe::egui::{self, Color32, CornerRadius, Stroke};
 
@@ -48,21 +48,44 @@ macro_rules! theme {
 }
 
 pub const THEMES: &[Theme] = &[
-    //     nome          escuro painel    janela    campo     widget    hover     borda     texto     apagado   destaque  s/destq.  céu topo  céu base  grade
-    theme!("Grafite", true, 0x1e1f22, 0x25262a, 0x151618, 0x2f3136, 0x3a3d44, 0x34363b, 0xdfe1e5, 0x8b8f98, 0x4c9aff, 0xffffff, 0x2a2d33, 0x1a1b1e, 0x9aa3b2),
-    theme!("Meia-noite", true, 0x12151f, 0x181c29, 0x0c0e16, 0x222839, 0x2d3550, 0x262c3f, 0xd7dcec, 0x7d87a6, 0x7aa2f7, 0x0c0e16, 0x1a2036, 0x0d1019, 0x8291c4),
-    theme!("Carbono", true, 0x0a0a0a, 0x121212, 0x000000, 0x1c1c1c, 0x2a2a2a, 0x242424, 0xe6e6e6, 0x808080, 0x2dd4a7, 0x04130f, 0x161616, 0x050505, 0x8a8a8a),
+    //     name          dark   panel     window    field     widget    hover     border    text      dim       accent    on acc.   sky top   sky base  grid
+    theme!("Graphite", true, 0x1e1f22, 0x25262a, 0x151618, 0x2f3136, 0x3a3d44, 0x34363b, 0xdfe1e5, 0x8b8f98, 0x4c9aff, 0xffffff, 0x2a2d33, 0x1a1b1e, 0x9aa3b2),
+    theme!("Midnight", true, 0x12151f, 0x181c29, 0x0c0e16, 0x222839, 0x2d3550, 0x262c3f, 0xd7dcec, 0x7d87a6, 0x7aa2f7, 0x0c0e16, 0x1a2036, 0x0d1019, 0x8291c4),
+    theme!("Carbon", true, 0x0a0a0a, 0x121212, 0x000000, 0x1c1c1c, 0x2a2a2a, 0x242424, 0xe6e6e6, 0x808080, 0x2dd4a7, 0x04130f, 0x161616, 0x050505, 0x8a8a8a),
     theme!("Studio", true, 0x2e2e2e, 0x353535, 0x252525, 0x3f3f3f, 0x4b4b4b, 0x222222, 0xdcdcdc, 0x9a9a9a, 0x35a5ff, 0xffffff, 0x3b4a5c, 0x23272e, 0xa9b4c4),
     theme!("Nord", true, 0x2e3440, 0x353c4a, 0x272c36, 0x3b4252, 0x4c566a, 0x434c5e, 0xeceff4, 0x9aa5b9, 0x88c0d0, 0x2e3440, 0x3b4252, 0x272c36, 0xa3b1c9),
     theme!("Dracula", true, 0x282a36, 0x2f3240, 0x1f2029, 0x383b4d, 0x44475a, 0x3b3e50, 0xf8f8f2, 0x9ea4c2, 0xbd93f9, 0x1f2029, 0x343746, 0x1e1f29, 0xa59fd0),
     theme!("Gruvbox", true, 0x282828, 0x32302f, 0x1d2021, 0x3c3836, 0x504945, 0x45403d, 0xebdbb2, 0xa89984, 0xfabd2f, 0x1d2021, 0x3a3634, 0x1d2021, 0xb8a98c),
     theme!("Solarized", true, 0x002b36, 0x06323d, 0x00212b, 0x0a3d4a, 0x124b5a, 0x0e4350, 0xd5dcd6, 0x7f9aa0, 0x2aa198, 0x00212b, 0x073642, 0x001e26, 0x7fa3a8),
-    theme!("Claro", false, 0xf4f5f7, 0xffffff, 0xffffff, 0xe6e8ec, 0xd8dce3, 0xd3d7de, 0x1f2328, 0x6b7280, 0x2563eb, 0xffffff, 0xdfe6ef, 0xf5f7fa, 0x5d6878),
-    theme!("Papel", false, 0xf3efe6, 0xfbf8f1, 0xfffdf8, 0xe6dfd0, 0xd9d0bd, 0xd6cdbb, 0x3b352b, 0x857b6a, 0xc2571a, 0xffffff, 0xe9e2d2, 0xf7f3ea, 0x8a7f6b),
+    theme!("Light", false, 0xf4f5f7, 0xffffff, 0xffffff, 0xe6e8ec, 0xd8dce3, 0xd3d7de, 0x1f2328, 0x6b7280, 0x2563eb, 0xffffff, 0xdfe6ef, 0xf5f7fa, 0x5d6878),
+    theme!("Paper", false, 0xf3efe6, 0xfbf8f1, 0xfffdf8, 0xe6dfd0, 0xd9d0bd, 0xd6cdbb, 0x3b352b, 0x857b6a, 0xc2571a, 0xffffff, 0xe9e2d2, 0xf7f3ea, 0x8a7f6b),
 ];
 
 pub fn index_of(name: &str) -> usize {
+    // Configs saved by older versions used the Portuguese names.
+    let name = match name {
+        "Grafite" => "Graphite",
+        "Meia-noite" => "Midnight",
+        "Carbono" => "Carbon",
+        "Claro" => "Light",
+        "Papel" => "Paper",
+        other => other,
+    };
     THEMES.iter().position(|t| t.name == name).unwrap_or(0)
+}
+
+impl Theme {
+    /// Name shown in the interface, in the current language.
+    pub fn display_name(&self) -> &'static str {
+        match self.name {
+            "Graphite" => tr!("Graphite", "Grafite"),
+            "Midnight" => tr!("Midnight", "Meia-noite"),
+            "Carbon" => tr!("Carbon", "Carbono"),
+            "Light" => tr!("Light", "Claro"),
+            "Paper" => tr!("Paper", "Papel"),
+            other => other,
+        }
+    }
 }
 
 pub fn apply(ctx: &egui::Context, t: &Theme) {
@@ -91,7 +114,7 @@ pub fn apply(ctx: &egui::Context, t: &Theme) {
 
     w.inactive.bg_fill = t.widget;
     w.inactive.weak_bg_fill = t.widget;
-    // nos temas claros, uma borda fina mantém botões e opções visíveis sobre fundo branco
+    // in light themes, a thin border keeps buttons and options visible on a white background
     w.inactive.bg_stroke = if t.dark { Stroke::NONE } else { Stroke::new(1.0_f32, t.border) };
     w.inactive.fg_stroke = Stroke::new(1.0_f32, t.text);
     w.inactive.corner_radius = r;

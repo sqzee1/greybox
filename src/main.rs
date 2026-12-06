@@ -1,6 +1,9 @@
-//! Greybox — editor 3D leve para blockout de mapas.
+//! Greybox: a lightweight 3D editor for map blockouts.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+// Declared first so `tr!` / `trf!` are in textual scope for every module below.
+#[macro_use]
+mod i18n;
 mod app;
 mod camera;
 mod config;
@@ -24,14 +27,14 @@ fn main() -> eframe::Result {
     let args: Vec<String> = std::env::args().collect();
     if args.get(1).map(String::as_str) == Some("--export") {
         let (Some(input), Some(output)) = (args.get(2), args.get(3)) else {
-            eprintln!("uso: greybox --export <entrada.greybox | --demo> <saida.fbx|glb|gltf|obj|rbxm> [escala]");
+            eprintln!("usage: greybox --export <input.greybox | --demo> <output.fbx|glb|gltf|obj|rbxm> [scale]");
             std::process::exit(2);
         };
         let scale = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(1.0);
         match app::export_cli(input, output, scale) {
             Ok(msg) => println!("{output}: {msg}"),
             Err(e) => {
-                eprintln!("erro: {e}");
+                eprintln!("error: {e}");
                 std::process::exit(1);
             }
         }
@@ -53,7 +56,7 @@ fn main() -> eframe::Result {
             _ => 8,
         },
         renderer: eframe::Renderer::Glow,
-        // Em testes roteirizados a janela pode estar oculta; sem vsync ela não fica presa.
+        // In scripted tests the window may be hidden; without vsync it does not stall.
         vsync: std::env::var_os("GREYBOX_SCRIPT").is_none(),
         ..Default::default()
     };

@@ -1,4 +1,4 @@
-//! glTF 2.0 (.gltf + .bin) e GLB.
+//! glTF 2.0 (.gltf + .bin) and GLB.
 
 use super::{mat_name, materials, ExKind, ExNode};
 use serde_json::{json, Value};

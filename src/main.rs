@@ -1,0 +1,62 @@
+//! Greybox — editor 3D leve para blockout de mapas.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod app;
+mod camera;
+mod config;
+mod csg;
+mod devscript;
+mod export;
+mod icons;
+mod keys;
+mod layout;
+mod mesh;
+mod panels;
+mod presets;
+mod render;
+mod scene;
+mod theme;
+mod viewport;
+
+use eframe::egui;
+
+fn main() -> eframe::Result {
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("--export") {
+        let (Some(input), Some(output)) = (args.get(2), args.get(3)) else {
+            eprintln!("uso: greybox --export <entrada.greybox | --demo> <saida.fbx|glb|gltf|obj|rbxm> [escala]");
+            std::process::exit(2);
+        };
+        let scale = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(1.0);
+        match app::export_cli(input, output, scale) {
+            Ok(msg) => println!("{output}: {msg}"),
+            Err(e) => {
+                eprintln!("erro: {e}");
+                std::process::exit(1);
+            }
+        }
+        return Ok(());
+    }
+
+    let cfg = config::Config::load();
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("Greybox")
+            .with_app_id("greybox")
+            .with_inner_size([1440.0, 860.0])
+            .with_min_inner_size([820.0, 520.0]),
+        depth_buffer: 24,
+        multisampling: match cfg.msaa {
+            0 | 1 => 0,
+            2 | 3 => 2,
+            4..=7 => 4,
+            _ => 8,
+        },
+        renderer: eframe::Renderer::Glow,
+        // Em testes roteirizados a janela pode estar oculta; sem vsync ela não fica presa.
+        vsync: std::env::var_os("GREYBOX_SCRIPT").is_none(),
+        ..Default::default()
+    };
+    let open = args.get(1).filter(|a| !a.starts_with("--")).cloned();
+    eframe::run_native("Greybox", options, Box::new(move |cc| Ok(Box::new(app::App::new(cc, cfg, open)))))
+}

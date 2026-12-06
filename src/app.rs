@@ -1,0 +1,1237 @@
+//! Estado do aplicativo e ações de edição.
+
+use crate::camera::{Camera, View};
+use crate::config::Config;
+use crate::keys::{Cmd, Combo, Keymap};
+use crate::presets::{self, Preset};
+use crate::render::Renderer;
+use crate::scene::*;
+use crate::viewport::Drag;
+use crate::{csg, export, layout, theme};
+use eframe::egui;
+use glam::{Quat, Vec3};
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::{mpsc, Arc, Mutex};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Tool {
+    Select,
+    Move,
+    Scale,
+    Rotate,
+    Block,
+    Wall,
+    Room,
+    Floor,
+    Stairs,
+    Ramp,
+    Pillar,
+    Door,
+    Window,
+    /// Carimba o preset escolhido onde se clica.
+    Stamp,
+}
+
+impl Tool {
+    pub fn is_layout(self) -> bool {
+        !matches!(self, Tool::Select | Tool::Move | Tool::Scale | Tool::Rotate)
+    }
+
+    pub fn hint(self) -> &'static str {
+        match self {
+            Tool::Select => "Clique para selecionar · arraste uma peça para movê-la sobre as superfícies · arraste no vazio para seleção em caixa · duplo clique entra no modelo",
+            Tool::Move => "Arraste as setas para mover no eixo · Shift/Ctrl+clique soma à seleção",
+            Tool::Scale => "Arraste as esferas para redimensionar · Ctrl redimensiona dos dois lados",
+            Tool::Rotate => "Arraste os anéis para girar em torno do eixo",
+            Tool::Block => "Arraste um retângulo no chão, em cima de uma peça ou numa parede · segure {tecla} e mova para puxar a altura",
+            Tool::Wall => "Clique para iniciar e a cada canto da parede · Shift trava em 45° · Enter, Esc, botão direito ou clicar de novo no último ponto termina",
+            Tool::Room => "Arraste um retângulo para criar uma sala com quatro paredes · segure {tecla} e mova para puxar a altura",
+            Tool::Floor => "Arraste um retângulo para criar um piso · segure {tecla} e mova para puxar a espessura",
+            Tool::Stairs => "Arraste na direção da subida para criar uma escada · segure {tecla} e mova para puxar a altura",
+            Tool::Ramp => "Arraste na direção da subida para criar uma rampa · segure {tecla} e mova para puxar a altura",
+            Tool::Pillar => "Clique para colocar um pilar",
+            Tool::Door => "Clique na face de uma parede para abrir uma porta",
+            Tool::Window => "Clique em qualquer ponto de uma parede, piso ou teto para abrir uma janela ali",
+            Tool::Stamp => "Clique para colocar o preset · gire com a tecla de girar · cada clique sorteia de novo as variações",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Elem {
+    Vertex,
+    Edge,
+    Face,
+}
+
+/// Modo de edição de malha de uma peça.
+pub struct MeshEdit {
+    pub part: Id,
+    pub mode: Elem,
+    pub elems: Vec<usize>,
+}
+
+pub struct FlatPart {
+    pub id: Id,
+    pub selected: bool,
+    pub dim: bool,
+    pub pickable: bool,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Act {
+    New,
+    Open,
+    Save,
+    SaveAs,
+    Export,
+    Demo,
+    Quit,
+    Undo,
+    Redo,
+    Cut,
+    Copy,
+    Paste,
+    Duplicate,
+    Delete,
+    SelectAll,
+    GroupModel,
+    GroupFolder,
+    Ungroup,
+    Union,
+    Negate,
+    Separate,
+    Focus,
+    EditMesh,
+    EnterModel(Id),
+    ExitModel,
+    Rename(Id),
+    RotateY,
+    Tilt,
+    Tool(Tool),
+    View(View),
+    Theme(usize),
+    Help,
+    Settings,
+    SavePreset,
+    /// Escolhe um preset e ativa o carimbo.
+    Stamp(usize),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum LeftTab {
+    Explorer,
+    Presets,
+}
+
+/// Janela de configurações (aba aberta e atalho sendo gravado).
+pub struct SettingsDlg {
+    pub tab: usize,
+    /// (comando, posição) aguardando a nova tecla.
+    pub capture: Option<(usize, usize)>,
+    pub note: String,
+    pub filter: String,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Confirm {
+    New,
+    Open,
+    Quit,
+    Demo,
+}
+
+#[derive(Clone, Copy)]
+enum Ask {
+    Open,
+    Save,
+    Export(export::Format),
+}
+
+pub struct ExportDlg {
+    pub format: export::Format,
+    pub scale: f32,
+    pub only_selection: bool,
+}
+
+pub struct Rename {
+    pub id: Id,
+    pub text: String,
+    pub focus: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+struct FileDoc {
+    greybox: u32,
+    root: Vec<Tree>,
+}
+
+pub struct App {
+    pub scene: Scene,
+    undo: Vec<Scene>,
+    redo: Vec<Scene>,
+    pub sel: Vec<Id>,
+    /// Modelo sendo editado por dentro (ROOT = nenhum).
+    pub edit_root: Id,
+    pub cam: Camera,
+    pub tool: Tool,
+    pub params: layout::Params,
+    pub cfg: Config,
+    pub theme: usize,
+
+    pub renderer: Arc<Mutex<Renderer>>,
+    pub dirty: bool,
+    pub dirty_dyn: bool,
+    pub flat: Vec<FlatPart>,
+    pub preview: Vec<Part>,
+    pub preview_drawn: bool,
+
+    pub drag: Drag,
+    pub hover: Option<Id>,
+    pub wall_from: Option<(Vec3, f32)>,
+    pub cursor_pt: Option<Vec3>,
+    pub measure: Option<String>,
+    pub edit: Option<MeshEdit>,
+    pub overlay_rects: Vec<egui::Rect>,
+
+    pub expanded: HashSet<Id>,
+    pub renaming: Option<Rename>,
+    pub search: String,
+    pub last_row: Option<Id>,
+    pub prop_session: bool,
+
+    pub path: Option<PathBuf>,
+    pub modified: bool,
+    title: String,
+    pub clipboard: Vec<Tree>,
+    dialog: Option<mpsc::Receiver<(Ask, Option<PathBuf>)>>,
+    pub export_dlg: Option<ExportDlg>,
+    export_trees: Vec<Tree>,
+    export_scale: f32,
+    pub confirm: Option<Confirm>,
+    allow_close: bool,
+    pub show_help: bool,
+    pub toast: Option<(String, f64, bool)>,
+    pub acts: Vec<Act>,
+
+    pub keys: Keymap,
+    pub settings: Option<SettingsDlg>,
+    pub left_tab: LeftTab,
+    pub presets: Vec<Preset>,
+    pub preset_sel: Option<usize>,
+    pub stamp_seed: u64,
+    pub stamp_yaw: i32,
+    /// Ajuste de altura em andamento: ponto travado e altura ainda sem encaixe.
+    pub lift: Option<(Vec3, f32)>,
+
+    script: Option<crate::devscript::Script>,
+}
+
+impl App {
+    pub fn new(cc: &eframe::CreationContext<'_>, cfg: Config, open: Option<String>) -> App {
+        let theme = theme::index_of(&cfg.theme);
+        theme::apply(&cc.egui_ctx, &theme::THEMES[theme]);
+        let keys = Keymap::load(&cfg.keys);
+        let mut app = App {
+            scene: Scene::new(),
+            undo: Vec::new(),
+            redo: Vec::new(),
+            sel: Vec::new(),
+            edit_root: ROOT,
+            cam: Camera::new(),
+            tool: Tool::Select,
+            params: layout::Params::default(),
+            cfg,
+            theme,
+            renderer: Arc::new(Mutex::new(Renderer::default())),
+            dirty: true,
+            dirty_dyn: false,
+            flat: Vec::new(),
+            preview: Vec::new(),
+            preview_drawn: false,
+            drag: Drag::None,
+            hover: None,
+            wall_from: None,
+            cursor_pt: None,
+            measure: None,
+            edit: None,
+            overlay_rects: Vec::new(),
+            expanded: HashSet::new(),
+            renaming: None,
+            search: String::new(),
+            last_row: None,
+            prop_session: false,
+            path: None,
+            modified: false,
+            title: String::new(),
+            clipboard: Vec::new(),
+            dialog: None,
+            export_dlg: None,
+            export_trees: Vec::new(),
+            export_scale: 1.0,
+            confirm: None,
+            allow_close: false,
+            show_help: false,
+            toast: None,
+            acts: Vec::new(),
+            keys,
+            settings: None,
+            left_tab: LeftTab::Explorer,
+            presets: presets::load(),
+            preset_sel: None,
+            stamp_seed: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(7, |d| d.as_nanos() as u64),
+            stamp_yaw: 0,
+            lift: None,
+            script: std::env::var("GREYBOX_SCRIPT").ok().and_then(|p| crate::devscript::Script::load(&p)),
+        };
+        if let Some(p) = open {
+            app.load(Path::new(&p), 0.0);
+        } else if std::env::var_os("GREYBOX_DEMO").is_some() {
+            app.load_demo();
+        }
+        app
+    }
+
+    pub fn theme(&self) -> &'static theme::Theme {
+        &theme::THEMES[self.theme]
+    }
+
+    // ---- estado básico -----------------------------------------------------
+
+    pub fn push_undo(&mut self) {
+        if self.undo.last().map_or(false, |s| s.same_as(&self.scene)) {
+            return;
+        }
+        self.undo.push(self.scene.clone());
+        if self.undo.len() > 120 {
+            self.undo.remove(0);
+        }
+        self.redo.clear();
+    }
+
+    /// Registra no histórico uma alteração já aplicada (dado o estado anterior).
+    pub fn scene_changed_from(&mut self, before: Scene) {
+        self.undo.push(before);
+        self.redo.clear();
+        self.touch();
+    }
+
+    pub fn touch(&mut self) {
+        self.dirty = true;
+        self.modified = true;
+    }
+
+    pub fn set_sel(&mut self, ids: Vec<Id>) {
+        self.sel = ids;
+        self.dirty = true;
+    }
+
+    pub fn can_undo(&self) -> bool {
+        !self.undo.is_empty()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        !self.redo.is_empty()
+    }
+
+    pub fn say(&mut self, msg: impl Into<String>, error: bool, now: f64) {
+        self.toast = Some((msg.into(), now, error));
+    }
+
+    /// Todas as peças contidas na seleção atual.
+    pub fn selected_parts(&self) -> Vec<Id> {
+        let mut out = Vec::new();
+        for id in self.scene.top_level(&self.sel) {
+            self.scene.parts_under(id, &mut out);
+        }
+        out
+    }
+
+    fn after_restore(&mut self) {
+        let scene = &self.scene;
+        self.sel.retain(|id| scene.exists(*id));
+        if !scene.exists(self.edit_root) || !matches!(scene.node(self.edit_root).kind, Kind::Model) {
+            self.edit_root = ROOT;
+        }
+        if let Some(e) = &mut self.edit {
+            e.elems.clear();
+            if scene.part(e.part).is_none() {
+                self.edit = None;
+            }
+        }
+        self.drag = Drag::None;
+        self.wall_from = None;
+        self.renaming = None;
+        self.hover = None;
+        self.touch();
+    }
+
+    fn undo(&mut self) {
+        while let Some(s) = self.undo.pop() {
+            if s.same_as(&self.scene) {
+                continue;
+            }
+            self.redo.push(std::mem::replace(&mut self.scene, s));
+            self.after_restore();
+            break;
+        }
+    }
+
+    fn redo(&mut self) {
+        if let Some(s) = self.redo.pop() {
+            self.undo.push(std::mem::replace(&mut self.scene, s));
+            self.after_restore();
+        }
+    }
+
+    /// Onde novas peças são criadas: dentro do modelo em edição, se houver.
+    pub fn insert_parent(&self) -> Id {
+        if self.scene.exists(self.edit_root) {
+            self.edit_root
+        } else {
+            ROOT
+        }
+    }
+
+    pub fn reveal(&mut self, id: Id) {
+        let mut p = self.scene.node(id).parent;
+        while p != ROOT {
+            self.expanded.insert(p);
+            p = self.scene.node(p).parent;
+        }
+    }
+
+    // ---- ações de edição ---------------------------------------------------
+
+    fn group(&mut self, kind: Kind, name: &str) {
+        let tops = self.scene.top_level(&self.sel);
+        if tops.is_empty() {
+            return;
+        }
+        self.push_undo();
+        let parent = self.scene.node(tops[0]).parent;
+        let idx = self.scene.index_in_parent(tops[0]);
+        let g = self.scene.add(parent, Some(idx), name, kind);
+        for t in tops {
+            self.scene.reparent(t, g, None);
+        }
+        self.expanded.insert(g);
+        self.set_sel(vec![g]);
+        self.touch();
+    }
+
+    fn ungroup(&mut self) {
+        let groups: Vec<Id> = self
+            .scene
+            .top_level(&self.sel)
+            .into_iter()
+            .filter(|id| self.scene.node(*id).is_container())
+            .collect();
+        if groups.is_empty() {
+            return;
+        }
+        self.push_undo();
+        let mut sel = Vec::new();
+        for g in groups {
+            if self.edit_root == g {
+                self.edit_root = ROOT;
+            }
+            let parent = self.scene.node(g).parent;
+            let idx = self.scene.index_in_parent(g);
+            let children = self.scene.node(g).children.clone();
+            for (k, c) in children.iter().enumerate() {
+                self.scene.reparent(*c, parent, Some(idx + k));
+            }
+            self.scene.remove(g);
+            sel.extend(children);
+        }
+        self.set_sel(sel);
+        self.touch();
+    }
+
+    fn delete(&mut self) {
+        let tops = self.scene.top_level(&self.sel);
+        if tops.is_empty() {
+            return;
+        }
+        self.push_undo();
+        for t in tops {
+            self.scene.remove(t);
+        }
+        self.sel.clear();
+        self.after_restore();
+    }
+
+    fn duplicate(&mut self) {
+        let tops = self.scene.top_level(&self.sel);
+        if tops.is_empty() {
+            return;
+        }
+        self.push_undo();
+        let mut sel = Vec::new();
+        for t in tops {
+            let tree = self.scene.to_tree(t);
+            let parent = self.scene.node(t).parent;
+            let idx = self.scene.index_in_parent(t);
+            sel.push(self.scene.insert_tree(parent, Some(idx + 1), &tree));
+        }
+        self.set_sel(sel);
+        self.touch();
+    }
+
+    fn copy(&mut self, ctx: &egui::Context) {
+        let tops = self.scene.top_level(&self.sel);
+        if tops.is_empty() {
+            return;
+        }
+        self.clipboard = tops.iter().map(|t| self.scene.to_tree(*t)).collect();
+        // Garante que o sistema gere o evento de colar depois.
+        ctx.copy_text(format!("Greybox: {} item(ns)", self.clipboard.len()));
+    }
+
+    fn paste(&mut self) {
+        if self.clipboard.is_empty() {
+            return;
+        }
+        self.push_undo();
+        let parent = self.insert_parent();
+        let trees = self.clipboard.clone();
+        let sel = trees.iter().map(|t| self.scene.insert_tree(parent, None, t)).collect();
+        self.set_sel(sel);
+        self.touch();
+    }
+
+    fn select_all(&mut self) {
+        let root = self.insert_parent();
+        let ids = self
+            .scene
+            .node(root)
+            .children
+            .iter()
+            .copied()
+            .filter(|c| {
+                let n = self.scene.node(*c);
+                n.visible && !n.locked
+            })
+            .collect();
+        self.set_sel(ids);
+    }
+
+    /// Une as peças (e subtrai as negativas), guardando as origens para separar depois.
+    pub fn merge_nodes(&mut self, tops: &[Id]) -> Result<Id, &'static str> {
+        let mut ids = Vec::new();
+        for t in tops {
+            self.scene.parts_under(*t, &mut ids);
+        }
+        let parts: Vec<&Part> = ids.iter().filter_map(|i| self.scene.part(*i)).collect();
+        let positive: Vec<&&Part> = parts.iter().filter(|p| !p.negative).collect();
+        if parts.len() < 2 || positive.is_empty() {
+            return Err("Selecione pelo menos duas peças, sendo uma delas não negativa.");
+        }
+        let mut acc = csg::part_polys(positive[0]);
+        for p in &positive[1..] {
+            acc = csg::union(acc, csg::part_polys(p));
+        }
+        for p in parts.iter().filter(|p| p.negative) {
+            acc = csg::subtract(acc, csg::part_polys(p));
+        }
+        let (center, size, mesh) = csg::to_mesh(&acc).ok_or("A união ficou vazia.")?;
+        let color = positive[0].color;
+        let mut sources: Vec<Tree> = tops.iter().map(|t| self.scene.to_tree(*t)).collect();
+        for s in &mut sources {
+            s.each_part_mut(&mut |p| p.pos -= center);
+        }
+        let part = Part {
+            pos: center,
+            rot: Quat::IDENTITY,
+            size,
+            color,
+            shape: Shape::Mesh(Rc::new(mesh)),
+            negative: false,
+            merged: Some(Rc::new(Merged { sources, size0: size })),
+        };
+        let first = tops[0];
+        let first_node = self.scene.node(first);
+        let name = match &first_node.kind {
+            Kind::Part(p) if !p.negative => first_node.name.clone(),
+            _ => "União".to_string(),
+        };
+        let parent = first_node.parent;
+        let idx = self.scene.index_in_parent(first);
+        let id = self.scene.add(parent, Some(idx), &name, Kind::Part(part));
+        for t in tops {
+            self.scene.remove(*t);
+        }
+        Ok(id)
+    }
+
+    fn union(&mut self, now: f64) {
+        let tops = self.scene.top_level(&self.sel);
+        let before = self.scene.clone();
+        match self.merge_nodes(&tops) {
+            Ok(id) => {
+                self.undo.push(before);
+                self.redo.clear();
+                self.sel = vec![id];
+                self.after_restore();
+            }
+            Err(e) => self.say(e, true, now),
+        }
+    }
+
+    fn separate(&mut self, now: f64) {
+        let merged: Vec<Id> = self
+            .scene
+            .top_level(&self.sel)
+            .into_iter()
+            .filter(|id| self.scene.part(*id).map_or(false, |p| p.merged.is_some()))
+            .collect();
+        if merged.is_empty() {
+            self.say("Selecione uma união para separar.", true, now);
+            return;
+        }
+        self.push_undo();
+        let mut sel = Vec::new();
+        for id in merged {
+            let u = self.scene.part(id).unwrap().clone();
+            let m = u.merged.clone().unwrap();
+            let s = u.size / m.size0;
+            let parent = self.scene.node(id).parent;
+            let idx = self.scene.index_in_parent(id);
+            for (k, src) in m.sources.iter().enumerate() {
+                let mut t = src.clone();
+                t.each_part_mut(&mut |p| place_source(p, &u, s));
+                sel.push(self.scene.insert_tree(parent, Some(idx + k), &t));
+            }
+            self.scene.remove(id);
+        }
+        self.sel = sel;
+        self.after_restore();
+    }
+
+    fn negate(&mut self) {
+        let parts = self.selected_parts();
+        if parts.is_empty() {
+            return;
+        }
+        self.push_undo();
+        for id in parts {
+            if let Some(p) = self.scene.part_mut(id) {
+                p.negative = !p.negative;
+            }
+        }
+        self.touch();
+    }
+
+    /// Gira a seleção em torno do centro dela.
+    pub fn rotate_sel(&mut self, q: Quat) {
+        let parts = self.selected_parts();
+        let Some((lo, hi)) = self.scene.bounds(&parts) else { return };
+        let c = (lo + hi) * 0.5;
+        self.push_undo();
+        for id in parts {
+            if let Some(p) = self.scene.part_mut(id) {
+                p.pos = c + q * (p.pos - c);
+                p.rot = (q * p.rot).normalize();
+            }
+        }
+        self.touch();
+    }
+
+    fn focus(&mut self) {
+        let mut parts = self.selected_parts();
+        if parts.is_empty() {
+            self.scene.parts_under(ROOT, &mut parts);
+        }
+        if let Some((lo, hi)) = self.scene.bounds(&parts) {
+            self.cam.frame(lo, hi);
+        }
+    }
+
+    pub fn exit_edit(&mut self) {
+        if let Some(e) = self.edit.take() {
+            if let Some(p) = self.scene.part_mut(e.part) {
+                p.simplify_shape();
+            }
+            self.dirty = true;
+        }
+    }
+
+    fn toggle_edit_mesh(&mut self, now: f64) {
+        if self.edit.is_some() {
+            self.exit_edit();
+            return;
+        }
+        let parts = self.selected_parts();
+        if parts.len() != 1 {
+            self.say("Selecione uma única peça para editar a malha.", true, now);
+            return;
+        }
+        if self.scene.part(parts[0]).map_or(true, |p| p.merged.is_some()) {
+            self.say("Separe a união antes de editar a malha.", true, now);
+            return;
+        }
+        self.tool = Tool::Select;
+        self.set_sel(vec![parts[0]]);
+        self.edit = Some(MeshEdit { part: parts[0], mode: Elem::Face, elems: Vec::new() });
+    }
+
+    fn enter_model(&mut self, id: Id) {
+        if self.scene.get(id).map_or(false, |n| matches!(n.kind, Kind::Model)) {
+            self.exit_edit();
+            self.edit_root = id;
+            self.expanded.insert(id);
+            self.reveal(id);
+            self.set_sel(Vec::new());
+        }
+    }
+
+    fn exit_model(&mut self) {
+        if self.edit_root == ROOT {
+            return;
+        }
+        let model = self.edit_root;
+        // Sobe um nível: para o modelo pai, se houver.
+        let mut p = self.scene.get(model).map_or(ROOT, |n| n.parent);
+        while p != ROOT && !matches!(self.scene.node(p).kind, Kind::Model) {
+            p = self.scene.node(p).parent;
+        }
+        self.edit_root = p;
+        self.set_sel(if self.scene.exists(model) { vec![model] } else { Vec::new() });
+    }
+
+    /// Esc: cancela o que estiver em andamento, um nível por vez.
+    pub fn escape(&mut self) {
+        if self.settings.is_some() {
+            self.settings = None;
+        } else if self.show_help {
+            self.show_help = false;
+        } else if self.export_dlg.is_some() {
+            self.export_dlg = None;
+        } else if !matches!(self.drag, Drag::None) {
+            self.drag = Drag::None;
+        } else if self.wall_from.is_some() {
+            self.wall_from = None;
+        } else if self.edit.is_some() {
+            self.exit_edit();
+        } else if self.tool != Tool::Select {
+            self.tool = Tool::Select;
+        } else if !self.sel.is_empty() {
+            self.set_sel(Vec::new());
+        } else if self.edit_root != ROOT {
+            self.exit_model();
+        }
+    }
+
+    /// A tecla de ajustar altura (configurável) está pressionada?
+    pub fn lift_down(&self, m: egui::Modifiers) -> bool {
+        match self.cfg.lift_key.as_str() {
+            "Shift" => m.shift,
+            "Alt" => m.alt,
+            _ => m.ctrl || m.command,
+        }
+    }
+
+    pub fn save_keys(&mut self) {
+        self.cfg.keys = self.keys.overrides();
+        self.cfg.save();
+    }
+
+    // ---- presets -----------------------------------------------------------
+
+    /// Guarda a seleção atual como um preset novo.
+    fn save_preset(&mut self, now: f64) {
+        let tops = self.scene.top_level(&self.sel);
+        if tops.is_empty() {
+            self.say("Selecione as peças ou o modelo que quer guardar como preset.", true, now);
+            return;
+        }
+        let name = if tops.len() == 1 { self.scene.node(tops[0]).name.clone() } else { format!("Preset {}", self.presets.len() + 1) };
+        let trees = tops.iter().map(|t| self.scene.to_tree(*t)).collect();
+        match Preset::from_trees(&name, trees) {
+            Some(p) => {
+                self.presets.push(p);
+                self.preset_sel = Some(self.presets.len() - 1);
+                self.left_tab = LeftTab::Presets;
+                presets::save(&self.presets);
+                self.say(format!("Preset \"{name}\" salvo · escolha-o na aba Presets e clique na cena para colocar"), false, now);
+            }
+            None => self.say("A seleção não tem peças para guardar.", true, now),
+        }
+    }
+
+    /// Troca o conteúdo de um preset pela seleção atual, mantendo nome e variações.
+    pub fn update_preset(&mut self, i: usize, now: f64) {
+        let tops = self.scene.top_level(&self.sel);
+        let trees: Vec<Tree> = tops.iter().map(|t| self.scene.to_tree(*t)).collect();
+        let Some(old) = self.presets.get(i) else { return };
+        match Preset::from_trees(&old.name, trees) {
+            Some(mut p) => {
+                p.rand = old.rand.clone();
+                self.presets[i] = p;
+                presets::save(&self.presets);
+                self.say("Preset atualizado com a seleção", false, now);
+            }
+            None => self.say("Selecione as peças que vão substituir o conteúdo do preset.", true, now),
+        }
+    }
+
+    pub fn delete_preset(&mut self, i: usize) {
+        if i >= self.presets.len() {
+            return;
+        }
+        self.presets.remove(i);
+        self.preset_sel = match self.preset_sel {
+            Some(s) if s == i => None,
+            Some(s) if s > i => Some(s - 1),
+            other => other,
+        };
+        if self.preset_sel.is_none() && self.tool == Tool::Stamp {
+            self.tool = Tool::Select;
+        }
+        presets::save(&self.presets);
+    }
+
+    pub fn reroll_stamp(&mut self) {
+        self.stamp_seed = presets::next_seed(self.stamp_seed);
+    }
+
+    pub fn set_tool(&mut self, t: Tool) {
+        if t.is_layout() {
+            self.exit_edit();
+        }
+        self.lift = None;
+        self.wall_from = None;
+        self.drag = Drag::None;
+        self.tool = t;
+    }
+
+    // ---- arquivos ----------------------------------------------------------
+
+    fn reset_scene(&mut self, scene: Scene) {
+        self.scene = scene;
+        self.undo.clear();
+        self.redo.clear();
+        self.sel.clear();
+        self.edit_root = ROOT;
+        self.edit = None;
+        self.expanded.clear();
+        self.after_restore();
+        self.modified = false;
+    }
+
+    fn load_demo(&mut self) {
+        let mut scene = Scene::new();
+        for t in layout::demo() {
+            scene.insert_tree(ROOT, None, &t);
+        }
+        self.reset_scene(scene);
+        self.path = None;
+        self.cam = Camera::new();
+        self.cam.pos = Vec3::new(40.0, 36.0, 52.0);
+        self.cam.yaw = -0.68;
+        self.cam.pitch = -0.52;
+    }
+
+    fn load(&mut self, path: &Path, now: f64) {
+        let res = std::fs::read(path)
+            .map_err(|e| e.to_string())
+            .and_then(|b| serde_json::from_slice::<FileDoc>(&b).map_err(|e| e.to_string()));
+        match res {
+            Ok(doc) => {
+                let mut scene = Scene::new();
+                for t in &doc.root {
+                    scene.insert_tree(ROOT, None, t);
+                }
+                self.reset_scene(scene);
+                self.path = Some(path.to_path_buf());
+                self.focus();
+            }
+            Err(e) => self.say(format!("Não foi possível abrir o arquivo: {e}"), true, now),
+        }
+    }
+
+    fn save(&mut self, path: &Path, now: f64) {
+        let doc = FileDoc { greybox: 1, root: self.scene.to_tree(ROOT).children };
+        let res = serde_json::to_vec(&doc).map_err(|e| e.to_string()).and_then(|b| std::fs::write(path, b).map_err(|e| e.to_string()));
+        match res {
+            Ok(()) => {
+                self.path = Some(path.to_path_buf());
+                self.modified = false;
+                self.say("Projeto salvo", false, now);
+            }
+            Err(e) => self.say(format!("Não foi possível salvar: {e}"), true, now),
+        }
+    }
+
+    fn ask(&mut self, ctx: &egui::Context, what: Ask) {
+        if self.dialog.is_some() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        let ctx = ctx.clone();
+        let dir = self.path.as_ref().and_then(|p| p.parent().map(|d| d.to_path_buf()));
+        let stem = self
+            .path
+            .as_ref()
+            .and_then(|p| p.file_stem().map(|s| s.to_string_lossy().to_string()))
+            .unwrap_or_else(|| "mapa".to_string());
+        std::thread::spawn(move || {
+            let mut d = rfd::FileDialog::new();
+            if let Some(dir) = dir {
+                d = d.set_directory(dir);
+            }
+            let res = match what {
+                Ask::Open => d.add_filter("Projeto Greybox", &["greybox"]).set_title("Abrir projeto").pick_file(),
+                Ask::Save => d
+                    .add_filter("Projeto Greybox", &["greybox"])
+                    .set_file_name(format!("{stem}.greybox"))
+                    .set_title("Salvar projeto")
+                    .save_file(),
+                Ask::Export(f) => d
+                    .add_filter(f.label(), &[f.ext()])
+                    .set_file_name(format!("{stem}.{}", f.ext()))
+                    .set_title("Exportar")
+                    .save_file(),
+            };
+            let _ = tx.send((what, res));
+            ctx.request_repaint();
+        });
+        self.dialog = Some(rx);
+    }
+
+    fn poll_dialog(&mut self, now: f64) {
+        let Some(rx) = &self.dialog else { return };
+        let Ok((what, path)) = rx.try_recv() else { return };
+        self.dialog = None;
+        let Some(mut path) = path else { return };
+        match what {
+            Ask::Open => self.load(&path, now),
+            Ask::Save => {
+                if path.extension().is_none() {
+                    path.set_extension("greybox");
+                }
+                self.save(&path, now);
+            }
+            Ask::Export(fmt) => {
+                if path.extension().is_none() {
+                    path.set_extension(fmt.ext());
+                }
+                let trees = std::mem::take(&mut self.export_trees);
+                match export::export(&trees, &path, fmt, self.export_scale) {
+                    Ok(msg) => self.say(format!("Exportado para {} · {msg}", path.display()), false, now),
+                    Err(e) => self.say(e, true, now),
+                }
+            }
+        }
+    }
+
+    pub fn start_export(&mut self, ctx: &egui::Context, dlg: &ExportDlg) {
+        self.export_trees = if dlg.only_selection {
+            self.scene.top_level(&self.sel).iter().map(|t| self.scene.to_tree(*t)).collect()
+        } else {
+            self.scene.to_tree(ROOT).children
+        };
+        self.export_scale = if dlg.format == export::Format::Rbxm { 1.0 } else { dlg.scale.max(1e-4) };
+        self.ask(ctx, Ask::Export(dlg.format));
+    }
+
+    /// Ações que descartam a cena pedem confirmação se houver alterações.
+    fn guarded(&mut self, c: Confirm, ctx: &egui::Context) {
+        if self.modified && self.scene.count_parts() > 0 {
+            self.confirm = Some(c);
+        } else {
+            self.confirmed(c, ctx);
+        }
+    }
+
+    pub fn confirmed(&mut self, c: Confirm, ctx: &egui::Context) {
+        match c {
+            Confirm::New => {
+                self.reset_scene(Scene::new());
+                self.path = None;
+            }
+            Confirm::Open => self.ask(ctx, Ask::Open),
+            Confirm::Demo => self.load_demo(),
+            Confirm::Quit => {
+                self.allow_close = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+        }
+    }
+
+    pub fn act(&mut self, a: Act, ctx: &egui::Context) {
+        let now = ctx.input(|i| i.time);
+        match a {
+            Act::New => self.guarded(Confirm::New, ctx),
+            Act::Open => self.guarded(Confirm::Open, ctx),
+            Act::Demo => self.guarded(Confirm::Demo, ctx),
+            Act::Quit => self.guarded(Confirm::Quit, ctx),
+            Act::Save => match self.path.clone() {
+                Some(p) => self.save(&p, now),
+                None => self.ask(ctx, Ask::Save),
+            },
+            Act::SaveAs => self.ask(ctx, Ask::Save),
+            Act::Export => {
+                if self.export_dlg.is_none() {
+                    self.export_dlg = Some(ExportDlg { format: export::Format::Fbx, scale: 1.0, only_selection: false });
+                }
+            }
+            Act::Undo => self.undo(),
+            Act::Redo => self.redo(),
+            Act::Cut => {
+                self.copy(ctx);
+                self.delete();
+            }
+            Act::Copy => self.copy(ctx),
+            Act::Paste => self.paste(),
+            Act::Duplicate => self.duplicate(),
+            Act::Delete => self.delete(),
+            Act::SelectAll => self.select_all(),
+            Act::GroupModel => self.group(Kind::Model, "Modelo"),
+            Act::GroupFolder => self.group(Kind::Folder, "Pasta"),
+            Act::Ungroup => self.ungroup(),
+            Act::Union => self.union(now),
+            Act::Negate => self.negate(),
+            Act::Separate => self.separate(now),
+            Act::Focus => self.focus(),
+            Act::EditMesh => self.toggle_edit_mesh(now),
+            Act::EnterModel(id) => self.enter_model(id),
+            Act::ExitModel => self.exit_model(),
+            Act::Rename(id) => {
+                if self.scene.exists(id) && id != ROOT {
+                    self.reveal(id);
+                    self.renaming = Some(Rename { id, text: self.scene.node(id).name.clone(), focus: true });
+                }
+            }
+            Act::RotateY => self.rotate_sel(Quat::from_rotation_y(std::f32::consts::FRAC_PI_2)),
+            Act::Tilt => self.rotate_sel(Quat::from_rotation_x(std::f32::consts::FRAC_PI_2)),
+            Act::Tool(t) => self.set_tool(t),
+            Act::View(v) => self.cam.set_view(v),
+            Act::Theme(i) => {
+                self.theme = i.min(theme::THEMES.len() - 1);
+                self.cfg.theme = self.theme().name.to_string();
+                theme::apply(ctx, self.theme());
+                self.cfg.save();
+            }
+            Act::Help => self.show_help = !self.show_help,
+            Act::Settings => {
+                self.settings = match self.settings.take() {
+                    Some(_) => None,
+                    None => Some(SettingsDlg { tab: 0, capture: None, note: String::new(), filter: String::new() }),
+                }
+            }
+            Act::SavePreset => self.save_preset(now),
+            Act::Stamp(i) => {
+                if i < self.presets.len() {
+                    self.preset_sel = Some(i);
+                    self.stamp_yaw = 0;
+                    self.reroll_stamp();
+                    self.set_tool(Tool::Stamp);
+                }
+            }
+        }
+    }
+
+    /// Executa um comando vindo de um atalho ou de um item de menu.
+    pub fn run_cmd(&mut self, c: Cmd) {
+        let act = match c {
+            Cmd::New => Act::New,
+            Cmd::Open => Act::Open,
+            Cmd::Save => Act::Save,
+            Cmd::SaveAs => Act::SaveAs,
+            Cmd::Export => Act::Export,
+            Cmd::Settings => Act::Settings,
+            Cmd::Undo => Act::Undo,
+            Cmd::Redo => Act::Redo,
+            Cmd::Duplicate => Act::Duplicate,
+            Cmd::Delete => Act::Delete,
+            Cmd::SelectAll => Act::SelectAll,
+            Cmd::Rename => match self.sel.as_slice() {
+                [id] => Act::Rename(*id),
+                _ => return,
+            },
+            Cmd::Confirm => {
+                if self.wall_from.is_some() {
+                    self.wall_from = None;
+                    return;
+                }
+                match self.sel.as_slice() {
+                    [id] => Act::EnterModel(*id),
+                    _ => return,
+                }
+            }
+            Cmd::Cancel => {
+                self.escape();
+                return;
+            }
+            Cmd::GroupModel => Act::GroupModel,
+            Cmd::GroupFolder => Act::GroupFolder,
+            Cmd::Ungroup => Act::Ungroup,
+            Cmd::Union => Act::Union,
+            Cmd::Negate => Act::Negate,
+            Cmd::Separate => Act::Separate,
+            Cmd::EditMesh => Act::EditMesh,
+            Cmd::RotateY => {
+                if self.tool == Tool::Stamp {
+                    self.stamp_yaw = (self.stamp_yaw + 1) % 4;
+                    return;
+                }
+                Act::RotateY
+            }
+            Cmd::Tilt => Act::Tilt,
+            Cmd::SavePreset => Act::SavePreset,
+            Cmd::ToolSelect => Act::Tool(Tool::Select),
+            Cmd::ToolMove => Act::Tool(Tool::Move),
+            Cmd::ToolScale => Act::Tool(Tool::Scale),
+            Cmd::ToolRotate => Act::Tool(Tool::Rotate),
+            Cmd::ToolBlock => Act::Tool(Tool::Block),
+            Cmd::ToolWall => Act::Tool(Tool::Wall),
+            Cmd::ToolRoom => Act::Tool(Tool::Room),
+            Cmd::ToolFloor => Act::Tool(Tool::Floor),
+            Cmd::ToolStairs => Act::Tool(Tool::Stairs),
+            Cmd::ToolRamp => Act::Tool(Tool::Ramp),
+            Cmd::ToolPillar => Act::Tool(Tool::Pillar),
+            Cmd::ToolDoor => Act::Tool(Tool::Door),
+            Cmd::ToolWindow => Act::Tool(Tool::Window),
+            Cmd::Focus => Act::Focus,
+            Cmd::ToggleView => Act::View(if self.cam.view == View::Top { View::Persp } else { View::Top }),
+            Cmd::ViewFront => Act::View(View::Front),
+            Cmd::ViewSide => Act::View(View::Side),
+            Cmd::Help => Act::Help,
+            // Teclas de câmera valem enquanto pressionadas (ver camera_input).
+            Cmd::CamForward | Cmd::CamBack | Cmd::CamLeft | Cmd::CamRight | Cmd::CamUp | Cmd::CamDown => return,
+        };
+        self.acts.push(act);
+    }
+
+    fn shortcuts(&mut self, ctx: &egui::Context) {
+        // Digitando num campo ou gravando um atalho novo: nada dispara.
+        if ctx.wants_keyboard_input() || self.settings.as_ref().map_or(false, |s| s.capture.is_some()) {
+            return;
+        }
+        let mut cmds = Vec::new();
+        let mut acts = Vec::new();
+        ctx.input(|i| {
+            for e in &i.events {
+                match e {
+                    egui::Event::Key { key, pressed: true, modifiers, .. } => {
+                        if let Some(c) = self.keys.find(Combo::from_event(*key, *modifiers)) {
+                            cmds.push(c);
+                        }
+                    }
+                    egui::Event::Copy => acts.push(Act::Copy),
+                    egui::Event::Cut => acts.push(Act::Cut),
+                    egui::Event::Paste(_) => acts.push(Act::Paste),
+                    _ => {}
+                }
+            }
+        });
+        for c in cmds {
+            self.run_cmd(c);
+        }
+        self.acts.extend(acts);
+    }
+
+    fn update_title(&mut self, ctx: &egui::Context) {
+        let name = self
+            .path
+            .as_ref()
+            .and_then(|p| p.file_name().map(|s| s.to_string_lossy().to_string()))
+            .unwrap_or_else(|| "Sem título".to_string());
+        let title = format!("{}{} — Greybox", name, if self.modified { " •" } else { "" });
+        if title != self.title {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
+            self.title = title;
+        }
+    }
+
+    /// Roteiro de testes (GREYBOX_SCRIPT): capturas de tela e encerramento.
+    fn script_hook(&mut self, ctx: &egui::Context) {
+        let Some(script) = &mut self.script else { return };
+        if std::mem::take(&mut script.want_shot) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(Default::default()));
+        }
+        let image = ctx.input(|i| {
+            i.events.iter().find_map(|e| match e {
+                egui::Event::Screenshot { image, .. } => Some(image.clone()),
+                _ => None,
+            })
+        });
+        if let (Some(img), Some(path)) = (image, script.shots.front().cloned()) {
+            script.shots.pop_front();
+            let mut out = format!("P6\n{} {}\n255\n", img.width(), img.height()).into_bytes();
+            for px in &img.pixels {
+                out.extend([px.r(), px.g(), px.b()]);
+            }
+            let _ = std::fs::write(path, out);
+        }
+        if script.quit && script.shots.is_empty() {
+            self.allow_close = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+        ctx.request_repaint();
+    }
+}
+
+impl eframe::App for App {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let now = ctx.input(|i| i.time);
+        self.poll_dialog(now);
+
+        if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close && self.modified && self.scene.count_parts() > 0 {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.confirm = Some(Confirm::Quit);
+        }
+
+        self.shortcuts(ctx);
+        self.top_panel(ctx);
+        self.status_bar(ctx);
+        self.explorer_panel(ctx);
+        self.properties_panel(ctx);
+        egui::CentralPanel::default().frame(egui::Frame::new()).show(ctx, |ui| self.viewport(ui));
+        self.windows(ctx);
+
+        let acts = std::mem::take(&mut self.acts);
+        if !acts.is_empty() {
+            for a in acts {
+                self.act(a, ctx);
+            }
+            ctx.request_repaint();
+        }
+        if !ctx.is_using_pointer() && !ctx.wants_keyboard_input() {
+            self.prop_session = false;
+        }
+        self.update_title(ctx);
+        self.script_hook(ctx);
+    }
+
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw: &mut egui::RawInput) {
+        if let Some(s) = &mut self.script {
+            s.feed(raw);
+        }
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.cfg.save();
+    }
+}
+
+/// Conversão sem interface: `greybox --export entrada.greybox saida.fbx [escala]`.
+pub fn export_cli(input: &str, output: &str, scale: f32) -> Result<String, String> {
+    let trees = if input == "--demo" {
+        layout::demo()
+    } else {
+        let bytes = std::fs::read(input).map_err(|e| format!("{input}: {e}"))?;
+        serde_json::from_slice::<FileDoc>(&bytes).map_err(|e| format!("{input}: {e}"))?.root
+    };
+    let out = Path::new(output);
+    let fmt = out
+        .extension()
+        .and_then(|e| export::Format::from_ext(&e.to_string_lossy()))
+        .ok_or("Formato de saída desconhecido (use .fbx, .glb, .gltf, .obj ou .rbxm)")?;
+    export::export(&trees, out, fmt, scale)
+}

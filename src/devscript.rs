@@ -1,0 +1,151 @@
+//! Roteiro de entrada para testes automatizados (variável GREYBOX_SCRIPT).
+//!
+//! Cada linha é um passo: `move x y`, `down`, `up`, `click x y [right|middle]`,
+//! `dclick x y`, `drag x1 y1 x2 y2 [right|middle]`, `key Nome [ctrl] [shift] [alt]`,
+//! `mods [ctrl] [shift] [alt]`, `scroll dy`, `text abc`, `shot arquivo.ppm`,
+//! `wait quadros`, `sleep ms` e `quit`.
+
+use eframe::egui::{self, pos2, Event, Modifiers, PointerButton, Pos2};
+use std::collections::VecDeque;
+
+enum Step {
+    Ev(Event),
+    Down(PointerButton),
+    Up(PointerButton),
+    Key(egui::Key, bool),
+    Mods(Modifiers),
+    Shot(String),
+    Wait(u32),
+    Sleep(u64),
+    Quit,
+}
+
+pub struct Script {
+    steps: VecDeque<Step>,
+    pub shots: VecDeque<String>,
+    mods: Modifiers,
+    pos: Pos2,
+    wait: u32,
+    pub want_shot: bool,
+    pub quit: bool,
+}
+
+fn mods_from(words: &[&str]) -> Modifiers {
+    let mut m = Modifiers::NONE;
+    for w in words {
+        match *w {
+            "ctrl" => {
+                m.ctrl = true;
+                m.command = true;
+            }
+            "shift" => m.shift = true,
+            "alt" => m.alt = true,
+            _ => {}
+        }
+    }
+    m
+}
+
+fn button(words: &[&str]) -> PointerButton {
+    if words.contains(&"right") {
+        PointerButton::Secondary
+    } else if words.contains(&"middle") {
+        PointerButton::Middle
+    } else {
+        PointerButton::Primary
+    }
+}
+
+impl Script {
+    pub fn load(path: &str) -> Option<Script> {
+        let text = std::fs::read_to_string(path).ok()?;
+        let mut steps = VecDeque::new();
+        let num = |w: &[&str], i: usize| w.get(i).and_then(|s| s.parse::<f32>().ok()).unwrap_or(0.0);
+        for line in text.lines() {
+            let w: Vec<&str> = line.split_whitespace().collect();
+            let Some(cmd) = w.first() else { continue };
+            match *cmd {
+                "move" => steps.push_back(Step::Ev(Event::PointerMoved(pos2(num(&w, 1), num(&w, 2))))),
+                "down" => steps.push_back(Step::Down(button(&w))),
+                "up" => steps.push_back(Step::Up(button(&w))),
+                "click" | "dclick" => {
+                    let b = button(&w);
+                    steps.push_back(Step::Ev(Event::PointerMoved(pos2(num(&w, 1), num(&w, 2)))));
+                    for _ in 0..if *cmd == "dclick" { 2 } else { 1 } {
+                        steps.push_back(Step::Down(b));
+                        steps.push_back(Step::Up(b));
+                    }
+                }
+                "drag" => {
+                    let b = button(&w);
+                    let (a, z) = (pos2(num(&w, 1), num(&w, 2)), pos2(num(&w, 3), num(&w, 4)));
+                    steps.push_back(Step::Ev(Event::PointerMoved(a)));
+                    steps.push_back(Step::Down(b));
+                    for i in 1..=8 {
+                        steps.push_back(Step::Ev(Event::PointerMoved(a + (z - a) * (i as f32 / 8.0))));
+                    }
+                    steps.push_back(Step::Up(b));
+                }
+                "key" => {
+                    if let Some(k) = w.get(1).and_then(|n| egui::Key::from_name(n)) {
+                        steps.push_back(Step::Mods(mods_from(&w[2..])));
+                        steps.push_back(Step::Key(k, true));
+                        steps.push_back(Step::Key(k, false));
+                        steps.push_back(Step::Mods(Modifiers::NONE));
+                    } else {
+                        eprintln!("roteiro: tecla desconhecida em '{line}'");
+                    }
+                }
+                "mods" => steps.push_back(Step::Mods(mods_from(&w[1..]))),
+                "scroll" => steps.push_back(Step::Ev(Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: egui::vec2(0.0, num(&w, 1)),
+                    modifiers: Modifiers::NONE,
+                })),
+                "text" => steps.push_back(Step::Ev(Event::Text(w[1..].join(" ")))),
+                "shot" => steps.push_back(Step::Shot(w.get(1).unwrap_or(&"shot.ppm").to_string())),
+                "wait" => steps.push_back(Step::Wait(num(&w, 1) as u32)),
+                "sleep" => steps.push_back(Step::Sleep(num(&w, 1) as u64)),
+                "copy" => steps.push_back(Step::Ev(Event::Copy)),
+                "cut" => steps.push_back(Step::Ev(Event::Cut)),
+                "paste" => steps.push_back(Step::Ev(Event::Paste(String::new()))),
+                "quit" => steps.push_back(Step::Quit),
+                _ => {}
+            }
+        }
+        Some(Script { steps, shots: VecDeque::new(), mods: Modifiers::NONE, pos: Pos2::ZERO, wait: 6, want_shot: false, quit: false })
+    }
+
+    /// Injeta o próximo passo na entrada bruta do quadro.
+    pub fn feed(&mut self, raw: &mut egui::RawInput) {
+        raw.modifiers = self.mods;
+        if self.wait > 0 {
+            self.wait -= 1;
+            return;
+        }
+        let Some(step) = self.steps.pop_front() else { return };
+        match step {
+            Step::Ev(e) => {
+                if let Event::PointerMoved(p) = &e {
+                    self.pos = *p;
+                }
+                raw.events.push(e);
+            }
+            Step::Down(b) => raw.events.push(Event::PointerButton { pos: self.pos, button: b, pressed: true, modifiers: self.mods }),
+            Step::Up(b) => raw.events.push(Event::PointerButton { pos: self.pos, button: b, pressed: false, modifiers: self.mods }),
+            Step::Key(key, pressed) => raw.events.push(Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: self.mods }),
+            Step::Mods(m) => {
+                self.mods = m;
+                raw.modifiers = m;
+            }
+            Step::Shot(path) => {
+                self.shots.push_back(path);
+                self.want_shot = true;
+                self.wait = 3;
+            }
+            Step::Wait(n) => self.wait = n,
+            Step::Sleep(ms) => std::thread::sleep(std::time::Duration::from_millis(ms)),
+            Step::Quit => self.quit = true,
+        }
+    }
+}

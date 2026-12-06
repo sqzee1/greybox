@@ -7,13 +7,28 @@ glTF, OBJ and RBXM.
 ![3D view](docs/3d.png)
 ![Floor plan view](docs/plan.png)
 
-## Running
+## Download
+
+Ready-made builds for Windows, macOS and Linux are on the
+[Releases page](https://github.com/sqzee1/greybox/releases/latest):
+
+| System | File | How to open |
+| --- | --- | --- |
+| Windows 10/11 | `greybox-windows-x86_64.exe` | run it; there is nothing to install |
+| macOS 11+ (Apple Silicon and Intel) | `greybox-macos-universal.zip` | unzip and drag **Greybox** to Applications |
+| Linux (x86_64) | `greybox-linux-x86_64.tar.gz` | extract and run `./greybox` |
+
+The builds are not signed. On Windows, SmartScreen may ask for confirmation:
+click *More info → Run anyway*. On macOS, the first time, right-click the app,
+choose *Open* and confirm (or run `xattr -cr "/Applications/Greybox.app"`).
+
+## Building from source
 
 Build it with Rust (stable). The result is a single executable with no installer:
-`target/release/greybox` on Linux and `greybox.exe` on Windows 10/11.
+`target/release/greybox` on Linux and macOS, `greybox.exe` on Windows 10/11.
 
 ```sh
-cargo run --release                                   # Linux or Windows
+cargo run --release                                   # Linux, macOS or Windows
 cargo build --release --target x86_64-pc-windows-gnu  # .exe from Linux (needs mingw-w64)
 ```
 
@@ -26,6 +41,7 @@ rsvg-convert -w 256 -h 256 assets/greybox.svg -o ~/.local/share/icons/hicolor/25
 ```
 
 Requires OpenGL 3.3 or newer. On Linux it runs on both Wayland and X11.
+Pushing a `v*` tag makes GitHub Actions build all three systems and publish a release.
 
 ## Language
 

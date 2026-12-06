@@ -48,6 +48,7 @@ picked.
 | Look around | hold the right mouse button and move |
 | Fly | W A S D, Q down, E up (Shift = slow) |
 | Zoom | mouse wheel |
+| Camera speed | hold the right mouse button and scroll the wheel |
 | Pan the view | middle mouse button |
 | Focus the selection | F |
 | Toggle 3D / floor plan | V (or the 3D · Plan · Front · Side buttons) |

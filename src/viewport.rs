@@ -10,6 +10,10 @@ use crate::render::{self, push_seg, FrameParams, LineVtx, MeshBuf, Vtx};
 use crate::scene::*;
 use eframe::egui::{self, pos2, vec2, Align2, Color32, FontId, Pos2, Rect, Sense, Stroke};
 use glam::{Mat4, Quat, Vec2, Vec3};
+
+/// Range of the fly speed (units per second), shared with the settings window.
+pub const CAM_SPEED_MIN: f32 = 4.0;
+pub const CAM_SPEED_MAX: f32 = 400.0;
 use std::collections::HashSet;
 use std::f32::consts::{PI, TAU};
 use std::sync::Arc;
@@ -72,6 +76,7 @@ struct In {
     m_pressed: bool,
     m_down: bool,
     scroll: f32,
+    raw_scroll: f32,
     mods: egui::Modifiers,
     dt: f32,
 }
@@ -600,6 +605,13 @@ impl App {
 
     // ---- input -------------------------------------------------------------
 
+    /// Saves the fly speed once the right button that changed it is released.
+    fn save_speed(&mut self) {
+        if self.speed_scrolled {
+            self.cfg.save();
+        }
+    }
+
     fn camera_input(&mut self, ctx: &egui::Context, inp: &In, over: bool, v: &Vp) {
         let ortho = self.cam.is_ortho();
         let ray = inp.pos.map(|p| self.cam.ray(v.ndc(p), v.aspect));
@@ -615,6 +627,7 @@ impl App {
             Drag::Look => {
                 if !inp.s_down {
                     self.drag = Drag::None;
+                    self.save_speed();
                 } else {
                     self.cam.yaw += inp.delta.x * 0.0045;
                     self.cam.pitch = (self.cam.pitch - inp.delta.y * 0.0045).clamp(-1.55, 1.55);
@@ -623,6 +636,7 @@ impl App {
             Drag::Pan { dist } => {
                 if !(inp.s_down || inp.m_down) {
                     self.drag = Drag::None;
+                    self.save_speed();
                 } else {
                     let (r, u) = (self.cam.right(), self.cam.up());
                     if ortho {
@@ -637,7 +651,21 @@ impl App {
             _ => {}
         }
 
-        if over && inp.scroll != 0.0 {
+        if inp.s_pressed {
+            self.speed_scrolled = false;
+        }
+        // Right button held + wheel: change the fly speed instead of zooming.
+        let now = ctx.input(|i| i.time);
+        if inp.s_down && (over || matches!(self.drag, Drag::Look | Drag::Pan { .. })) {
+            // Raw wheel: one notch (about 40 points) is roughly 20% faster or slower.
+            if inp.raw_scroll != 0.0 {
+                let speed = (self.cfg.cam_speed * (inp.raw_scroll * 0.0045).exp()).clamp(CAM_SPEED_MIN, CAM_SPEED_MAX);
+                self.cfg.cam_speed = speed;
+                self.speed_scrolled = true;
+                self.speed_scroll_t = now;
+                self.say(trf!("Camera speed: {speed:.0}", "Velocidade da câmera: {speed:.0}"), false, now);
+            }
+        } else if over && inp.scroll != 0.0 && now - self.speed_scroll_t > 0.5 {
             if let (Some(p), Some((o, d))) = (inp.pos, ray) {
                 if ortho {
                     let h = self.cam.ortho_h;
@@ -781,7 +809,7 @@ impl App {
                 }
             }
         }
-        if resp.secondary_clicked() {
+        if resp.secondary_clicked() && !self.speed_scrolled {
             if let Some(h) = self.pick(ro, rd, false) {
                 let target = self.select_target(h.id, inp.mods.alt);
                 if !self.sel.contains(&target) {
@@ -950,7 +978,7 @@ impl App {
                 } else if inp.p_pressed && over {
                     self.wall_from = Some((pt, y));
                 }
-                if resp.secondary_clicked() {
+                if resp.secondary_clicked() && !self.speed_scrolled {
                     self.wall_from = None;
                 }
             }
@@ -1293,6 +1321,7 @@ impl App {
                     m_pressed: p.button_pressed(Middle),
                     m_down: p.button_down(Middle),
                     scroll: i.smooth_scroll_delta.y,
+                    raw_scroll: i.raw_scroll_delta.y,
                     mods: i.modifiers,
                     dt: i.stable_dt.min(0.1),
                 },
@@ -1319,7 +1348,7 @@ impl App {
                 self.transform_input(&resp, &inp, over, &v, mouse, ro, rd);
             }
         }
-        if !self.tool.is_layout() || self.edit.is_some() {
+        if (!self.tool.is_layout() || self.edit.is_some()) && !(self.speed_scrolled && !ui.ctx().is_context_menu_open()) {
             resp.context_menu(|ui| {
                 ui.set_min_width(220.0);
                 self.selection_items(ui);

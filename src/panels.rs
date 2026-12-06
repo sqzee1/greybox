@@ -1329,6 +1329,7 @@ impl App {
                             (format!("{} / {}", k(Cmd::CamDown), k(Cmd::CamUp)), tr!("Down / up", "Descer / subir")),
                             (tr!("Shift", "Shift").into(), tr!("Walk slowly", "Andar devagar")),
                             (tr!("Mouse wheel", "Roda do mouse").into(), tr!("Zoom in / out", "Aproximar / afastar")),
+                            (tr!("Right button + wheel", "Botão direito + roda").into(), tr!("Camera speed", "Velocidade da câmera")),
                             (tr!("Middle button + drag", "Botão do meio + arrastar").into(), tr!("Pan the view", "Deslocar a vista")),
                             (k(Cmd::Focus), tr!("Focus on selection", "Focar na seleção")),
                             (k(Cmd::ToggleView), tr!("Toggle 3D / floor plan", "Alternar 3D / planta")),
@@ -1506,7 +1507,7 @@ impl App {
                     section(ui, t, tr!("CAMERA AND EDITING", "CÂMERA E EDIÇÃO"));
                     ui.horizontal(|ui| {
                         ui.label(tr!("Camera speed", "Velocidade da câmera"));
-                        cfg_changed |= ui.add(egui::DragValue::new(&mut self.cfg.cam_speed).range(4.0..=400.0).speed(1.0)).changed();
+                        cfg_changed |= ui.add(egui::DragValue::new(&mut self.cfg.cam_speed).range(crate::viewport::CAM_SPEED_MIN..=crate::viewport::CAM_SPEED_MAX).speed(1.0)).changed();
                     });
                     cfg_changed |= ui
                         .checkbox(&mut self.cfg.collide, tr!("Collide with neighbouring parts while dragging", "Encostar nas peças vizinhas ao arrastar"))
@@ -1611,6 +1612,7 @@ impl App {
                             (tr!("Look around", "Olhar em volta"), tr!("Right button + drag", "Botão direito + arrastar")),
                             (tr!("Pan the view", "Deslocar a vista"), tr!("Middle button + drag", "Botão do meio + arrastar")),
                             (tr!("Zoom in / out", "Aproximar / afastar"), tr!("Mouse wheel", "Roda do mouse")),
+                            (tr!("Camera speed", "Velocidade da câmera"), tr!("Right button + wheel", "Botão direito + roda")),
                             (tr!("Walk slowly", "Andar devagar"), "Shift"),
                         ] {
                             ui.horizontal(|ui| {

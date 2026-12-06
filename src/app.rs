@@ -217,6 +217,11 @@ pub struct App {
     pub preview_drawn: bool,
 
     pub drag: Drag,
+    /// The wheel changed the camera speed during the current right-button hold,
+    /// so releasing the button is not a right-click.
+    pub speed_scrolled: bool,
+    /// When the wheel last changed the speed (the smoothed wheel keeps going briefly).
+    pub speed_scroll_t: f64,
     pub hover: Option<Id>,
     pub wall_from: Option<(Vec3, f32)>,
     pub cursor_pt: Option<Vec3>,
@@ -281,6 +286,8 @@ impl App {
             preview: Vec::new(),
             preview_drawn: false,
             drag: Drag::None,
+            speed_scrolled: false,
+            speed_scroll_t: f64::NEG_INFINITY,
             hover: None,
             wall_from: None,
             cursor_pt: None,

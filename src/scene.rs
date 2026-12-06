@@ -1,0 +1,462 @@
+//! Cena: árvore de pastas, modelos e peças. Os nós ficam em `Rc`, então um
+//! snapshot para desfazer custa só uma cópia de ponteiros.
+
+use crate::mesh::{self, PolyMesh};
+use glam::{Mat3, Quat, Vec3};
+use serde::{Deserialize, Serialize};
+use std::rc::Rc;
+
+pub type Id = u32;
+pub const ROOT: Id = 0;
+pub const DEFAULT_COLOR: [u8; 3] = [163, 162, 165];
+pub const MIN_SIZE: f32 = 0.05;
+
+#[derive(Clone, Serialize, Deserialize)]
+pub enum Shape {
+    Block,
+    Wedge,
+    Mesh(Rc<PolyMesh>),
+}
+
+impl Shape {
+    pub fn mesh(&self) -> Rc<PolyMesh> {
+        match self {
+            Shape::Block => mesh::block_mesh(),
+            Shape::Wedge => mesh::wedge_mesh(),
+            Shape::Mesh(m) => m.clone(),
+        }
+    }
+}
+
+/// Peças de origem de uma união, guardadas relativas ao centro dela.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Merged {
+    pub sources: Vec<Tree>,
+    pub size0: Vec3,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Part {
+    pub pos: Vec3,
+    pub rot: Quat,
+    pub size: Vec3,
+    pub color: [u8; 3],
+    pub shape: Shape,
+    #[serde(default)]
+    pub negative: bool,
+    #[serde(default)]
+    pub merged: Option<Rc<Merged>>,
+}
+
+impl Part {
+    pub fn block(pos: Vec3, size: Vec3, color: [u8; 3]) -> Part {
+        Part { pos, rot: Quat::IDENTITY, size, color, shape: Shape::Block, negative: false, merged: None }
+    }
+
+    pub fn world_verts(&self) -> Vec<Vec3> {
+        self.shape.mesh().verts.iter().map(|v| self.pos + self.rot * (*v * self.size)).collect()
+    }
+
+    pub fn axes(&self) -> [Vec3; 3] {
+        let m = Mat3::from_quat(self.rot);
+        [m.x_axis, m.y_axis, m.z_axis]
+    }
+
+    /// Meia extensão da caixa alinhada ao mundo.
+    pub fn half_extent(&self) -> Vec3 {
+        let m = Mat3::from_quat(self.rot);
+        let h = self.size * 0.5;
+        m.x_axis.abs() * h.x + m.y_axis.abs() * h.y + m.z_axis.abs() * h.z
+    }
+
+    pub fn aabb(&self) -> (Vec3, Vec3) {
+        let e = self.half_extent();
+        (self.pos - e, self.pos + e)
+    }
+
+    /// Interseção com um raio no espaço do mundo: (t, normal no mundo).
+    pub fn ray(&self, o: Vec3, d: Vec3) -> Option<(f32, Vec3)> {
+        let inv = self.rot.inverse();
+        let lo = inv * (o - self.pos);
+        let ld = inv * d;
+        let h = self.size * 0.5;
+        // Teste de fatias contra a caixa local.
+        let mut tmin = f32::NEG_INFINITY;
+        let mut tmax = f32::INFINITY;
+        let mut n = Vec3::ZERO;
+        for i in 0..3 {
+            if ld[i].abs() < 1e-9 {
+                if lo[i].abs() > h[i] {
+                    return None;
+                }
+                continue;
+            }
+            let inv_d = 1.0 / ld[i];
+            let mut t1 = (-h[i] - lo[i]) * inv_d;
+            let mut t2 = (h[i] - lo[i]) * inv_d;
+            let mut s = -1.0;
+            if t1 > t2 {
+                std::mem::swap(&mut t1, &mut t2);
+                s = 1.0;
+            }
+            if t1 > tmin {
+                tmin = t1;
+                n = Vec3::ZERO;
+                n[i] = s;
+            }
+            tmax = tmax.min(t2);
+            if tmin > tmax {
+                return None;
+            }
+        }
+        if tmax < 0.0 {
+            return None;
+        }
+        if let Shape::Block = self.shape {
+            if tmin < 1e-5 {
+                return None; // câmera dentro da caixa
+            }
+            return Some((tmin, self.rot * n));
+        }
+        let m = self.shape.mesh();
+        let mut best: Option<(f32, Vec3)> = None;
+        for (fi, f) in m.faces.iter().enumerate() {
+            let a = m.verts[f[0] as usize] * self.size;
+            for i in 1..f.len().saturating_sub(1) {
+                let b = m.verts[f[i] as usize] * self.size;
+                let c = m.verts[f[i + 1] as usize] * self.size;
+                if let Some(t) = mesh::ray_tri(lo, ld, a, b, c) {
+                    if best.map_or(true, |(bt, _)| t < bt) {
+                        best = Some((t, self.rot * m.face_normal(fi, self.size)));
+                    }
+                }
+            }
+        }
+        best
+    }
+
+    /// Índice da face atingida pelo raio (para o modo de edição de malha).
+    pub fn ray_face(&self, o: Vec3, d: Vec3) -> Option<usize> {
+        let inv = self.rot.inverse();
+        let lo = inv * (o - self.pos);
+        let ld = inv * d;
+        let m = self.shape.mesh();
+        let mut best: Option<(f32, usize)> = None;
+        for (fi, f) in m.faces.iter().enumerate() {
+            let a = m.verts[f[0] as usize] * self.size;
+            for i in 1..f.len().saturating_sub(1) {
+                let b = m.verts[f[i] as usize] * self.size;
+                let c = m.verts[f[i + 1] as usize] * self.size;
+                if let Some(t) = mesh::ray_tri(lo, ld, a, b, c) {
+                    if best.map_or(true, |(bt, _)| t < bt) {
+                        best = Some((t, fi));
+                    }
+                }
+            }
+        }
+        best.map(|b| b.1)
+    }
+
+    /// Recalcula pos/size/malha a partir de vértices no espaço do mundo
+    /// (mantendo a topologia atual).
+    pub fn set_world_verts(&mut self, world: &[Vec3]) {
+        let inv = self.rot.inverse();
+        let local: Vec<Vec3> = world.iter().map(|w| inv * *w).collect();
+        let mut lo = Vec3::splat(f32::INFINITY);
+        let mut hi = Vec3::splat(f32::NEG_INFINITY);
+        for v in &local {
+            lo = lo.min(*v);
+            hi = hi.max(*v);
+        }
+        let c = (lo + hi) * 0.5;
+        let s = (hi - lo).max(Vec3::splat(1e-3));
+        let faces = self.shape.mesh().faces.clone();
+        self.pos = self.rot * c;
+        self.size = s;
+        self.shape = Shape::Mesh(Rc::new(PolyMesh { verts: local.iter().map(|v| (*v - c) / s).collect(), faces }));
+    }
+
+    /// Se a malha editada voltou a ser um bloco ou rampa perfeitos, usa a
+    /// forma primitiva (exporta melhor para o Roblox).
+    pub fn simplify_shape(&mut self) {
+        if let Shape::Mesh(m) = &self.shape {
+            if self.merged.is_some() {
+                return;
+            }
+            if m.approx_eq(&mesh::block_mesh(), 1e-4) {
+                self.shape = Shape::Block;
+            } else if m.approx_eq(&mesh::wedge_mesh(), 1e-4) {
+                self.shape = Shape::Wedge;
+            }
+        }
+    }
+}
+
+/// Converte uma peça de origem (guardada relativa à união) para o espaço do
+/// mundo, acompanhando o que a união foi movida, girada ou redimensionada.
+pub fn place_source(sp: &mut Part, union: &Part, s: Vec3) {
+    let m = Mat3::from_quat(sp.rot);
+    sp.size *= Vec3::new((m.x_axis * s).length(), (m.y_axis * s).length(), (m.z_axis * s).length());
+    sp.pos = union.pos + union.rot * (sp.pos * s);
+    sp.rot = (union.rot * sp.rot).normalize();
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub enum Kind {
+    Folder,
+    Model,
+    Part(Part),
+}
+
+#[derive(Clone)]
+pub struct Node {
+    pub name: String,
+    pub kind: Kind,
+    pub visible: bool,
+    pub locked: bool,
+    pub parent: Id,
+    pub children: Vec<Id>,
+}
+
+impl Node {
+    pub fn is_container(&self) -> bool {
+        !matches!(self.kind, Kind::Part(_))
+    }
+}
+
+/// Subárvore destacada da cena (arquivo salvo, área de transferência, fontes de união).
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Tree {
+    pub name: String,
+    pub kind: Kind,
+    #[serde(default = "yes")]
+    pub visible: bool,
+    #[serde(default)]
+    pub locked: bool,
+    #[serde(default)]
+    pub children: Vec<Tree>,
+}
+
+fn yes() -> bool {
+    true
+}
+
+impl Tree {
+    pub fn part(name: &str, part: Part) -> Tree {
+        Tree { name: name.to_string(), kind: Kind::Part(part), visible: true, locked: false, children: Vec::new() }
+    }
+
+    pub fn group(name: &str, kind: Kind, children: Vec<Tree>) -> Tree {
+        Tree { name: name.to_string(), kind, visible: true, locked: false, children }
+    }
+
+    pub fn each_part(&self, f: &mut dyn FnMut(&Part)) {
+        if let Kind::Part(p) = &self.kind {
+            f(p);
+        }
+        for c in &self.children {
+            c.each_part(f);
+        }
+    }
+
+    pub fn each_part_mut(&mut self, f: &mut dyn FnMut(&mut Part)) {
+        if let Kind::Part(p) = &mut self.kind {
+            f(p);
+        }
+        for c in &mut self.children {
+            c.each_part_mut(f);
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct Scene {
+    nodes: Vec<Option<Rc<Node>>>,
+}
+
+impl Scene {
+    pub fn new() -> Scene {
+        let root = Node {
+            name: "Workspace".into(),
+            kind: Kind::Folder,
+            visible: true,
+            locked: false,
+            parent: ROOT,
+            children: Vec::new(),
+        };
+        Scene { nodes: vec![Some(Rc::new(root))] }
+    }
+
+    pub fn exists(&self, id: Id) -> bool {
+        self.nodes.get(id as usize).map_or(false, |n| n.is_some())
+    }
+
+    pub fn get(&self, id: Id) -> Option<&Node> {
+        self.nodes.get(id as usize).and_then(|n| n.as_deref())
+    }
+
+    pub fn node(&self, id: Id) -> &Node {
+        self.nodes[id as usize].as_deref().expect("nó inexistente")
+    }
+
+    pub fn node_mut(&mut self, id: Id) -> &mut Node {
+        Rc::make_mut(self.nodes[id as usize].as_mut().expect("nó inexistente"))
+    }
+
+    pub fn part(&self, id: Id) -> Option<&Part> {
+        match self.get(id).map(|n| &n.kind) {
+            Some(Kind::Part(p)) => Some(p),
+            _ => None,
+        }
+    }
+
+    pub fn part_mut(&mut self, id: Id) -> Option<&mut Part> {
+        if self.part(id).is_none() {
+            return None;
+        }
+        match &mut self.node_mut(id).kind {
+            Kind::Part(p) => Some(p),
+            _ => None,
+        }
+    }
+
+    pub fn add(&mut self, parent: Id, index: Option<usize>, name: &str, kind: Kind) -> Id {
+        let id = self.nodes.len() as Id;
+        self.nodes.push(Some(Rc::new(Node {
+            name: name.to_string(),
+            kind,
+            visible: true,
+            locked: false,
+            parent,
+            children: Vec::new(),
+        })));
+        let ch = &mut self.node_mut(parent).children;
+        let at = index.unwrap_or(ch.len()).min(ch.len());
+        ch.insert(at, id);
+        id
+    }
+
+    pub fn insert_tree(&mut self, parent: Id, index: Option<usize>, tree: &Tree) -> Id {
+        let id = self.add(parent, index, &tree.name, tree.kind.clone());
+        {
+            let n = self.node_mut(id);
+            n.visible = tree.visible;
+            n.locked = tree.locked;
+        }
+        for c in &tree.children {
+            self.insert_tree(id, None, c);
+        }
+        id
+    }
+
+    pub fn to_tree(&self, id: Id) -> Tree {
+        let n = self.node(id);
+        Tree {
+            name: n.name.clone(),
+            kind: n.kind.clone(),
+            visible: n.visible,
+            locked: n.locked,
+            children: n.children.iter().map(|c| self.to_tree(*c)).collect(),
+        }
+    }
+
+    fn drop_subtree(&mut self, id: Id) {
+        let children = self.node(id).children.clone();
+        for c in children {
+            self.drop_subtree(c);
+        }
+        self.nodes[id as usize] = None;
+    }
+
+    pub fn remove(&mut self, id: Id) {
+        if id == ROOT || !self.exists(id) {
+            return;
+        }
+        let parent = self.node(id).parent;
+        self.node_mut(parent).children.retain(|c| *c != id);
+        self.drop_subtree(id);
+    }
+
+    /// `anc` é o próprio `id` ou um ancestral dele.
+    pub fn is_ancestor(&self, anc: Id, mut id: Id) -> bool {
+        loop {
+            if id == anc {
+                return true;
+            }
+            if id == ROOT {
+                return false;
+            }
+            id = self.node(id).parent;
+        }
+    }
+
+    pub fn index_in_parent(&self, id: Id) -> usize {
+        let p = self.node(id).parent;
+        self.node(p).children.iter().position(|c| *c == id).unwrap_or(0)
+    }
+
+    pub fn reparent(&mut self, id: Id, new_parent: Id, index: Option<usize>) -> bool {
+        if id == ROOT || !self.exists(id) || !self.exists(new_parent) || self.is_ancestor(id, new_parent) {
+            return false;
+        }
+        let old = self.node(id).parent;
+        self.node_mut(old).children.retain(|c| *c != id);
+        let ch = &mut self.node_mut(new_parent).children;
+        let at = index.unwrap_or(ch.len()).min(ch.len());
+        ch.insert(at, id);
+        self.node_mut(id).parent = new_parent;
+        true
+    }
+
+    pub fn parts_under(&self, id: Id, out: &mut Vec<Id>) {
+        let n = self.node(id);
+        if let Kind::Part(_) = n.kind {
+            out.push(id);
+        }
+        for c in &n.children {
+            self.parts_under(*c, out);
+        }
+    }
+
+    pub fn count_parts(&self) -> usize {
+        self.nodes.iter().flatten().filter(|n| matches!(n.kind, Kind::Part(_))).count()
+    }
+
+    /// Verdadeiro se os dois snapshots compartilham exatamente os mesmos nós.
+    pub fn same_as(&self, other: &Scene) -> bool {
+        self.nodes.len() == other.nodes.len()
+            && self.nodes.iter().zip(&other.nodes).all(|(a, b)| match (a, b) {
+                (Some(a), Some(b)) => Rc::ptr_eq(a, b),
+                (None, None) => true,
+                _ => false,
+            })
+    }
+
+    /// Remove da lista os nós que têm um ancestral também na lista.
+    pub fn top_level(&self, ids: &[Id]) -> Vec<Id> {
+        ids.iter()
+            .copied()
+            .filter(|id| self.exists(*id) && *id != ROOT)
+            .filter(|id| {
+                let p = self.node(*id).parent;
+                !ids.iter().any(|o| *o != *id && self.is_ancestor(*o, p) && *o != ROOT)
+            })
+            .collect()
+    }
+
+    /// Caixa alinhada ao mundo que envolve todas as peças dadas.
+    pub fn bounds(&self, parts: &[Id]) -> Option<(Vec3, Vec3)> {
+        let mut lo = Vec3::splat(f32::INFINITY);
+        let mut hi = Vec3::splat(f32::NEG_INFINITY);
+        let mut any = false;
+        for id in parts {
+            if let Some(p) = self.part(*id) {
+                let (a, b) = p.aabb();
+                lo = lo.min(a);
+                hi = hi.max(b);
+                any = true;
+            }
+        }
+        any.then_some((lo, hi))
+    }
+}

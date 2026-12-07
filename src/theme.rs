@@ -20,6 +20,31 @@ pub struct Theme {
     pub grid: Color32,
 }
 
+/// Blends two colors: `t` = 0 gives `a`, 1 gives `b`.
+pub fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
+    let f = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t.clamp(0.0, 1.0)).round() as u8;
+    Color32::from_rgba_premultiplied(f(a.r(), b.r()), f(a.g(), b.g()), f(a.b(), b.b()), f(a.a(), b.a()))
+}
+
+/// Font family used for titles and anything that needs more weight.
+pub fn semibold() -> egui::FontFamily {
+    egui::FontFamily::Name("semibold".into())
+}
+
+/// Loads Inter (regular and semibold) ahead of egui's built-in fonts.
+pub fn install_fonts(ctx: &egui::Context) {
+    use egui::{FontData, FontFamily};
+    let mut fonts = egui::FontDefinitions::default();
+    fonts.font_data.insert("inter".into(), FontData::from_static(include_bytes!("../assets/fonts/Inter-Regular.ttf")).into());
+    fonts.font_data.insert("inter-semibold".into(), FontData::from_static(include_bytes!("../assets/fonts/Inter-SemiBold.ttf")).into());
+    let fallback = fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
+    fonts.families.entry(FontFamily::Proportional).or_default().insert(0, "inter".into());
+    let mut bold = vec!["inter-semibold".to_string()];
+    bold.extend(fallback);
+    fonts.families.insert(semibold(), bold);
+    ctx.set_fonts(fonts);
+}
+
 const fn c(hex: u32) -> Color32 {
     Color32::from_rgb((hex >> 16) as u8, (hex >> 8) as u8, hex as u8)
 }
@@ -75,6 +100,16 @@ pub fn index_of(name: &str) -> usize {
 }
 
 impl Theme {
+    /// Color behind the panels: they sit on it as rounded islands.
+    pub fn backdrop(&self) -> Color32 {
+        mix(self.panel, Color32::BLACK, if self.dark { 0.34 } else { 0.075 })
+    }
+
+    /// Raised surface inside a panel: tiles, cards, inactive buttons.
+    pub fn card(&self) -> Color32 {
+        self.widget
+    }
+
     /// Name shown in the interface, in the current language.
     pub fn display_name(&self) -> &'static str {
         match self.name {
@@ -90,20 +125,24 @@ impl Theme {
 
 pub fn apply(ctx: &egui::Context, t: &Theme) {
     let mut v = if t.dark { egui::Visuals::dark() } else { egui::Visuals::light() };
-    let r = CornerRadius::same(6);
+    let r = CornerRadius::same(7);
+    let shadow = Color32::from_black_alpha(if t.dark { 130 } else { 46 });
     v.panel_fill = t.panel;
     v.window_fill = t.window;
     v.extreme_bg_color = t.field;
     v.faint_bg_color = t.widget;
     v.code_bg_color = t.field;
     v.window_stroke = Stroke::new(1.0_f32, t.border);
-    v.window_corner_radius = CornerRadius::same(10);
-    v.menu_corner_radius = CornerRadius::same(8);
+    v.window_corner_radius = CornerRadius::same(12);
+    v.menu_corner_radius = CornerRadius::same(10);
     v.hyperlink_color = t.accent;
-    v.selection.bg_fill = t.accent;
+    v.selection.bg_fill = mix(t.accent, t.panel, 0.25);
     v.selection.stroke = Stroke::new(1.0_f32, t.on_accent);
-    v.window_shadow.color = Color32::from_black_alpha(if t.dark { 110 } else { 40 });
-    v.popup_shadow.color = Color32::from_black_alpha(if t.dark { 110 } else { 40 });
+    v.window_shadow = egui::Shadow { offset: [0, 10], blur: 32, spread: 0, color: shadow };
+    v.popup_shadow = egui::Shadow { offset: [0, 6], blur: 20, spread: 0, color: shadow };
+    v.override_text_color = None;
+    v.slider_trailing_fill = true;
+    v.handle_shape = egui::style::HandleShape::Circle;
 
     let w = &mut v.widgets;
     w.noninteractive.bg_fill = t.panel;
@@ -121,7 +160,7 @@ pub fn apply(ctx: &egui::Context, t: &Theme) {
 
     w.hovered.bg_fill = t.hover;
     w.hovered.weak_bg_fill = t.hover;
-    w.hovered.bg_stroke = Stroke::new(1.0_f32, t.accent);
+    w.hovered.bg_stroke = Stroke::new(1.0_f32, mix(t.accent, t.hover, 0.35));
     w.hovered.fg_stroke = Stroke::new(1.5_f32, t.text);
     w.hovered.corner_radius = r;
     w.hovered.expansion = 0.0;
@@ -142,15 +181,23 @@ pub fn apply(ctx: &egui::Context, t: &Theme) {
     ctx.set_visuals(v);
     ctx.style_mut(|s| {
         s.spacing.item_spacing = egui::vec2(6.0, 5.0);
-        s.spacing.button_padding = egui::vec2(8.0, 4.0);
-        s.spacing.interact_size.y = 24.0;
+        s.spacing.button_padding = egui::vec2(9.0, 4.0);
+        s.spacing.interact_size.y = 25.0;
         s.spacing.menu_margin = egui::Margin::same(6);
-        s.spacing.window_margin = egui::Margin::same(12);
+        s.spacing.window_margin = egui::Margin::same(14);
+        s.spacing.icon_width = 16.0;
+        s.spacing.icon_spacing = 6.0;
+        // Thin scroll bars that float over the content and widen under the mouse.
+        s.spacing.scroll = egui::style::ScrollStyle::floating();
+        s.spacing.scroll.bar_width = 8.0;
+        s.spacing.scroll.floating_allocated_width = 0.0;
         s.interaction.selectable_labels = false;
+        s.interaction.tooltip_delay = 0.35;
+        s.animation_time = 0.11;
         use egui::{FontFamily::Proportional, FontId, TextStyle};
-        s.text_styles.insert(TextStyle::Body, FontId::new(13.5, Proportional));
-        s.text_styles.insert(TextStyle::Button, FontId::new(13.5, Proportional));
+        s.text_styles.insert(TextStyle::Body, FontId::new(13.0, Proportional));
+        s.text_styles.insert(TextStyle::Button, FontId::new(13.0, Proportional));
         s.text_styles.insert(TextStyle::Small, FontId::new(11.0, Proportional));
-        s.text_styles.insert(TextStyle::Heading, FontId::new(17.0, Proportional));
+        s.text_styles.insert(TextStyle::Heading, FontId::new(15.0, semibold()));
     });
 }

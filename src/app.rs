@@ -33,6 +33,11 @@ pub enum Tool {
     Window,
     /// Places the chosen preset where the user clicks.
     Stamp,
+    /// Prism with `params.sides` sides: triangle, hexagon, cylinder.
+    Prism,
+    /// Cone with `params.cone_sides` sides: pyramid, cone.
+    Cone,
+    Sphere,
 }
 
 impl Tool {
@@ -83,6 +88,15 @@ impl Tool {
                 "Click to place the preset · rotate with the rotate key · each click rerolls the variations",
                 "Clique para colocar o preset · gire com a tecla de girar · cada clique sorteia de novo as variações",
             ),
+            Tool::Prism => tr!(
+                "Drag on the ground or on top of a part · change Sides for a triangle, hexagon or cylinder · hold {key} and move to pull the height",
+                "Arraste no chão ou em cima de uma peça · mude Lados para triângulo, hexágono ou cilindro · segure {key} e mova para puxar a altura",
+            ),
+            Tool::Cone => tr!(
+                "Drag on the ground or on top of a part · 4 sides make a pyramid · hold {key} and move to pull the height",
+                "Arraste no chão ou em cima de uma peça · 4 lados formam uma pirâmide · segure {key} e mova para puxar a altura",
+            ),
+            Tool::Sphere => tr!("Drag on the ground or on top of a part to size the sphere", "Arraste no chão ou em cima de uma peça para dar o tamanho da esfera"),
         }
     }
 }
@@ -150,7 +164,7 @@ pub enum Act {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum LeftTab {
-    Explorer,
+    Create,
     Presets,
 }
 
@@ -201,6 +215,10 @@ pub struct App {
     undo: Vec<Scene>,
     redo: Vec<Scene>,
     pub sel: Vec<Id>,
+    /// Selected door or window: the part it is cut into and its index among the sources.
+    pub open_sel: Option<(Id, usize)>,
+    /// Door or window under the mouse (its cutting part, in world space).
+    pub hover_open: Option<Part>,
     /// Model being edited from the inside (ROOT = none).
     pub edit_root: Id,
     pub cam: Camera,
@@ -266,6 +284,7 @@ impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, cfg: Config, open: Option<String>) -> App {
         crate::i18n::set(crate::i18n::Lang::from_code(&cfg.language));
         let theme = theme::index_of(&cfg.theme);
+        theme::install_fonts(&cc.egui_ctx);
         theme::apply(&cc.egui_ctx, &theme::THEMES[theme]);
         let keys = Keymap::load(&cfg.keys);
         let mut app = App {
@@ -273,6 +292,8 @@ impl App {
             undo: Vec::new(),
             redo: Vec::new(),
             sel: Vec::new(),
+            open_sel: None,
+            hover_open: None,
             edit_root: ROOT,
             cam: Camera::new(),
             tool: Tool::Select,
@@ -314,7 +335,7 @@ impl App {
             acts: Vec::new(),
             keys,
             settings: None,
-            left_tab: LeftTab::Explorer,
+            left_tab: LeftTab::Create,
             presets: presets::load(),
             preset_sel: None,
             stamp_seed: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(7, |d| d.as_nanos() as u64),
@@ -361,6 +382,7 @@ impl App {
 
     pub fn set_sel(&mut self, ids: Vec<Id>) {
         self.sel = ids;
+        self.open_sel = None;
         self.dirty = true;
     }
 
@@ -401,6 +423,10 @@ impl App {
         self.wall_from = None;
         self.renaming = None;
         self.hover = None;
+        self.hover_open = None;
+        if self.selected_opening().is_none() {
+            self.open_sel = None;
+        }
         self.touch();
     }
 
@@ -488,6 +514,10 @@ impl App {
     }
 
     fn delete(&mut self) {
+        // With a door or window selected, Delete closes that opening and keeps the wall.
+        if self.remove_selected_opening() {
+            return;
+        }
         let tops = self.scene.top_level(&self.sel);
         if tops.is_empty() {
             return;
@@ -557,40 +587,18 @@ impl App {
 
     /// Unions the parts (and subtracts the negative ones), keeping the sources so they can be separated later.
     pub fn merge_nodes(&mut self, tops: &[Id]) -> Result<Id, &'static str> {
-        let mut ids = Vec::new();
-        for t in tops {
-            self.scene.parts_under(*t, &mut ids);
+        let trees: Vec<Tree> = tops.iter().map(|t| self.scene.to_tree(*t)).collect();
+        let mut count = 0;
+        for t in &trees {
+            t.each_part(&mut |_| count += 1);
         }
-        let parts: Vec<&Part> = ids.iter().filter_map(|i| self.scene.part(*i)).collect();
-        let positive: Vec<&&Part> = parts.iter().filter(|p| !p.negative).collect();
-        if parts.len() < 2 || positive.is_empty() {
+        if count < 2 {
             return Err(tr!(
                 "Select at least two parts, at least one of them not negative.",
                 "Selecione pelo menos duas peças, sendo uma delas não negativa.",
             ));
         }
-        let mut acc = csg::part_polys(positive[0]);
-        for p in &positive[1..] {
-            acc = csg::union(acc, csg::part_polys(p));
-        }
-        for p in parts.iter().filter(|p| p.negative) {
-            acc = csg::subtract(acc, csg::part_polys(p));
-        }
-        let (center, size, mesh) = csg::to_mesh(&acc).ok_or(tr!("The union came out empty.", "A união ficou vazia."))?;
-        let color = positive[0].color;
-        let mut sources: Vec<Tree> = tops.iter().map(|t| self.scene.to_tree(*t)).collect();
-        for s in &mut sources {
-            s.each_part_mut(&mut |p| p.pos -= center);
-        }
-        let part = Part {
-            pos: center,
-            rot: Quat::IDENTITY,
-            size,
-            color,
-            shape: Shape::Mesh(Rc::new(mesh)),
-            negative: false,
-            merged: Some(Rc::new(Merged { sources, size0: size })),
-        };
+        let part = merge_trees(&trees)?;
         let first = tops[0];
         let first_node = self.scene.node(first);
         let name = match &first_node.kind {
@@ -604,6 +612,86 @@ impl App {
             self.scene.remove(*t);
         }
         Ok(id)
+    }
+
+    // ---- doors and windows -------------------------------------------------
+
+    /// The doors and windows cut into a part: (index among its sources, cutting part in world space).
+    pub fn openings(&self, id: Id) -> Vec<(usize, Part)> {
+        let Some(p) = self.scene.part(id) else { return Vec::new() };
+        union_sources(p)
+            .iter()
+            .enumerate()
+            .filter_map(|(i, t)| match &t.kind {
+                Kind::Part(n) if layout::is_opening(n) => Some((i, n.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The selected door or window, if it still exists: (part, source index, cutting part).
+    pub fn selected_opening(&self) -> Option<(Id, usize, Part)> {
+        let (id, idx) = self.open_sel?;
+        self.openings(id).into_iter().find(|(i, _)| *i == idx).map(|(i, p)| (id, i, p))
+    }
+
+    /// Rebuilds a part from world-space sources, in place (the node keeps its id and name).
+    fn set_union_sources(&mut self, id: Id, trees: Vec<Tree>) -> Result<(), &'static str> {
+        let part = match trees.as_slice() {
+            // Nothing left to cut: back to the plain part.
+            [Tree { kind: Kind::Part(p), .. }] if !p.negative => p.clone(),
+            _ => merge_trees(&trees)?,
+        };
+        match self.scene.part_mut(id) {
+            Some(p) => {
+                *p = part;
+                Ok(())
+            }
+            None => Err(tr!("That part no longer exists.", "Essa peça não existe mais.")),
+        }
+    }
+
+    /// Cuts a door or window into a part. Returns the opening's index among the sources.
+    pub fn add_opening(&mut self, target: Id, name: &str, neg: Part) -> Result<usize, &'static str> {
+        let Some(part) = self.scene.part(target).cloned() else {
+            return Err(tr!("That part no longer exists.", "Essa peça não existe mais."));
+        };
+        let mut trees = if part.merged.is_some() { union_sources(&part) } else { vec![Tree::part(&self.scene.node(target).name, part)] };
+        trees.push(Tree::part(name, neg));
+        let idx = trees.len() - 1;
+        self.set_union_sources(target, trees)?;
+        Ok(idx)
+    }
+
+    /// Takes a door or window out of a part, returning its name and cutting part.
+    pub fn take_opening(&mut self, id: Id, idx: usize) -> Option<(String, Part)> {
+        let mut trees = union_sources(self.scene.part(id)?);
+        let Kind::Part(neg) = trees.get(idx)?.kind.clone() else { return None };
+        let name = trees.remove(idx).name;
+        self.set_union_sources(id, trees).ok()?;
+        Some((name, neg))
+    }
+
+    /// Replaces the cutting part of a door or window (after a resize, for example).
+    pub fn change_opening(&mut self, id: Id, idx: usize, neg: Part) {
+        let Some(part) = self.scene.part(id) else { return };
+        let mut trees = union_sources(part);
+        if let Some(t) = trees.get_mut(idx) {
+            t.kind = Kind::Part(neg);
+            if self.set_union_sources(id, trees).is_ok() {
+                self.touch();
+            }
+        }
+    }
+
+    /// Removes the selected door or window, closing the wall again.
+    pub fn remove_selected_opening(&mut self) -> bool {
+        let Some((id, idx, _)) = self.selected_opening() else { return false };
+        self.push_undo();
+        self.take_opening(id, idx);
+        self.open_sel = None;
+        self.touch();
+        true
     }
 
     fn union(&mut self, now: f64) {
@@ -750,7 +838,13 @@ impl App {
         } else if self.export_dlg.is_some() {
             self.export_dlg = None;
         } else if !matches!(self.drag, Drag::None) {
-            self.drag = Drag::None;
+            // A door or window being carried goes back to where it was.
+            if let Drag::Opening { before, .. } = std::mem::replace(&mut self.drag, Drag::None) {
+                self.scene = before;
+                self.dirty = true;
+            }
+        } else if self.open_sel.is_some() {
+            self.open_sel = None;
         } else if self.wall_from.is_some() {
             self.wall_from = None;
         } else if self.edit.is_some() {
@@ -1153,6 +1247,9 @@ impl App {
             Cmd::ToolPillar => Act::Tool(Tool::Pillar),
             Cmd::ToolDoor => Act::Tool(Tool::Door),
             Cmd::ToolWindow => Act::Tool(Tool::Window),
+            Cmd::ToolCylinder => Act::Tool(Tool::Prism),
+            Cmd::ToolCone => Act::Tool(Tool::Cone),
+            Cmd::ToolSphere => Act::Tool(Tool::Sphere),
             Cmd::Focus => Act::Focus,
             Cmd::ToggleView => Act::View(if self.cam.view == View::Top { View::Persp } else { View::Top }),
             Cmd::ViewFront => Act::View(View::Front),
@@ -1246,9 +1343,10 @@ impl eframe::App for App {
         self.shortcuts(ctx);
         self.top_panel(ctx);
         self.status_bar(ctx);
-        self.explorer_panel(ctx);
-        self.properties_panel(ctx);
-        egui::CentralPanel::default().frame(egui::Frame::new()).show(ctx, |ui| self.viewport(ui));
+        self.left_panel(ctx);
+        self.right_panel(ctx);
+        let backdrop = self.theme().backdrop();
+        egui::CentralPanel::default().frame(egui::Frame::new().fill(backdrop)).show(ctx, |ui| self.viewport(ui));
         self.windows(ctx);
 
         let acts = std::mem::take(&mut self.acts);
@@ -1274,6 +1372,59 @@ impl eframe::App for App {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.cfg.save();
     }
+}
+
+/// Unions world-space trees (subtracting the negative parts) into a single
+/// part that remembers its sources, so it can be separated or edited later.
+pub fn merge_trees(trees: &[Tree]) -> Result<Part, &'static str> {
+    let mut parts: Vec<Part> = Vec::new();
+    for t in trees {
+        t.each_part(&mut |p| parts.push(p.clone()));
+    }
+    let Some(first) = parts.iter().find(|p| !p.negative) else {
+        return Err(tr!(
+            "Select at least two parts, at least one of them not negative.",
+            "Selecione pelo menos duas peças, sendo uma delas não negativa.",
+        ));
+    };
+    // The union keeps the orientation of its first part, so a wall drawn at
+    // an angle still has a tight box after a door is cut into it.
+    let (frame, color) = (first.rot, first.color);
+    let inv = frame.inverse();
+    let local = |p: &mut Part| {
+        p.pos = inv * p.pos;
+        p.rot = (inv * p.rot).normalize();
+    };
+    parts.iter_mut().for_each(local);
+    let mut acc: Option<Vec<csg::Poly>> = None;
+    for p in parts.iter().filter(|p| !p.negative) {
+        let polys = csg::part_polys(p);
+        acc = Some(match acc {
+            Some(a) => csg::union(a, polys),
+            None => polys,
+        });
+    }
+    let mut acc = acc.unwrap_or_default();
+    for p in parts.iter().filter(|p| p.negative) {
+        acc = csg::subtract(acc, csg::part_polys(p));
+    }
+    let (center, size, mesh) = csg::to_mesh(&acc).ok_or(tr!("The union came out empty.", "A união ficou vazia."))?;
+    let mut sources = trees.to_vec();
+    for s in &mut sources {
+        s.each_part_mut(&mut |p| {
+            local(p);
+            p.pos -= center;
+        });
+    }
+    Ok(Part {
+        pos: frame * center,
+        rot: frame,
+        size,
+        color,
+        shape: Shape::Mesh(Rc::new(mesh)),
+        negative: false,
+        merged: Some(Rc::new(Merged { sources, size0: size })),
+    })
 }
 
 /// Headless conversion: `greybox --export input.greybox output.fbx [scale]`.

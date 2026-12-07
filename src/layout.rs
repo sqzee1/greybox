@@ -23,6 +23,13 @@ pub struct Params {
     /// Level (Y height) at which the floor plan is drawn.
     pub base_y: f32,
     pub color: [u8; 3],
+    /// Sides of the next prism (3 = triangle, 6 = hexagon, many = cylinder).
+    pub sides: u8,
+    /// Sides of the next cone (4 = pyramid).
+    pub cone_sides: u8,
+    /// Keeps the base regular (a round cylinder, an even hexagon) instead of
+    /// stretching it to the dragged rectangle.
+    pub regular: bool,
 }
 
 impl Default for Params {
@@ -44,6 +51,9 @@ impl Default for Params {
             extend: true,
             base_y: 0.0,
             color: DEFAULT_COLOR,
+            sides: 32,
+            cone_sides: 32,
+            regular: true,
         }
     }
 }
@@ -62,6 +72,26 @@ pub fn block(a: Vec3, b: Vec3, y: f32, p: &Params) -> Option<Tree> {
     let (lo, hi) = rect(a, b)?;
     let c = (lo + hi) * 0.5;
     Some(boxed(tr!("Block", "Bloco"), Vec3::new(c.x, y + p.height * 0.5, c.z), Vec3::new(hi.x - lo.x, p.height, hi.z - lo.z), p.color))
+}
+
+/// Prism, cone or sphere standing on the dragged rectangle. With `regular`
+/// on, the rectangle grows from the first corner to the shape's natural
+/// proportions; a sphere is always as tall as it is wide.
+pub fn solid(shape: Shape, a: Vec3, b: Vec3, y: f32, p: &Params) -> Option<Tree> {
+    let (lo, hi) = rect(a, b)?;
+    let (mut w, mut d) = (hi.x - lo.x, hi.z - lo.z);
+    let ball = matches!(shape, Shape::Sphere);
+    if p.regular || ball {
+        let aspect = shape.sides().map_or(1.0, crate::mesh::regular_aspect);
+        w = w.max(d / aspect);
+        d = w * aspect;
+    }
+    let h = if ball { w } else { p.height };
+    // Grows away from the corner where the drag started.
+    let c = Vec3::new(a.x + w * 0.5 * (b.x - a.x).signum(), y + h * 0.5, a.z + d * 0.5 * (b.z - a.z).signum());
+    let name = shape.label();
+    let part = Part { shape, ..Part::block(c, Vec3::new(w, h, d), p.color) };
+    Some(Tree::part(name, part))
 }
 
 pub fn floor(a: Vec3, b: Vec3, y: f32, p: &Params) -> Option<Tree> {
@@ -222,6 +252,16 @@ pub fn block_on(pl: &Plane, a: Vec3, b: Vec3, p: &Params) -> Option<Tree> {
     Some(Tree::part(tr!("Block", "Bloco"), part))
 }
 
+/// Color of the negative part behind a door or window. It doubles as the
+/// mark that tells an opening apart from other cutting parts, so openings in
+/// projects saved by older versions can be moved too.
+pub const OPENING_COLOR: [u8; 3] = [255, 90, 90];
+
+/// Is this the cutting part of a door or window made with the Door/Window tools?
+pub fn is_opening(p: &Part) -> bool {
+    p.negative && p.color == OPENING_COLOR && matches!(p.shape, Shape::Block) && p.merged.is_none()
+}
+
 /// Negative part that cuts a door or window into the clicked face.
 /// `sill`: None = door (resting on the bottom of the wall); Some(None) = free
 /// window, centered on the cursor; Some(Some(h)) = window with a fixed sill.
@@ -252,7 +292,7 @@ pub fn opening(target: &Part, point: Vec3, normal: Vec3, w: f32, h: f32, sill: O
         pos: center,
         rot: Quat::from_mat3(&Mat3::from_cols(pl.u, pl.v, n)).normalize(),
         size: Vec3::new(w, height, thick + 0.4),
-        color: [255, 90, 90],
+        color: OPENING_COLOR,
         shape: Shape::Block,
         negative: true,
         merged: None,
@@ -296,5 +336,21 @@ pub fn demo() -> Vec<Tree> {
         pillars.push(pillar(v(x, 28.0), 0.0, &p));
     }
     out.push(Tree::group(tr!("Pillars", "Pilares"), Kind::Folder, pillars));
+
+    // One of each round or many-sided shape.
+    let shape = |shape: Shape, x: f32, z: f32, size: f32, height: f32, color: [u8; 3]| {
+        let pp = Params { height, color, ..p.clone() };
+        solid(shape, v(x, z), v(x + size, z + size), 0.0, &pp)
+    };
+    let shapes: Vec<Tree> = [
+        shape(Shape::Prism(32), 26.0, -22.0, 8.0, 8.0, [86, 170, 170]),
+        shape(Shape::Prism(6), -37.0, 4.0, 7.0, 3.0, [150, 120, 190]),
+        shape(Shape::Cone(32), -36.0, 24.0, 5.0, 7.0, [228, 200, 90]),
+        shape(Shape::Sphere, -12.0, 26.0, 5.0, 5.0, [196, 84, 84]),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    out.push(Tree::group(tr!("Shapes", "Formas"), Kind::Folder, shapes));
     out
 }

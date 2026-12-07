@@ -5,6 +5,7 @@ use crate::keys::Cmd;
 use crate::layout::Plane;
 use crate::camera::View;
 use crate::layout;
+use crate::panels;
 use crate::mesh::PolyMesh;
 use crate::render::{self, push_seg, FrameParams, LineVtx, MeshBuf, Vtx};
 use crate::scene::*;
@@ -64,6 +65,11 @@ pub enum Drag {
     /// Layout drawing: `plane` is the face (wall, ceiling) when it is not the ground.
     Draw { start: Vec3, y: f32, plane: Option<Plane> },
     EditMove { axis: Vec3, origin: Vec3, t0: f32, start: Vec<Vec3>, moved: Vec<u32>, pushed: bool },
+    /// Pressed on a door or window: a click selects it, moving the mouse starts carrying it.
+    OpenPress { start: Pos2, id: Id, idx: usize },
+    /// Carrying a door or window to another spot. `before` is the scene with
+    /// the opening still in place and `off` keeps it from jumping under the mouse.
+    Opening { before: Scene, name: String, neg: Part, door: bool, off: Vec2 },
 }
 
 struct In {
@@ -199,11 +205,48 @@ fn push_box(out: &mut Vec<LineVtx>, c: Vec3, axes: [Vec3; 3], half: Vec3, color:
 fn push_outline(out: &mut Vec<LineVtx>, part: &Part, color: [u8; 4], w: f32) {
     if matches!(part.shape, Shape::Block) || part.merged.is_some() {
         push_box(out, part.pos, part.axes(), part.size * 0.5, color, w);
-    } else {
-        let m = part.shape.mesh();
-        let wv = part.world_verts();
-        for (a, b) in m.edges() {
-            push_seg(out, wv[a as usize], wv[b as usize], color, w);
+        return;
+    }
+    let at = |l: Vec3| part.pos + part.rot * (l * part.size);
+    match part.shape {
+        // A sphere is outlined by its three great circles, not by every facet.
+        Shape::Sphere => {
+            for axis in 0..3 {
+                let (u, v) = ((axis + 1) % 3, (axis + 2) % 3);
+                let pt = |k: usize| {
+                    let a = k as f32 / 48.0 * TAU;
+                    let mut l = Vec3::ZERO;
+                    l[u] = 0.5 * a.cos();
+                    l[v] = 0.5 * a.sin();
+                    at(l)
+                };
+                for k in 0..48 {
+                    push_seg(out, pt(k), pt(k + 1), color, w);
+                }
+            }
+        }
+        // Round prisms and cones: the rims plus four side lines.
+        Shape::Prism(n) | Shape::Cone(n) if n > 12 => {
+            let wv = part.world_verts();
+            let n = n as usize;
+            let cone = matches!(part.shape, Shape::Cone(_));
+            for k in 0..n {
+                push_seg(out, wv[k], wv[(k + 1) % n], color, w);
+                if !cone {
+                    push_seg(out, wv[n + k], wv[n + (k + 1) % n], color, w);
+                }
+            }
+            for q in 0..4 {
+                let k = q * n / 4 % n;
+                push_seg(out, wv[k], if cone { wv[n] } else { wv[n + k] }, color, w);
+            }
+        }
+        _ => {
+            let m = part.shape.mesh();
+            let wv = part.world_verts();
+            for (a, b) in m.edges() {
+                push_seg(out, wv[a as usize], wv[b as usize], color, w);
+            }
         }
     }
 }
@@ -524,10 +567,9 @@ impl App {
                 let Some(p) = self.scene.part(f.id) else { continue };
                 // Only straight parts: ramps, edited meshes and rotated parts do not block.
                 let straight = p.axes().iter().all(|a| a.abs().max_element() > 0.999);
-                if p.negative || !straight || matches!(p.shape, Shape::Wedge) {
-                    continue;
-                }
-                if let (Shape::Mesh(_), None) = (&p.shape, &p.merged) {
+                // Blocks, prisms and unions stop the drag at their box; slopes and round tops do not.
+                let boxy = matches!(p.shape, Shape::Block | Shape::Prism(_)) || p.merged.is_some();
+                if p.negative || !straight || !boxy {
                     continue;
                 }
                 // Unions: the openings (doors, windows) let things through.
@@ -575,6 +617,145 @@ impl App {
             }
         }
         c
+    }
+
+    // ---- doors and windows -------------------------------------------------
+
+    /// Door or window under the ray: (part it is cut into, source index, cutting part).
+    /// The ray counts when it crosses the hole or lands on its inner sides.
+    fn opening_at(&self, ro: Vec3, rd: Vec3) -> Option<(Id, usize, Part)> {
+        let nearest = self.pick(ro, rd, false).map(|h| (h.id, (h.point - ro).dot(rd)));
+        let mut best: Option<(f32, Id, usize, Part)> = None;
+        for f in &self.flat {
+            if !f.pickable {
+                continue;
+            }
+            let Some(p) = self.scene.part(f.id) else { continue };
+            if p.merged.is_none() {
+                continue;
+            }
+            let Some((u0, u1)) = ray_box(p.pos, p.rot, p.size + Vec3::splat(0.02), ro, rd) else { continue };
+            let wall_t = p.ray(ro, rd).map(|h| h.0);
+            for (idx, neg) in self.openings(f.id) {
+                let Some((t0, t1)) = ray_box(neg.pos, neg.rot, neg.size, ro, rd) else { continue };
+                // The stretch of the ray inside both the hole and the wall.
+                let (a, b) = (t0.max(u0).max(0.0), t1.min(u1));
+                if a >= b || wall_t.map_or(false, |t| t < a - 0.02) {
+                    continue;
+                }
+                // Another part in front of the hole hides it.
+                if nearest.map_or(false, |(id, t)| id != f.id && t < a) {
+                    continue;
+                }
+                if best.as_ref().map_or(true, |x| a < x.0) {
+                    best = Some((a, f.id, idx, neg));
+                }
+            }
+        }
+        best.map(|(_, id, idx, neg)| (id, idx, neg))
+    }
+
+    /// Hovering, selecting and carrying doors and windows that already exist.
+    /// Returns true when the mouse belongs to an opening this frame.
+    fn opening_input(&mut self, inp: &In, over: bool, mouse: Pos2, ro: Vec3, rd: Vec3, now: f64) -> bool {
+        self.hover_open = None;
+        match &self.drag {
+            Drag::None => {
+                // Alt reaches whatever is behind the opening.
+                if !over || inp.mods.alt {
+                    return false;
+                }
+                let Some((id, idx, neg)) = self.opening_at(ro, rd) else { return false };
+                self.hover_open = Some(neg);
+                self.hover = None;
+                if inp.p_pressed {
+                    self.drag = Drag::OpenPress { start: mouse, id, idx };
+                }
+                return true;
+            }
+            Drag::OpenPress { .. } | Drag::Opening { .. } => {}
+            _ => return false,
+        }
+        let step = if self.cfg.move_snap_on { self.cfg.move_snap } else { 0.0 };
+        self.hover = None;
+        self.drag = match std::mem::replace(&mut self.drag, Drag::None) {
+            Drag::OpenPress { start, id, idx } => {
+                if !inp.p_down {
+                    // A plain click selects the opening (and the part it belongs to).
+                    let target = self.select_target(id, false);
+                    self.sel = vec![target];
+                    self.open_sel = Some((id, idx));
+                    self.dirty = true;
+                    Drag::None
+                } else if (mouse - start).length() > 4.0 {
+                    self.begin_carry(id, idx, ro, rd).unwrap_or(Drag::None)
+                } else {
+                    Drag::OpenPress { start, id, idx }
+                }
+            }
+            Drag::Opening { before, name, neg, door, off } => {
+                let mut spot = None;
+                if let Some(h) = if over { self.pick(ro, rd, false) } else { None } {
+                    if let Some(target) = self.scene.part(h.id).filter(|t| !t.negative) {
+                        let n = axis_snap(h.normal);
+                        // Same face the opening tool would cut, shifted by where the opening was grabbed.
+                        let flat = if n.y.abs() < 0.7 { Vec3::new(n.x, 0.0, n.z).normalize_or_zero() } else { Vec3::new(0.0, n.y.signum(), 0.0) };
+                        let pl = Plane::new(h.point, flat);
+                        let point = h.point + pl.u * off.x + pl.v * off.y;
+                        let (height, sill) = if door { (neg.size.y - 0.1, None) } else { (neg.size.y, Some(None)) };
+                        spot = layout::opening(target, point, n, neg.size.x, height, sill, step).map(|o| (h.id, o));
+                    }
+                }
+                if inp.p_down {
+                    if let Some((_, o)) = &spot {
+                        self.preview.push(o.clone());
+                    }
+                    Drag::Opening { before, name, neg, door, off }
+                } else {
+                    // Dropped: cut it into the new spot, or put everything back.
+                    let placed = spot.and_then(|(tid, o)| self.add_opening(tid, &name, o).ok().map(|idx| (tid, idx)));
+                    match placed {
+                        Some((tid, idx)) => {
+                            self.scene_changed_from(before);
+                            let target = self.select_target(tid, false);
+                            self.sel = vec![target];
+                            self.open_sel = Some((tid, idx));
+                        }
+                        None => {
+                            self.scene = before;
+                            self.dirty = true;
+                            self.say(
+                                tr!("Drop the opening on a wall, floor or ceiling to move it there.", "Solte a abertura sobre uma parede, piso ou teto para movê-la."),
+                                false,
+                                now,
+                            );
+                        }
+                    }
+                    Drag::None
+                }
+            }
+            other => other,
+        };
+        true
+    }
+
+    /// Lifts a door or window out of its wall so it can be carried somewhere else.
+    fn begin_carry(&mut self, id: Id, idx: usize, ro: Vec3, rd: Vec3) -> Option<Drag> {
+        let before = self.scene.clone();
+        let base = self.scene.part(id)?.aabb().0.y;
+        let (name, neg) = self.take_opening(id, idx)?;
+        // A door reaches below the foot of its wall; a window floats.
+        let door = neg.axes()[1].y > 0.99 && neg.aabb().0.y < base - 0.05;
+        // Where the mouse holds the opening, on its middle plane seen from the camera's side.
+        let z = neg.axes()[2];
+        let facing = if z.dot(rd) < 0.0 { z } else { -z };
+        let den = rd.dot(facing);
+        let grab = if den.abs() > 1e-5 { ro + rd * ((neg.pos - ro).dot(facing) / den) } else { neg.pos };
+        let pl = Plane::new(grab, facing);
+        let off = Vec2::new((neg.pos - grab).dot(pl.u), (neg.pos - grab).dot(pl.v));
+        self.open_sel = None;
+        self.dirty = true;
+        Some(Drag::Opening { before, name, neg, door, off })
     }
 
     fn finish_box(&mut self, v: &Vp, r: Rect, add: bool) {
@@ -837,14 +1018,13 @@ impl App {
             let Some(neg) = layout::opening(part, h.point, axis_snap(h.normal), w, hh, sill, step) else { return };
             if inp.p_pressed {
                 let before = self.scene.clone();
-                let parent = self.scene.node(h.id).parent;
-                let idx = self.scene.index_in_parent(h.id);
-                let nid = self.scene.add(parent, Some(idx + 1), name, Kind::Part(neg));
-                match self.merge_nodes(&[h.id, nid]) {
-                    Ok(id) => {
+                match self.add_opening(h.id, name, neg) {
+                    Ok(idx) => {
                         self.scene_changed_from(before);
-                        let target = self.select_target(id, false);
+                        let target = self.select_target(h.id, false);
                         self.set_sel(vec![target]);
+                        // The new opening starts selected, ready to be resized or removed.
+                        self.open_sel = Some((h.id, idx));
                     }
                     Err(e) => {
                         self.scene = before;
@@ -1003,6 +1183,9 @@ impl App {
                         (Tool::Floor, _) => layout::floor(start, pt, y, p),
                         (Tool::Stairs, _) => layout::stairs(start, pt, y, p),
                         (Tool::Ramp, _) => layout::ramp(start, pt, y, p),
+                        (Tool::Prism, _) => layout::solid(Shape::Prism(p.sides), start, pt, y, p),
+                        (Tool::Cone, _) => layout::solid(Shape::Cone(p.cone_sides), start, pt, y, p),
+                        (Tool::Sphere, _) => layout::solid(Shape::Sphere, start, pt, y, p),
                         _ => None,
                     };
                     let d = pt - start;
@@ -1275,6 +1458,13 @@ impl App {
         for p in &self.preview {
             push_outline(&mut out, p, if p.negative { [255, 84, 84, 255] } else { accent }, 1.6);
         }
+        // Doors and windows: the one under the mouse and the selected one.
+        if let Some(p) = &self.hover_open {
+            push_box(&mut out, p.pos, p.axes(), p.size * 0.5, col(HOT, 255), 2.0);
+        }
+        if let Some((_, _, p)) = self.selected_opening() {
+            push_box(&mut out, p.pos, p.axes(), p.size * 0.5, col(HOT, 255), 2.6);
+        }
         if let Some(c) = self.cursor_pt {
             let s = (self.cam.world_per_px(c, v.rect.height()) * 9.0).max(0.05);
             push_seg(&mut out, c - Vec3::X * s, c + Vec3::X * s, accent, 2.0);
@@ -1342,6 +1532,8 @@ impl App {
             let (ro, rd) = self.cam.ray(v.ndc(mouse), aspect);
             if self.edit.is_some() {
                 self.edit_input(&inp, over, &v, mouse, ro, rd);
+            } else if matches!(self.tool, Tool::Select | Tool::Door | Tool::Window) && self.opening_input(&inp, over, mouse, ro, rd, now) {
+                // The mouse is busy with a door or window that already exists.
             } else if self.tool.is_layout() {
                 self.layout_input(&resp, &inp, over, &v, ro, rd, now);
             } else {
@@ -1544,48 +1736,59 @@ impl App {
     fn viewport_ui(&mut self, ui: &mut egui::Ui, rect: Rect, error: Option<String>) {
         let t = self.theme();
         let mut rects = Vec::new();
-        let frame = egui::Frame::new().fill(t.panel.gamma_multiply(0.94)).stroke(Stroke::new(1.0_f32, t.border)).corner_radius(8).inner_margin(egui::Margin::same(4));
+        let glass = t.panel.gamma_multiply(0.94);
+        let frame = egui::Frame::new().fill(glass).stroke(Stroke::new(1.0_f32, t.border)).corner_radius(10);
 
-        let r = Rect::from_min_size(rect.left_top() + vec2(10.0, 10.0), vec2(320.0, 34.0));
+        // The viewport is an island too: round its corners over the 3D image.
+        round_corners(ui.painter(), rect, panels::ISLAND_R as f32, t.backdrop(), t.border);
+
+        let r = Rect::from_min_size(rect.left_top() + vec2(10.0, 10.0), vec2(rect.width() - 20.0, 32.0));
         let out = ui.allocate_new_ui(egui::UiBuilder::new().max_rect(r), |ui| {
-            frame.show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 2.0;
-                    for (view, label, tip) in [
-                        (View::Persp, "3D", tr!("Perspective view", "Vista em perspectiva")),
-                        (View::Top, tr!("Plan", "Planta"), tr!("Top-down view, like a 2D floor plan", "Vista de cima, como uma planta 2D")),
-                        (View::Front, tr!("Front", "Frente"), tr!("Front view", "Vista frontal")),
-                        (View::Side, tr!("Side", "Lado"), tr!("Side view", "Vista lateral")),
-                    ] {
-                        if ui.selectable_label(self.cam.view == view, label).on_hover_text(tip).clicked() {
-                            self.acts.push(Act::View(view));
-                        }
+            frame
+                .show(ui, |ui| {
+                    let views = [(View::Persp, "3D"), (View::Top, tr!("Plan", "Planta")), (View::Front, tr!("Front", "Frente")), (View::Side, tr!("Side", "Lado"))];
+                    if let Some(view) = panels::segmented(ui, t, "views", &views, self.cam.view, false, Color32::TRANSPARENT) {
+                        self.acts.push(Act::View(view));
                     }
-                });
-            })
-            .response
-            .rect
-        });
-        rects.push(out.inner);
-
-        if self.edit_root != ROOT && self.scene.exists(self.edit_root) {
-            let name = self.scene.node(self.edit_root).name.clone();
-            let r = Rect::from_center_size(pos2(rect.center().x, rect.top() + 27.0), vec2(420.0, 34.0));
-            let out = ui.allocate_new_ui(egui::UiBuilder::new().max_rect(r).layout(egui::Layout::top_down(egui::Align::Center)), |ui| {
-                frame.show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new(tr!("Editing model", "Editando modelo")).color(t.text_dim));
-                        ui.label(egui::RichText::new(name).strong().color(t.accent));
-                        if ui.button(tr!("Exit", "Sair")).on_hover_text(tr!("Go back to selecting the whole model (Esc)", "Voltar a selecionar o modelo inteiro (Esc)")).clicked() {
-                            self.acts.push(Act::ExitModel);
-                        }
-                    });
                 })
                 .response
                 .rect
-            });
-            rects.push(out.inner);
+        });
+        rects.push(out.inner);
+
+        // Centered at the top: what is being edited, with the way out.
+        let mut top = rect.top() + 10.0;
+        let pill = frame.inner_margin(egui::Margin::symmetric(8, 4));
+        if self.edit_root != ROOT && self.scene.exists(self.edit_root) && rect.width() > 560.0 {
+            let name = self.scene.node(self.edit_root).name.clone();
+            let mut exit = false;
+            rects.push(centered_pill(ui, rect, pill, "model", top, |ui| {
+                ui.label(egui::RichText::new(tr!("Editing model", "Editando modelo")).color(t.text_dim));
+                ui.label(panels::semi(name, 13.0).color(t.accent));
+                exit = ui.button(tr!("Exit", "Sair")).on_hover_text(tr!("Go back to selecting the whole model (Esc)", "Voltar a selecionar o modelo inteiro (Esc)")).clicked();
+            }));
+            if exit {
+                self.acts.push(Act::ExitModel);
+            }
+            top += 42.0;
         }
+        if let Some(edit) = &mut self.edit {
+            let mut done = false;
+            rects.push(centered_pill(ui, rect, pill, "mesh", top, |ui| {
+                ui.label(panels::semi(tr!("Edit Mesh", "Editar malha"), 13.0).color(t.accent));
+                let modes = [(Elem::Vertex, tr!("Vertices", "Vértices")), (Elem::Edge, tr!("Edges", "Arestas")), (Elem::Face, tr!("Faces", "Faces"))];
+                if let Some(mode) = panels::segmented(ui, t, "elems", &modes, edit.mode, false, t.field) {
+                    edit.mode = mode;
+                    edit.elems.clear();
+                }
+                done = panels::accent_btn(ui, t, None, tr!("Done", "Concluir")).clicked();
+            }));
+            if done {
+                self.acts.push(Act::EditMesh);
+            }
+        }
+
+        rects.push(self.axis_gizmo(ui, rect));
 
         if let Some(e) = error {
             ui.painter_at(rect).text(
@@ -1596,20 +1799,96 @@ impl App {
                 Color32::from_rgb(235, 110, 110),
             );
         }
-        if matches!(self.tool, Tool::Block | Tool::Wall | Tool::Room | Tool::Floor | Tool::Stairs | Tool::Ramp | Tool::Pillar)
-            && matches!(self.cam.view, View::Front | View::Side)
-            && self.tool != Tool::Stamp
-        {
-            ui.painter_at(rect).text(
-                pos2(rect.center().x, rect.bottom() - 18.0),
-                Align2::CENTER_BOTTOM,
-                tr!("Draw in the 3D view or the Plan view", "Desenhe na vista 3D ou na Planta"),
-                FontId::proportional(13.0),
-                t.text_dim,
-            );
+        if self.tool.is_layout() && !matches!(self.tool, Tool::Door | Tool::Window | Tool::Stamp) && matches!(self.cam.view, View::Front | View::Side) {
+            let p = ui.painter_at(rect);
+            let galley = p.layout_no_wrap(tr!("Draw in the 3D view or the Plan view", "Desenhe na vista 3D ou na Planta").to_string(), FontId::proportional(12.5), t.text);
+            let r = Rect::from_center_size(pos2(rect.center().x, rect.bottom() - 28.0), galley.size() + vec2(24.0, 12.0));
+            p.rect_filled(r, 9.0, glass);
+            p.rect_stroke(r, 9.0, Stroke::new(1.0_f32, t.border), egui::StrokeKind::Inside);
+            p.galley(r.center() - galley.size() * 0.5, galley, t.text);
         }
         self.overlay_rects = rects;
     }
+
+    /// The three axes as the camera sees them. Clicking a letter looks along
+    /// that axis; clicking it again goes back to the 3D view.
+    fn axis_gizmo(&mut self, ui: &mut egui::Ui, rect: Rect) -> Rect {
+        let t = self.theme();
+        let c = rect.right_top() + vec2(-48.0, 48.0);
+        let area = Rect::from_center_size(c, vec2(76.0, 76.0));
+        if rect.width() < 420.0 || rect.height() < 220.0 {
+            return Rect::NOTHING;
+        }
+        let (right, up, fwd) = (self.cam.right(), self.cam.up(), self.cam.forward());
+        let p = ui.painter_at(rect);
+        let hovered = ui.rect_contains_pointer(area);
+        p.circle_filled(c, 37.0, t.panel.gamma_multiply(if hovered { 0.6 } else { 0.28 }));
+        let views = [View::Side, View::Top, View::Front];
+        let mut ends: Vec<(f32, Pos2, usize, bool)> = Vec::new();
+        for (i, axis) in [Vec3::X, Vec3::Y, Vec3::Z].into_iter().enumerate() {
+            for positive in [true, false] {
+                let d = if positive { axis } else { -axis };
+                ends.push((d.dot(fwd), c + vec2(d.dot(right), -d.dot(up)) * 25.0, i, positive));
+            }
+        }
+        // Far ends first, so the near ones are drawn over them.
+        ends.sort_by(|a, b| b.0.total_cmp(&a.0));
+        for (_, at, i, positive) in ends {
+            let color = AXIS_COLORS[i];
+            if !positive {
+                p.circle_filled(at, 4.5, crate::theme::mix(t.panel, color, 0.55));
+                continue;
+            }
+            let resp = ui.interact(Rect::from_center_size(at, vec2(19.0, 19.0)), ui.id().with(("axis", i)), Sense::click());
+            let on = self.cam.view == views[i];
+            p.line_segment([c, at], Stroke::new(2.0_f32, color));
+            p.circle_filled(at, if resp.hovered() { 9.5 } else { 8.5 }, color);
+            if on {
+                p.circle_stroke(at, 10.5, Stroke::new(1.5_f32, t.text));
+            }
+            p.text(at, Align2::CENTER_CENTER, ["X", "Y", "Z"][i], FontId::new(10.5, crate::theme::semibold()), Color32::from_gray(20));
+            let tip = [tr!("Side view", "Vista lateral"), tr!("Plan, seen from above", "Planta, vista de cima"), tr!("Front view", "Vista frontal")][i];
+            if resp.on_hover_text(tip).clicked() {
+                self.acts.push(Act::View(if on { View::Persp } else { views[i] }));
+            }
+        }
+        area
+    }
+}
+
+/// A floating bar centered at the top of the viewport. Its width is only
+/// known after it is laid out, so it is centered using last frame's width.
+fn centered_pill(ui: &mut egui::Ui, rect: Rect, frame: egui::Frame, key: &str, top: f32, add: impl FnOnce(&mut egui::Ui)) -> Rect {
+    let id = egui::Id::new(("viewport_pill", key));
+    let w: f32 = ui.ctx().data(|d| d.get_temp(id)).unwrap_or(280.0);
+    let at = Rect::from_min_size(pos2(rect.center().x - w * 0.5, top), vec2(520.0, 36.0));
+    let out = ui.allocate_new_ui(egui::UiBuilder::new().max_rect(at), |ui| frame.show(ui, |ui| ui.horizontal(add)).response.rect).inner;
+    if (out.width() - w).abs() > 0.5 {
+        ui.ctx().data_mut(|d| d.insert_temp(id, out.width()));
+        ui.ctx().request_repaint();
+    }
+    out
+}
+
+/// Covers the four corners of `rect` with the backdrop color, leaving a
+/// rounded rectangle, and outlines it.
+fn round_corners(p: &egui::Painter, rect: Rect, r: f32, bg: Color32, border: Color32) {
+    let mut m = egui::Mesh::default();
+    for (corner, sx, sy) in [(rect.left_top(), 1.0, 1.0), (rect.right_top(), -1.0, 1.0), (rect.right_bottom(), -1.0, -1.0), (rect.left_bottom(), 1.0, -1.0)] {
+        let center = corner + vec2(sx * r, sy * r);
+        let base = m.vertices.len() as u32;
+        m.colored_vertex(corner, bg);
+        const N: u32 = 8;
+        for k in 0..=N {
+            let a = k as f32 / N as f32 * std::f32::consts::FRAC_PI_2;
+            m.colored_vertex(center - vec2(sx * r * a.sin(), sy * r * a.cos()), bg);
+        }
+        for k in 0..N {
+            m.add_triangle(base, base + 1 + k, base + 2 + k);
+        }
+    }
+    p.add(egui::Shape::mesh(m));
+    p.rect_stroke(rect, r, Stroke::new(1.0_f32, border), egui::StrokeKind::Inside);
 }
 
 fn arrow(p: &egui::Painter, a: Pos2, b: Pos2, c: Color32) {

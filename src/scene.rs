@@ -16,6 +16,11 @@ pub enum Shape {
     Block,
     Wedge,
     Mesh(Rc<PolyMesh>),
+    /// Upright prism with this many sides (3 = triangle, 6 = hexagon, many = cylinder).
+    Prism(u8),
+    /// Cone with this many sides at the base (4 = pyramid).
+    Cone(u8),
+    Sphere,
 }
 
 impl Shape {
@@ -24,6 +29,43 @@ impl Shape {
             Shape::Block => mesh::block_mesh(),
             Shape::Wedge => mesh::wedge_mesh(),
             Shape::Mesh(m) => m.clone(),
+            Shape::Prism(n) => mesh::prism_mesh(*n),
+            Shape::Cone(n) => mesh::cone_mesh(*n),
+            Shape::Sphere => mesh::sphere_mesh(),
+        }
+    }
+
+    /// Number of sides, for the shapes where it can be changed.
+    pub fn sides(&self) -> Option<u8> {
+        match self {
+            Shape::Prism(n) | Shape::Cone(n) => Some(*n),
+            _ => None,
+        }
+    }
+
+    pub fn with_sides(&self, n: u8) -> Shape {
+        let n = n.clamp(mesh::MIN_SIDES, mesh::MAX_SIDES);
+        match self {
+            Shape::Prism(_) => Shape::Prism(n),
+            Shape::Cone(_) => Shape::Cone(n),
+            other => other.clone(),
+        }
+    }
+
+    /// Name of the shape in the current language.
+    pub fn label(&self) -> &'static str {
+        match self {
+            Shape::Block => tr!("Block", "Bloco"),
+            Shape::Wedge => tr!("Ramp", "Rampa"),
+            Shape::Mesh(_) => tr!("Edited mesh", "Malha editada"),
+            Shape::Prism(3) => tr!("Triangle", "Triângulo"),
+            Shape::Prism(4) => tr!("Block", "Bloco"),
+            Shape::Prism(6) => tr!("Hexagon", "Hexágono"),
+            Shape::Prism(n) if *n >= mesh::ROUND_SIDES => tr!("Cylinder", "Cilindro"),
+            Shape::Prism(_) => tr!("Prism", "Prisma"),
+            Shape::Cone(n) if *n >= mesh::ROUND_SIDES => tr!("Cone", "Cone"),
+            Shape::Cone(_) => tr!("Pyramid", "Pirâmide"),
+            Shape::Sphere => tr!("Sphere", "Esfera"),
         }
     }
 }
@@ -199,6 +241,44 @@ pub fn place_source(sp: &mut Part, union: &Part, s: Vec3) {
     sp.size *= Vec3::new((m.x_axis * s).length(), (m.y_axis * s).length(), (m.z_axis * s).length());
     sp.pos = union.pos + union.rot * (sp.pos * s);
     sp.rot = (union.rot * sp.rot).normalize();
+}
+
+/// The sources of a union, back in world space. A union that is itself a
+/// source is opened up as well, so every opening cut into a wall shows up in
+/// one flat list no matter in which order the cuts were made.
+pub fn union_sources(u: &Part) -> Vec<Tree> {
+    let Some(m) = &u.merged else { return Vec::new() };
+    let s = u.size / m.size0;
+    let mut out = Vec::new();
+    for src in &m.sources {
+        let mut t = src.clone();
+        t.each_part_mut(&mut |p| place_source(p, u, s));
+        match &t.kind {
+            Kind::Part(p) if p.merged.is_some() && !p.negative => out.extend(union_sources(p)),
+            _ => out.push(t),
+        }
+    }
+    out
+}
+
+/// Ray against an oriented box: distances where it enters and leaves.
+pub fn ray_box(pos: Vec3, rot: Quat, size: Vec3, o: Vec3, d: Vec3) -> Option<(f32, f32)> {
+    let inv = rot.inverse();
+    let (lo, ld) = (inv * (o - pos), inv * d);
+    let h = size * 0.5;
+    let (mut tmin, mut tmax) = (f32::NEG_INFINITY, f32::INFINITY);
+    for i in 0..3 {
+        if ld[i].abs() < 1e-9 {
+            if lo[i].abs() > h[i] {
+                return None;
+            }
+            continue;
+        }
+        let (a, b) = ((-h[i] - lo[i]) / ld[i], (h[i] - lo[i]) / ld[i]);
+        tmin = tmin.max(a.min(b));
+        tmax = tmax.min(a.max(b));
+    }
+    (tmin <= tmax && tmax > 0.0).then_some((tmin, tmax))
 }
 
 #[derive(Clone, Serialize, Deserialize)]

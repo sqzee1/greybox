@@ -179,7 +179,11 @@ pub fn export(trees: &[Tree], path: &Path, fmt: Format, scale: f32) -> Result<St
         std::fs::write(path, bytes).map_err(io)?;
         let mut msg = trf!("{} instances exported", "{} instâncias exportadas", stats.instances);
         if stats.approx > 0 {
-            msg += &trf!(" · {} edited mesh(es) became approximate blocks", " · {} malha(s) editada(s) viraram blocos aproximados", stats.approx);
+            msg += &trf!(
+                " · {} part(s) with no Roblox equivalent became approximate blocks",
+                " · {} peça(s) sem equivalente no Roblox viraram blocos aproximados",
+                stats.approx
+            );
         }
         if stats.unions > 0 {
             msg += &trf!(" · {} union(s) exported as a model with the source parts", " · {} união(ões) exportadas como modelo com as peças de origem", stats.unions);
@@ -239,10 +243,11 @@ mod tests {
         for t in &trees {
             t.each_part(&mut |_| expected += 1);
         }
-        assert_eq!(parts + wedges, expected);
+        // The hexagon goes out as a Model with three blocks instead of one part.
+        assert_eq!(parts + wedges, expected + 2);
         assert_eq!(wedges, 1);
-        assert_eq!(models, 1 + 3); // root + Room + Hallway + Stairs
-        assert_eq!(folders, 2);
+        assert_eq!(models, 1 + 3 + 1); // root + Room + Hallway + Stairs + Hexagon
+        assert_eq!(folders, 3);
 
         // The blue platform: position, size and color must match.
         let plat = dom.descendants().find(|i| i.name == "Platform").unwrap();
@@ -273,6 +278,72 @@ mod tests {
             }
             other => panic!("missing CFrame: {other:?}"),
         }
+    }
+
+    /// Cylinders and spheres become real Roblox shapes; a hexagon is rebuilt from blocks.
+    #[test]
+    fn rbxm_shapes() {
+        use crate::scene::{Part, Shape};
+        use glam::Vec3;
+        let solid = |name: &str, shape: Shape, size: Vec3| Tree::part(name, Part { shape, ..Part::block(Vec3::new(0.0, 5.0, 0.0), size, [10, 20, 30]) });
+        let trees = vec![
+            solid("Cylinder", Shape::Prism(32), Vec3::new(4.0, 10.0, 4.0)),
+            solid("Ball", Shape::Sphere, Vec3::splat(6.0)),
+            solid("Hexagon", Shape::Prism(6), Vec3::new(8.0, 3.0, 8.0 * crate::mesh::regular_aspect(6))),
+            solid("Triangle", Shape::Prism(3), Vec3::new(6.0, 2.0, 5.0)),
+            solid("Cone", Shape::Cone(32), Vec3::new(4.0, 6.0, 4.0)),
+        ];
+        let (bytes, stats) = rbxm::write(&trees, 1.0);
+        assert_eq!(stats.approx, 1, "only the cone has no Roblox equivalent");
+        let dom = rbx_binary::from_reader(bytes.as_slice()).expect("invalid rbxm");
+        let prop = |inst: &rbx_dom_weak::Instance, name: &str| inst.properties.iter().find(|(k, _)| k.as_str() == name).map(|(_, v)| v.clone());
+        let find = |name: &str| dom.descendants().find(|i| i.name == name).unwrap();
+
+        let cyl = find("Cylinder");
+        assert!(matches!(prop(cyl, "Shape"), Some(Variant::Enum(e)) if e.to_u32() == 2), "{:?}", prop(cyl, "Shape"));
+        match (prop(cyl, "Size"), prop(cyl, "CFrame")) {
+            (Some(Variant::Vector3(s)), Some(Variant::CFrame(cf))) => {
+                // Length along the part's X, which points up.
+                assert_eq!((s.x, s.y, s.z), (10.0, 4.0, 4.0));
+                assert!((cf.orientation.y.x - 1.0).abs() < 1e-5, "{:?}", cf.orientation);
+            }
+            other => panic!("cylinder: {other:?}"),
+        }
+        assert!(matches!(prop(find("Ball"), "Shape"), Some(Variant::Enum(e)) if e.to_u32() == 0));
+
+        let hex = find("Hexagon");
+        assert_eq!(hex.class.as_str(), "Model");
+        assert_eq!(hex.children().len(), 3);
+        // Every corner of the prism must land on a corner of one of the blocks.
+        for (sides, size) in [(6u8, Vec3::new(8.0, 3.0, 8.0 * crate::mesh::regular_aspect(6))), (8, Vec3::new(5.0, 2.0, 5.0))] {
+            let part = Part { shape: Shape::Prism(sides), ..Part::block(Vec3::new(3.0, 1.0, -2.0), size, [1, 2, 3]) };
+            let (bytes, _) = rbxm::write(&[Tree::part("P", part.clone())], 1.0);
+            let dom = rbx_binary::from_reader(bytes.as_slice()).unwrap();
+            let boxes: Vec<(glam::Mat3, Vec3, Vec3)> = dom
+                .descendants()
+                .filter(|i| i.class.as_str() == "Part")
+                .map(|i| match (prop(i, "CFrame"), prop(i, "Size")) {
+                    (Some(Variant::CFrame(cf)), Some(Variant::Vector3(s))) => {
+                        let o = cf.orientation;
+                        // Rows of the matrix: world = position + M * local.
+                        let m = glam::Mat3::from_cols(Vec3::new(o.x.x, o.y.x, o.z.x), Vec3::new(o.x.y, o.y.y, o.z.y), Vec3::new(o.x.z, o.y.z, o.z.z));
+                        (m, Vec3::new(cf.position.x, cf.position.y, cf.position.z), Vec3::new(s.x, s.y, s.z))
+                    }
+                    other => panic!("{other:?}"),
+                })
+                .collect();
+            assert_eq!(boxes.len(), sides as usize / 2);
+            for v in part.world_verts() {
+                let on_corner = boxes.iter().any(|(m, pos, size)| {
+                    let l = (m.transpose() * (v - *pos)).abs() - *size * 0.5;
+                    l.abs().max_element() < 1e-3
+                });
+                assert!(on_corner, "{sides} sides: corner {v} is not on any block");
+            }
+        }
+        let tri = find("Triangle");
+        assert_eq!(tri.children().len(), 2);
+        assert!(tri.children().iter().all(|c| dom.get_by_ref(*c).unwrap().class.as_str() == "WedgePart"));
     }
 
     /// RBXM always comes out 1:1 in studs, whatever scale is requested.

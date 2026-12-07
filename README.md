@@ -52,8 +52,21 @@ Pushing a `v*` tag makes GitHub Actions build all three systems and publish a re
   angle and collide switches.
 - **Right:** the explorer with the scene tree and, under it, the properties of
   whatever is selected.
-- **Viewport:** the 3D · Plan · Front · Side switch, and the axis gizmo in the corner
-  (click X, Y or Z to look along that axis; click it again to go back to 3D).
+- **Viewport:** the 3D · Plan · Front · Side switch with the wireframe button next to
+  it, and the axis gizmo in the corner (click X, Y or Z to look along that axis; click
+  it again to go back to 3D).
+
+## Wireframe and shading
+
+- **Wireframe** (Z, the cube button in the viewport or **View → Wireframe**) draws the
+  edges of every polygon over the parts, so you can see exactly how a union or a cut
+  was split up. The grid texture steps aside while it is on.
+- **Shadows and soft shading** (on by default, **View** menu): the sun casts soft
+  shadows, corners and the places where parts meet get a gentle shade, and far parts
+  fade a little into the background. On a slow computer, turn it off to get the plain
+  lighting back.
+
+![Wireframe](docs/wireframe.png)
 
 ## Language
 
@@ -90,17 +103,10 @@ picked.
 | 6 | Wall: click point by point; click the last point again, right-click or press Enter to finish |
 | 7 | Room: drag a rectangle to get all four walls (floor and ceiling optional) |
 | 8 · 9 · 0 | Floor (drag a rectangle) · Stairs and Ramp (drag in the direction of the climb) |
-| palette | Cylinder · Triangle · Hexagon · Cone · Pyramid · Sphere (drag on the ground or on top of a part) |
 | palette | Pillar (click the ground) · Door (click a wall) · Window (click anywhere on a wall, floor or ceiling) |
 
 Every tool is a tile in the palette on the left; the keys above are just shortcuts.
 The tiles without a default key can get one in the settings.
-
-**Shapes with any number of sides:** the Cylinder works like the one in Blender. Its
-**Sides** option turns it into a triangle (3), a hexagon (6), an octagon (8) or a smooth
-cylinder (32), and the Cone does the same for pyramids. "Regular base" keeps all sides
-the same length; turn it off to stretch the base freely. The number of sides can still
-be changed afterwards, in the properties of the part.
 
 **Height with the mouse:** while drawing a block, room, floor, stairs, ramp or wall,
 hold **Ctrl** and move the mouse: the base stays locked and the mouse pulls the height
@@ -128,7 +134,8 @@ openings and reach the part behind.
 | Rotate 90° / tilt 90° | R / T |
 | Rename | F2 or double-click in the explorer |
 | Group as model / ungroup | Ctrl+G / Ctrl+U |
-| Union / separate / mark as negative | Ctrl+Shift+G / Ctrl+Shift+U / Ctrl+Shift+N |
+| Union / subtract / separate | Ctrl+Shift+G / Ctrl+Shift+X / Ctrl+Shift+U |
+| Open a union to change its parts and cuts | double-click it, Esc to finish |
 | Edit mesh (vertices, edges, faces) | M |
 | Enter a model to edit one part | double-click the model, Esc to leave |
 | Delete | Del |
@@ -173,17 +180,25 @@ block 8×8, crate, cover, rock and tree).
 ## Organizing
 
 In the explorer you can rename items, drag parts into folders and models, hide them
-(the dot on the right of the row) and lock them. A part's color, size and number of
-sides are in the properties panel. A **Folder** only organizes; a **Model** behaves like a single part, and
+(the dot on the right of the row) and lock them. A part's color and size are in the
+properties panel. A **Folder** only organizes; a **Model** behaves like a single part, and
 double-clicking it lets you go inside to work on a specific part.
 
 ## Union and cutting
 
-- **Union** merges the selected parts into a single mesh.
-- Mark a part as **negative** and union it with another to cut a hole.
-- **Separate** gives back the original parts.
+- **Union** joins the selected parts into a single part.
+- **Subtract** cuts a hole in one click: put a part across the one you want to cut,
+  select it and press Subtract. It bites its shape out of every part it runs into and
+  goes away. With several parts selected, the last one you picked cuts the others.
+- **Double-click** a part made with Union or Subtract to open it: its pieces come back,
+  the cuts show up in red, and you can move, resize, delete or add pieces as usual.
+  Press Esc (or **Done**) and they are joined again.
+- **Separate** takes the union apart for good, giving back the original parts.
 - **Door** and **Window** make that cut straight into the wall, and the cut can be
   dragged somewhere else later.
+
+The older two-step way still works: mark a part as negative (Edit menu or the
+checkbox in the properties) and union it with another.
 
 ## Exporting
 
@@ -198,24 +213,11 @@ the map goes into Roblox 1:1, and each Greybox unit is 1 stud.
 | OBJ | geometry + an `.mtl` file |
 | RBXM | a Model with anchored Parts and WedgeParts, with names, colors and folders |
 
-How the shapes go into Roblox:
-
-| Greybox | Roblox |
-| --- | --- |
-| Block, ramp | Part, WedgePart |
-| Cylinder (16 sides or more) | Part with the Cylinder shape |
-| Sphere | Part with the Ball shape |
-| Triangle | a Model with two WedgeParts |
-| Hexagon, octagon and other regular prisms with an even number of sides | a Model with rotated blocks that fill the exact shape |
-
 RBXM limitations, because Roblox does not accept free-form meshes in this format:
 
 - unions come out as a Model with the source parts (negative ones are red and
   translucent, with "(negative)" in the name), so you can redo the union in Studio;
-- parts with an edited mesh come out as a Part the size of their bounding box;
-- cones, pyramids, prisms with an odd number of sides (other than the triangle) and
-  prisms stretched out of their regular shape have no Roblox equivalent and come out
-  as a block of the same size; the export message says how many.
+- parts with an edited mesh come out as a Part the size of their bounding box.
 
 It also works without opening the window:
 
@@ -238,6 +240,8 @@ Light and Paper. The choice is saved in `~/.config/greybox/config.json`
 - The window only redraws when something changes: when idle, CPU usage is zero.
 - OpenGL rendering with the parts batched into a few draw calls; the grid is computed
   in the shader, with no textures loaded.
+- The shadow map is only redrawn when a part changes, not when the camera moves, and
+  the soft shade is one cheap pass per frame. Both can be switched off in the View menu.
 - Undo only stores what changed, so the history takes almost no memory.
 
 ## Tests

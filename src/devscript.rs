@@ -3,7 +3,8 @@
 //! Each line is one step: `move x y`, `down`, `up`, `click x y [right|middle]`,
 //! `dclick x y`, `drag x1 y1 x2 y2 [right|middle]`, `key Name [ctrl] [shift] [alt]`,
 //! `mods [ctrl] [shift] [alt]`, `scroll dy`, `text abc`, `shot file.ppm`,
-//! `wait frames`, `sleep ms`, `copy`, `cut`, `paste` and `quit`.
+//! `wait frames`, `sleep ms`, `copy`, `cut`, `paste`, `quit` and
+//! `cam x y z yaw pitch` (degrees), which puts the 3D camera in a known place.
 
 use eframe::egui::{self, pos2, Event, Modifiers, PointerButton, Pos2};
 use std::collections::VecDeque;
@@ -17,6 +18,7 @@ enum Step {
     Shot(String),
     Wait(u32),
     Sleep(u64),
+    Cam([f32; 5]),
     Quit,
 }
 
@@ -27,6 +29,8 @@ pub struct Script {
     pos: Pos2,
     wait: u32,
     pub want_shot: bool,
+    /// Camera position and angles asked for by the script.
+    pub cam: Option<[f32; 5]>,
     pub quit: bool,
 }
 
@@ -109,11 +113,12 @@ impl Script {
                 "copy" => steps.push_back(Step::Ev(Event::Copy)),
                 "cut" => steps.push_back(Step::Ev(Event::Cut)),
                 "paste" => steps.push_back(Step::Ev(Event::Paste(String::new()))),
+                "cam" => steps.push_back(Step::Cam([num(&w, 1), num(&w, 2), num(&w, 3), num(&w, 4), num(&w, 5)])),
                 "quit" => steps.push_back(Step::Quit),
                 _ => {}
             }
         }
-        Some(Script { steps, shots: VecDeque::new(), mods: Modifiers::NONE, pos: Pos2::ZERO, wait: 6, want_shot: false, quit: false })
+        Some(Script { steps, shots: VecDeque::new(), mods: Modifiers::NONE, pos: Pos2::ZERO, wait: 6, want_shot: false, cam: None, quit: false })
     }
 
     /// Injects the next step into the frame's raw input.
@@ -147,6 +152,7 @@ impl Script {
             }
             Step::Wait(n) => self.wait = n,
             Step::Sleep(ms) => std::thread::sleep(std::time::Duration::from_millis(ms)),
+            Step::Cam(c) => self.cam = Some(c),
             Step::Quit => self.quit = true,
         }
     }

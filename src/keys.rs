@@ -41,9 +41,9 @@ pub enum Cmd {
     ToolFloor,
     ToolStairs,
     ToolRamp,
-    ToolPillar,
     ToolDoor,
     ToolWindow,
+    Align,
     Focus,
     ToggleView,
     ViewFront,
@@ -67,7 +67,7 @@ pub struct Info {
     label_pt: &'static str,
     group: Group,
     pub keys: &'static [&'static str],
-    /// Keys that act while held (camera); they do not accept Ctrl/Shift/Alt.
+    /// Keys that act while held (camera, align); they do not accept Ctrl/Shift/Alt.
     pub hold: bool,
 }
 
@@ -149,9 +149,17 @@ pub const CMDS: &[Info] = &[
     c(Cmd::ToolFloor, "tool_floor", "Floor", "Piso", Group::Tools, &["8"]),
     c(Cmd::ToolStairs, "tool_stairs", "Stairs", "Escada", Group::Tools, &["9"]),
     c(Cmd::ToolRamp, "tool_ramp", "Ramp", "Rampa", Group::Tools, &["0"]),
-    c(Cmd::ToolPillar, "tool_pillar", "Pillar", "Pilar", Group::Tools, &[]),
     c(Cmd::ToolDoor, "tool_door", "Door", "Porta", Group::Tools, &[]),
     c(Cmd::ToolWindow, "tool_window", "Window", "Janela", Group::Tools, &[]),
+    Info {
+        cmd: Cmd::Align,
+        id: "align",
+        label_en: "Follow the part under the mouse (hold)",
+        label_pt: "Seguir a peça sob o mouse (segurar)",
+        group: Group::Tools,
+        keys: &["C"],
+        hold: true,
+    },
     c(Cmd::Focus, "focus", "Focus selection", "Focar na seleção", Group::View, &["F"]),
     c(Cmd::ToggleView, "toggle_view", "Toggle 3D / floor plan", "Alternar 3D / planta", Group::View, &["V"]),
     c(Cmd::ViewFront, "view_front", "Front view", "Vista de frente", Group::View, &[]),

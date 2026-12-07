@@ -242,7 +242,7 @@ mod tests {
         assert_eq!(parts + wedges, expected);
         assert_eq!(wedges, 1);
         assert_eq!(models, 1 + 3); // root + Room + Hallway + Stairs
-        assert_eq!(folders, 2);
+        assert_eq!(folders, 1);
 
         // The blue platform: position, size and color must match.
         let plat = dom.descendants().find(|i| i.name == "Platform").unwrap();
@@ -296,7 +296,9 @@ mod tests {
         let p = layout::Params::default();
         let mut trees = Vec::new();
         for i in 0..500 {
-            trees.push(layout::pillar(glam::Vec3::new(i as f32 * 3.0, 0.0, (i % 7) as f32), 0.0, &p));
+            let at = glam::Vec3::new(i as f32 * 3.0, 0.0, (i % 7) as f32);
+            let half = glam::Vec3::new(1.0, 0.0, 1.0);
+            trees.push(layout::block(at - half, at + half, 0.0, &p).unwrap());
         }
         let bytes = rbxm_bytes(&trees);
         let dom = rbx_binary::from_reader(bytes.as_slice()).expect("invalid rbxm");
@@ -328,7 +330,7 @@ mod file_tests {
 
         // Wall with a door cut out (union with a negative part).
         let wall = Part::block(Vec3::new(0.0, 6.0, 30.0), Vec3::new(20.0, 12.0, 1.0), [163, 162, 165]);
-        let door = layout::opening(&wall, Vec3::new(2.0, 3.0, 30.5), Vec3::Z, 5.0, 8.0, None, 1.0).unwrap();
+        let door = layout::opening(&wall, Vec3::new(2.0, 3.0, 30.5), Vec3::Z, 5.0, 8.0, None, 1.0, false).unwrap();
         let polys = csg::subtract(csg::part_polys(&wall), csg::part_polys(&door));
         let (c, size, mesh) = csg::to_mesh(&polys).unwrap();
         let mut sources = vec![Tree::part("Wall", wall), Tree::part("Door", door)];

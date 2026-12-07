@@ -28,7 +28,6 @@ pub enum Tool {
     Floor,
     Stairs,
     Ramp,
-    Pillar,
     Door,
     Window,
     /// Places the chosen preset where the user clicks.
@@ -43,45 +42,44 @@ impl Tool {
     pub fn hint(self) -> &'static str {
         match self {
             Tool::Select => tr!(
-                "Click to select · drag a part to move it over surfaces · drag on empty space for box selection · double-click enters the model",
-                "Clique para selecionar · arraste uma peça para movê-la sobre as superfícies · arraste no vazio para seleção em caixa · duplo clique entra no modelo",
+                "Click to select · drag a part to move it over surfaces ({align}: take the rotation of the part under it) · drag on empty space for box selection · double-click enters the model",
+                "Clique para selecionar · arraste uma peça para movê-la sobre as superfícies ({align}: pega a rotação da peça embaixo) · arraste no vazio para seleção em caixa · duplo clique entra no modelo",
             ),
             Tool::Move => tr!("Drag the arrows to move along an axis · Shift/Ctrl+click adds to the selection", "Arraste as setas para mover no eixo · Shift/Ctrl+clique soma à seleção"),
             Tool::Scale => tr!("Drag the spheres to resize · Ctrl resizes from both sides", "Arraste as esferas para redimensionar · Ctrl redimensiona dos dois lados"),
             Tool::Rotate => tr!("Drag the rings to rotate around an axis", "Arraste os anéis para girar em torno do eixo"),
             Tool::Block => tr!(
-                "Drag a rectangle on the ground, on top of a part or on a wall · hold {key} and move to pull the height",
-                "Arraste um retângulo no chão, em cima de uma peça ou numa parede · segure {key} e mova para puxar a altura",
+                "Drag a rectangle on the ground, on top of a part or on a wall · hold {key} and move to pull the height · hold {align} over a part to follow its rotation",
+                "Arraste um retângulo no chão, em cima de uma peça ou numa parede · segure {key} e mova para puxar a altura · segure {align} sobre uma peça para seguir a rotação dela",
             ),
             Tool::Wall => tr!(
                 "Click to start and at each corner of the wall · Shift locks to 45° · Enter, Esc, right-click or clicking the last point again finishes",
                 "Clique para iniciar e a cada canto da parede · Shift trava em 45° · Enter, Esc, botão direito ou clicar de novo no último ponto termina",
             ),
             Tool::Room => tr!(
-                "Drag a rectangle to create a room with four walls · hold {key} and move to pull the height",
-                "Arraste um retângulo para criar uma sala com quatro paredes · segure {key} e mova para puxar a altura",
+                "Drag a rectangle to create a room with four walls · hold {key} and move to pull the height · hold {align} over a part to follow its rotation",
+                "Arraste um retângulo para criar uma sala com quatro paredes · segure {key} e mova para puxar a altura · segure {align} sobre uma peça para seguir a rotação dela",
             ),
             Tool::Floor => tr!(
-                "Drag a rectangle to create a floor · hold {key} and move to pull the thickness",
-                "Arraste um retângulo para criar um piso · segure {key} e mova para puxar a espessura",
+                "Drag a rectangle to create a floor · hold {key} and move to pull the thickness · hold {align} over a part to follow its rotation",
+                "Arraste um retângulo para criar um piso · segure {key} e mova para puxar a espessura · segure {align} sobre uma peça para seguir a rotação dela",
             ),
             Tool::Stairs => tr!(
-                "Drag in the climbing direction to create stairs · hold {key} and move to pull the height",
-                "Arraste na direção da subida para criar uma escada · segure {key} e mova para puxar a altura",
+                "Drag in the climbing direction to create stairs · hold {key} and move to pull the height · hold {align} over a part to follow its rotation",
+                "Arraste na direção da subida para criar uma escada · segure {key} e mova para puxar a altura · segure {align} sobre uma peça para seguir a rotação dela",
             ),
             Tool::Ramp => tr!(
-                "Drag in the climbing direction to create a ramp · hold {key} and move to pull the height",
-                "Arraste na direção da subida para criar uma rampa · segure {key} e mova para puxar a altura",
+                "Drag in the climbing direction to create a ramp · hold {key} and move to pull the height · hold {align} over a part to follow its rotation",
+                "Arraste na direção da subida para criar uma rampa · segure {key} e mova para puxar a altura · segure {align} sobre uma peça para seguir a rotação dela",
             ),
-            Tool::Pillar => tr!("Click to place a pillar", "Clique para colocar um pilar"),
-            Tool::Door => tr!("Click a wall face to cut a door", "Clique na face de uma parede para abrir uma porta"),
+            Tool::Door => tr!("Click a wall face to cut a door · hold {align} over a part to follow its rotation", "Clique na face de uma parede para abrir uma porta · segure {align} sobre uma peça para seguir a rotação dela"),
             Tool::Window => tr!(
-                "Click anywhere on a wall, floor or ceiling to cut a window there",
-                "Clique em qualquer ponto de uma parede, piso ou teto para abrir uma janela ali",
+                "Click anywhere on a wall, floor or ceiling to cut a window there · hold {align} over a part to follow its rotation",
+                "Clique em qualquer ponto de uma parede, piso ou teto para abrir uma janela ali · segure {align} sobre uma peça para seguir a rotação dela",
             ),
             Tool::Stamp => tr!(
-                "Click to place the preset · rotate with the rotate key · each click rerolls the variations",
-                "Clique para colocar o preset · gire com a tecla de girar · cada clique sorteia de novo as variações",
+                "Click to place the preset · rotate with the rotate key · each click rerolls the variations · hold {align} over a part to follow its rotation",
+                "Clique para colocar o preset · gire com a tecla de girar · cada clique sorteia de novo as variações · segure {align} sobre uma peça para seguir a rotação dela",
             ),
         }
     }
@@ -232,8 +230,11 @@ pub struct App {
     /// When the wheel last changed the speed (the smoothed wheel keeps going briefly).
     pub speed_scroll_t: f64,
     pub hover: Option<Id>,
-    pub wall_from: Option<(Vec3, f32)>,
+    /// Last corner of the wall being drawn, its level and the frame it is drawn in.
+    pub wall_from: Option<(Vec3, f32, Option<crate::layout::Align>)>,
     pub cursor_pt: Option<Vec3>,
+    /// Frame the drawing follows while the align key is held.
+    pub cursor_frame: Option<crate::layout::Align>,
     pub measure: Option<String>,
     pub edit: Option<MeshEdit>,
     pub overlay_rects: Vec<egui::Rect>,
@@ -305,6 +306,7 @@ impl App {
             hover: None,
             wall_from: None,
             cursor_pt: None,
+            cursor_frame: None,
             measure: None,
             edit: None,
             overlay_rects: Vec::new(),
@@ -1366,7 +1368,6 @@ impl App {
             Cmd::ToolFloor => Act::Tool(Tool::Floor),
             Cmd::ToolStairs => Act::Tool(Tool::Stairs),
             Cmd::ToolRamp => Act::Tool(Tool::Ramp),
-            Cmd::ToolPillar => Act::Tool(Tool::Pillar),
             Cmd::ToolDoor => Act::Tool(Tool::Door),
             Cmd::ToolWindow => Act::Tool(Tool::Window),
             Cmd::Focus => Act::Focus,
@@ -1387,7 +1388,7 @@ impl App {
             }
             Cmd::Help => Act::Help,
             // Camera keys act while held down (see camera_input).
-            Cmd::CamForward | Cmd::CamBack | Cmd::CamLeft | Cmd::CamRight | Cmd::CamUp | Cmd::CamDown => return,
+            Cmd::CamForward | Cmd::CamBack | Cmd::CamLeft | Cmd::CamRight | Cmd::CamUp | Cmd::CamDown | Cmd::Align => return,
         };
         self.acts.push(act);
     }

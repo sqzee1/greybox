@@ -2,7 +2,7 @@
 
 use crate::app::{Act, App, Elem, FlatPart, Tool};
 use crate::keys::Cmd;
-use crate::layout::Plane;
+use crate::layout::{Align, Plane};
 use crate::camera::View;
 use crate::layout;
 use crate::panels;
@@ -58,18 +58,21 @@ pub enum Drag {
     None,
     Look,
     Pan { dist: f32 },
-    Press { start: Pos2, hit: Option<Vec3>, toggle_off: Option<Id> },
+    Press { start: Pos2, hit: Option<(Vec3, Id)>, toggle_off: Option<Id> },
     BoxSelect { start: Pos2 },
-    Free { starts: Vec<Start>, grab: Vec3, center0: Vec3, half: Vec3, pushed: bool },
+    /// `lead` is the rotation of the part the mouse grabbed.
+    Free { starts: Vec<Start>, grab: Vec3, center0: Vec3, half: Vec3, lead: Quat, pushed: bool },
     Axis(AxisDrag),
     /// Layout drawing: `plane` is the face (wall, ceiling) when it is not the ground.
-    Draw { start: Vec3, y: f32, plane: Option<Plane> },
+    /// With a `frame`, everything is drawn in that frame's own space.
+    Draw { start: Vec3, y: f32, plane: Option<Plane>, frame: Option<Align> },
     EditMove { axis: Vec3, origin: Vec3, t0: f32, start: Vec<Vec3>, moved: Vec<u32>, pushed: bool },
     /// Pressed on a door or window: a click selects it, moving the mouse starts carrying it.
     OpenPress { start: Pos2, id: Id, idx: usize },
     /// Carrying a door or window to another spot. `before` is the scene with
     /// the opening still in place and `off` keeps it from jumping under the mouse.
-    Opening { before: Scene, name: String, neg: Part, door: bool, off: Vec2 },
+    /// `tilted`: it follows a turned part, and keeps doing so wherever it goes.
+    Opening { before: Scene, name: String, neg: Part, door: bool, off: Vec2, tilted: bool },
 }
 
 struct In {
@@ -84,6 +87,8 @@ struct In {
     scroll: f32,
     raw_scroll: f32,
     mods: egui::Modifiers,
+    /// The key that makes what is drawn or dragged follow the part under the mouse.
+    align: bool,
     dt: f32,
 }
 
@@ -165,6 +170,14 @@ fn axis_snap(n: Vec3) -> Vec3 {
     } else {
         n
     }
+}
+
+/// Takes a tree drawn in a frame's own space out to the world.
+fn place(mut t: Tree, frame: &Option<Align>) -> Tree {
+    if let Some(f) = frame {
+        f.apply(&mut t);
+    }
+    t
 }
 
 fn rgba(c: [u8; 3], a: u8) -> [u8; 4] {
@@ -478,13 +491,41 @@ impl App {
         self.modified = true;
     }
 
-    fn begin_free(&mut self, grab: Vec3) -> Drag {
+    fn begin_free(&mut self, grab: Vec3, part: Id) -> Drag {
         let starts = self.starts();
         let ids: Vec<Id> = starts.iter().map(|s| s.id).collect();
+        let lead = self.scene.part(part).map_or(Quat::IDENTITY, |p| p.rot);
         match self.scene.bounds(&ids) {
-            Some((lo, hi)) => Drag::Free { starts, grab, center0: (lo + hi) * 0.5, half: (hi - lo) * 0.5, pushed: false },
+            Some((lo, hi)) => Drag::Free { starts, grab, center0: (lo + hi) * 0.5, half: (hi - lo) * 0.5, lead, pushed: false },
             None => Drag::None,
         }
+    }
+
+    /// Free drag with the align key held: the selection takes the rotation of
+    /// the part under the mouse and rests on the face it points at. Returns
+    /// the turn to apply and where the middle of the selection goes.
+    fn align_drag(&mut self, ro: Vec3, rd: Vec3, starts: &[Start], grab: Vec3, center0: Vec3, lead: Quat) -> Option<(Quat, Vec3)> {
+        let h = self.pick(ro, rd, true)?;
+        let f = Align::on_face(self.scene.part(h.id)?, h.point, h.normal);
+        self.hover = Some(h.id);
+        // The closest way of lining the grabbed part up with the other one, so it is not flipped over.
+        let turn = (f.rot * layout::quarter_turns(f.rot.inverse() * lead) * lead.inverse()).normalize();
+        let inv = f.rot.inverse();
+        let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
+        for s in starts {
+            let m = glam::Mat3::from_quat(inv * turn * s.rot);
+            let e = m.x_axis.abs() * s.size.x * 0.5 + m.y_axis.abs() * s.size.y * 0.5 + m.z_axis.abs() * s.size.z * 0.5;
+            let c = inv * (turn * (s.pos - center0));
+            lo = lo.min(c - e);
+            hi = hi.max(c + e);
+        }
+        let m = f.local(h.point);
+        let g = inv * (turn * (center0 - grab));
+        // Sits on the face, with its corner on that part's own grid.
+        let mut p = Vec3::new(m.x + g.x, -lo.y, m.z + g.z);
+        p.x += self.snap(p.x + lo.x) - (p.x + lo.x);
+        p.z += self.snap(p.z + lo.z) - (p.z + lo.z);
+        Some((turn, f.world(p)))
     }
 
     /// Offset for a free drag: slides over the surfaces under the mouse.
@@ -668,24 +709,25 @@ impl App {
                     Drag::OpenPress { start, id, idx }
                 }
             }
-            Drag::Opening { before, name, neg, door, off } => {
+            Drag::Opening { before, name, neg, door, off, tilted } => {
                 let mut spot = None;
                 if let Some(h) = if over { self.pick(ro, rd, false) } else { None } {
                     if let Some(target) = self.scene.part(h.id).filter(|t| !t.negative) {
-                        let n = axis_snap(h.normal);
+                        let aligned = inp.align || tilted;
+                        let n = if aligned { h.normal } else { axis_snap(h.normal) };
                         // Same face the opening tool would cut, shifted by where the opening was grabbed.
-                        let flat = if n.y.abs() < 0.7 { Vec3::new(n.x, 0.0, n.z).normalize_or_zero() } else { Vec3::new(0.0, n.y.signum(), 0.0) };
-                        let pl = Plane::new(h.point, flat);
-                        let point = h.point + pl.u * off.x + pl.v * off.y;
-                        let (height, sill) = if door { (neg.size.y - 0.1, None) } else { (neg.size.y, Some(None)) };
-                        spot = layout::opening(target, point, n, neg.size.x, height, sill, step).map(|o| (h.id, o));
+                        if let Some((u, v, _)) = layout::opening_axes(target, n, aligned) {
+                            let point = h.point + u * off.x + v * off.y;
+                            let (height, sill) = if door { (neg.size.y - 0.1, None) } else { (neg.size.y, Some(None)) };
+                            spot = layout::opening(target, point, n, neg.size.x, height, sill, step, aligned).map(|o| (h.id, o));
+                        }
                     }
                 }
                 if inp.p_down {
                     if let Some((_, o)) = &spot {
                         self.preview.push(o.clone());
                     }
-                    Drag::Opening { before, name, neg, door, off }
+                    Drag::Opening { before, name, neg, door, off, tilted }
                 } else {
                     // Dropped: cut it into the new spot, or put everything back.
                     let placed = spot.and_then(|(tid, o)| self.add_opening(tid, &name, o).ok().map(|idx| (tid, idx)));
@@ -717,20 +759,20 @@ impl App {
     /// Lifts a door or window out of its wall so it can be carried somewhere else.
     fn begin_carry(&mut self, id: Id, idx: usize, ro: Vec3, rd: Vec3) -> Option<Drag> {
         let before = self.scene.clone();
-        let base = self.scene.part(id)?.aabb().0.y;
+        let wall = self.scene.part(id)?.clone();
         let (name, neg) = self.take_opening(id, idx)?;
         // A door reaches below the foot of its wall; a window floats.
-        let door = neg.axes()[1].y > 0.99 && neg.aabb().0.y < base - 0.05;
+        let door = layout::opening_sill(&neg, &wall).map_or(false, |s| s < -0.05);
         // Where the mouse holds the opening, on its middle plane seen from the camera's side.
-        let z = neg.axes()[2];
-        let facing = if z.dot(rd) < 0.0 { z } else { -z };
+        let [x, y, z] = neg.axes();
+        let (facing, across) = if z.dot(rd) < 0.0 { (z, x) } else { (-z, -x) };
         let den = rd.dot(facing);
         let grab = if den.abs() > 1e-5 { ro + rd * ((neg.pos - ro).dot(facing) / den) } else { neg.pos };
-        let pl = Plane::new(grab, facing);
-        let off = Vec2::new((neg.pos - grab).dot(pl.u), (neg.pos - grab).dot(pl.v));
+        let off = Vec2::new((neg.pos - grab).dot(across), (neg.pos - grab).dot(y));
+        let tilted = layout::opening_tilted(&neg);
         self.open_sel = None;
         self.dirty = true;
-        Some(Drag::Opening { before, name, neg, door, off })
+        Some(Drag::Opening { before, name, neg, door, off, tilted })
     }
 
     fn finish_box(&mut self, v: &Vp, r: Rect, add: bool) {
@@ -878,7 +920,7 @@ impl App {
                     } else if multi {
                         toggle_off = Some(target);
                     }
-                    self.drag = Drag::Press { start: mouse, hit: Some(h.point), toggle_off };
+                    self.drag = Drag::Press { start: mouse, hit: Some((h.point, h.id)), toggle_off };
                 } else {
                     self.drag = Drag::Press { start: mouse, hit: None, toggle_off: None };
                 }
@@ -898,7 +940,7 @@ impl App {
                     Drag::None
                 } else if (mouse - start).length() > 4.0 {
                     match hit {
-                        Some(grab) => self.begin_free(grab),
+                        Some((grab, part)) => self.begin_free(grab, part),
                         None => Drag::BoxSelect { start },
                     }
                 } else {
@@ -913,26 +955,35 @@ impl App {
                     Drag::BoxSelect { start }
                 }
             }
-            Drag::Free { starts, grab, center0, half, mut pushed } => {
+            Drag::Free { starts, grab, center0, half, lead, mut pushed } => {
                 if !inp.p_down {
+                    self.hover = None;
                     Drag::None
                 } else {
-                    if let Some(delta) = self.free_delta(ro, rd, grab, center0, half) {
-                        if !pushed && delta.length_squared() > 0.0 {
+                    self.hover = None;
+                    let aligned = if inp.align { self.align_drag(ro, rd, &starts, grab, center0, lead) } else { None };
+                    // Turn and offset for every part, around the middle of the selection.
+                    let to = match aligned {
+                        Some((turn, pivot)) => Some((turn, pivot)),
+                        None => self.free_delta(ro, rd, grab, center0, half).map(|d| (Quat::IDENTITY, center0 + d)),
+                    };
+                    if let Some((turn, pivot)) = to {
+                        if !pushed && (aligned.is_some() || (pivot - center0).length_squared() > 0.0) {
                             self.push_undo();
                             pushed = true;
                         }
                         if pushed {
                             for s in &starts {
                                 if let Some(p) = self.scene.part_mut(s.id) {
-                                    p.pos = s.pos + delta;
+                                    p.pos = pivot + turn * (s.pos - center0);
+                                    p.rot = if aligned.is_some() { (turn * s.rot).normalize() } else { s.rot };
                                 }
                             }
                             self.dirty_dyn = true;
                             self.modified = true;
                         }
                     }
-                    Drag::Free { starts, grab, center0, half, pushed }
+                    Drag::Free { starts, grab, center0, half, lead, pushed }
                 }
             }
             Drag::Axis(mut d) => {
@@ -994,7 +1045,9 @@ impl App {
             } else {
                 (p.win_w, p.win_h, Some(p.win_fixed.then_some(p.win_sill)), tr!("Window", "Janela"))
             };
-            let Some(neg) = layout::opening(part, h.point, axis_snap(h.normal), w, hh, sill, step) else { return };
+            // With the align key the opening follows the part, however it was turned.
+            let n = if inp.align { h.normal } else { axis_snap(h.normal) };
+            let Some(neg) = layout::opening(part, h.point, n, w, hh, sill, step, inp.align) else { return };
             if inp.p_pressed {
                 let before = self.scene.clone();
                 match self.add_opening(h.id, name, neg) {
@@ -1016,7 +1069,17 @@ impl App {
             return;
         }
 
+        // Align key: the frame of the face under the mouse, so the new piece follows that part.
+        let hover_frame = match &hit {
+            Some(h) if inp.align => self.scene.part(h.id).map(|p| (h.id, Align::on_face(p, h.point, h.normal))),
+            _ => None,
+        };
+
         if tool == Tool::Stamp {
+            if let Some((id, f)) = &hover_frame {
+                self.hover = Some(*id);
+                self.cursor_frame = Some(*f);
+            }
             let Some(preset) = self.preset_sel.and_then(|i| self.presets.get(i)) else {
                 self.tool = Tool::Select;
                 return;
@@ -1025,9 +1088,13 @@ impl App {
                 return;
             }
             // Rests on the face under the mouse (ground, top, wall or ceiling); over empty space, on the drawing level.
-            let (point, normal) = match &hit {
-                Some(h) => (h.point, axis_snap(h.normal)),
-                None => {
+            let (point, normal) = match (&hover_frame, &hit) {
+                (Some((_, f)), Some(h)) => {
+                    let p = f.local(h.point);
+                    (Vec3::new(p.x, 0.0, p.z), Vec3::Y)
+                }
+                (_, Some(h)) => (h.point, axis_snap(h.normal)),
+                (_, None) => {
                     let y = self.params.base_y;
                     if rd.y.abs() < 1e-5 || (y - ro.y) / rd.y <= 0.0 {
                         return;
@@ -1035,7 +1102,10 @@ impl App {
                     (ro + rd * ((y - ro.y) / rd.y), Vec3::Y)
                 }
             };
-            let tree = preset.place(self.stamp_seed, self.stamp_yaw, point, normal, step);
+            let mut tree = preset.place(self.stamp_seed, self.stamp_yaw, point, normal, step);
+            if let Some((_, f)) = &hover_frame {
+                f.apply(&mut tree);
+            }
             if inp.p_pressed {
                 let id = self.create_tree(&tree);
                 self.expanded.remove(&id);
@@ -1046,16 +1116,32 @@ impl App {
             return;
         }
 
+        // A drawing that started in a frame stays in it; otherwise the align key picks one.
+        let frame = match (&self.drag, self.wall_from) {
+            (Drag::Draw { frame, .. }, _) => *frame,
+            (_, Some((_, _, frame))) if tool == Tool::Wall => frame,
+            _ => {
+                if let Some((id, _)) = &hover_frame {
+                    self.hover = Some(*id);
+                }
+                hover_frame.map(|(_, f)| f)
+            }
+        };
+        self.cursor_frame = frame;
+        // In a frame everything below happens in its own space: the face is the ground there.
+        let (ro, rd) = frame.map_or((ro, rd), |f| (f.local(ro), f.local_dir(rd)));
         // The block can be drawn on any face: walls, ceilings and ramps.
         let face = match (&self.drag, &hit) {
+            _ if frame.is_some() => None,
             (Drag::Draw { plane, .. }, _) => *plane,
             (_, Some(h)) if tool == Tool::Block && !self.cam.is_ortho() && axis_snap(h.normal).y < 0.9 => Some(Plane::new(h.point, axis_snap(h.normal))),
             _ => None,
         };
         // Drawing plane: the configured level or, in the 3D view, the top of the part under the mouse.
         let y = match (&self.drag, self.wall_from) {
+            _ if frame.is_some() => 0.0,
             (Drag::Draw { y, .. }, _) => *y,
-            (_, Some((_, y))) if tool == Tool::Wall => y,
+            (_, Some((_, y, _))) if tool == Tool::Wall => y,
             _ => match &hit {
                 Some(h) if !self.cam.is_ortho() && h.normal.y > 0.9 => h.point.y,
                 _ => self.params.base_y,
@@ -1086,7 +1172,7 @@ impl App {
                 line_param(ro, rd, anchor, axis)
             } else {
                 // Looking straight down the axis (floor plan): vertical mouse movement counts as height.
-                raw - inp.delta.y * self.cam.world_per_px(anchor, v.rect.height())
+                raw - inp.delta.y * self.cam.world_per_px(frame.map_or(anchor, |f| f.world(anchor)), v.rect.height())
             };
             self.lift = Some((anchor, raw));
             pt = anchor;
@@ -1100,7 +1186,7 @@ impl App {
         } else {
             self.lift = None;
         }
-        self.cursor_pt = Some(pt);
+        self.cursor_pt = Some(frame.map_or(pt, |f| f.world(pt)));
         let lift_note = |app: &App| {
             if lifted {
                 trf!(" · height {:.2}", " · altura {:.2}", if tool == Tool::Floor { app.params.floor } else { app.params.height })
@@ -1111,21 +1197,21 @@ impl App {
 
         match tool {
             Tool::Wall => {
-                if let Some((a, _)) = self.wall_from {
+                if let Some((a, _, _)) = self.wall_from {
                     if inp.mods.shift && !lifted {
                         let d = pt - a;
                         let ang = (d.z.atan2(d.x) / (PI / 4.0)).round() * (PI / 4.0);
                         let len = self.snap(d.length());
                         pt = a + Vec3::new(ang.cos(), 0.0, ang.sin()) * len;
-                        self.cursor_pt = Some(pt);
+                        self.cursor_pt = Some(frame.map_or(pt, |f| f.world(pt)));
                     }
-                    let wall = layout::wall(a, pt, y, &self.params);
+                    let wall = layout::wall(a, pt, y, &self.params).map(|t| place(t, &frame));
                     self.measure = Some(format!("{:.2}{}", (pt - a).length(), lift_note(self)));
                     if inp.p_pressed && over {
                         match &wall {
                             Some(t) => {
                                 self.create_tree(t);
-                                self.wall_from = Some((pt, y));
+                                self.wall_from = Some((pt, y, frame));
                                 self.lift = None;
                             }
                             // Clicking the last point again ends the sequence.
@@ -1135,25 +1221,17 @@ impl App {
                         t.each_part(&mut |p| self.preview.push(p.clone()));
                     }
                 } else if inp.p_pressed && over {
-                    self.wall_from = Some((pt, y));
+                    self.wall_from = Some((pt, y, frame));
                 }
                 if resp.secondary_clicked() && !self.speed_scrolled {
                     self.wall_from = None;
                 }
             }
-            Tool::Pillar => {
-                let t = layout::pillar(pt, y, &self.params);
-                if inp.p_pressed && over {
-                    self.create_tree(&t);
-                } else {
-                    t.each_part(&mut |p| self.preview.push(p.clone()));
-                }
-            }
             _ => {
                 if inp.p_pressed && over && matches!(self.drag, Drag::None) {
-                    self.drag = Drag::Draw { start: pt, y, plane: face };
+                    self.drag = Drag::Draw { start: pt, y, plane: face, frame };
                 }
-                if let Drag::Draw { start, y, plane } = self.drag {
+                if let Drag::Draw { start, y, plane, .. } = self.drag {
                     let p = &self.params;
                     let tree = match (tool, &plane) {
                         (Tool::Block, Some(pl)) => layout::block_on(pl, start, pt, p),
@@ -1163,7 +1241,8 @@ impl App {
                         (Tool::Stairs, _) => layout::stairs(start, pt, y, p),
                         (Tool::Ramp, _) => layout::ramp(start, pt, y, p),
                         _ => None,
-                    };
+                    }
+                    .map(|t| place(t, &frame));
                     let d = pt - start;
                     let (a, b) = match &plane {
                         Some(pl) => (d.dot(pl.u).abs(), d.dot(pl.v).abs()),
@@ -1469,14 +1548,18 @@ impl App {
         if let Some((_, _, p)) = self.selected_opening() {
             push_box(&mut out, p.pos, p.axes(), p.size * 0.5, col(HOT, 255), 2.6);
         }
+        // The cursor cross and the wall corner turn with the frame being followed.
+        let axes = |f: &Option<Align>| f.map_or([Vec3::X, Vec3::Y, Vec3::Z], |f| [f.rot * Vec3::X, f.rot * Vec3::Y, f.rot * Vec3::Z]);
         if let Some(c) = self.cursor_pt {
+            let [x, _, z] = axes(&self.cursor_frame);
             let s = (self.cam.world_per_px(c, v.rect.height()) * 9.0).max(0.05);
-            push_seg(&mut out, c - Vec3::X * s, c + Vec3::X * s, accent, 2.0);
-            push_seg(&mut out, c - Vec3::Z * s, c + Vec3::Z * s, accent, 2.0);
+            push_seg(&mut out, c - x * s, c + x * s, accent, 2.0);
+            push_seg(&mut out, c - z * s, c + z * s, accent, 2.0);
         }
-        if let Some((a, _)) = self.wall_from {
+        if let Some((a, _, f)) = self.wall_from {
+            let a = f.map_or(a, |f| f.world(a));
             let s = (self.cam.world_per_px(a, v.rect.height()) * 5.0).max(0.03);
-            push_box(&mut out, a, [Vec3::X, Vec3::Y, Vec3::Z], Vec3::new(s, 0.0, s), accent, 2.0);
+            push_box(&mut out, a, axes(&f), Vec3::new(s, 0.0, s), accent, 2.0);
         }
         out
     }
@@ -1501,6 +1584,7 @@ impl App {
             ui.painter().add(egui::Shape::mesh(m));
         }
 
+        let typing = ui.ctx().wants_keyboard_input();
         let (inp, now) = ui.input(|i| {
             use egui::PointerButton::*;
             let p = &i.pointer;
@@ -1517,6 +1601,7 @@ impl App {
                     scroll: i.smooth_scroll_delta.y,
                     raw_scroll: i.raw_scroll_delta.y,
                     mods: i.modifiers,
+                    align: !typing && self.keys.held(i, Cmd::Align),
                     dt: i.stable_dt.min(0.1),
                 },
                 i.time,
@@ -1530,6 +1615,7 @@ impl App {
         let v = Vp { rect, aspect, m: self.cam.view_proj(aspect) };
 
         self.cursor_pt = None;
+        self.cursor_frame = None;
         self.measure = None;
         self.preview.clear();
         if let Some(mouse) = inp.pos {

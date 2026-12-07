@@ -9,7 +9,6 @@ pub struct Params {
     pub thickness: f32,
     pub floor: f32,
     pub step: f32,
-    pub pillar: f32,
     pub door_w: f32,
     pub door_h: f32,
     pub win_w: f32,
@@ -32,7 +31,6 @@ impl Default for Params {
             thickness: 1.0,
             floor: 1.0,
             step: 1.0,
-            pillar: 2.0,
             door_w: 5.0,
             door_h: 8.0,
             win_w: 6.0,
@@ -159,10 +157,6 @@ pub fn ramp(a: Vec3, b: Vec3, y: f32, p: &Params) -> Option<Tree> {
     Some(Tree::part(tr!("Ramp", "Rampa"), part))
 }
 
-pub fn pillar(pt: Vec3, y: f32, p: &Params) -> Tree {
-    boxed(tr!("Pillar", "Pilar"), Vec3::new(pt.x, y + p.height * 0.5, pt.z), Vec3::new(p.pillar, p.height, p.pillar), p.color)
-}
-
 /// Face being drawn on: a point, two axes on the face and the normal.
 #[derive(Clone, Copy)]
 pub struct Plane {
@@ -232,35 +226,200 @@ pub fn is_opening(p: &Part) -> bool {
     p.negative && p.color == OPENING_COLOR && matches!(p.shape, Shape::Block) && p.merged.is_none()
 }
 
+/// Half the reach of a part along a direction.
+fn reach(p: &Part, d: Vec3) -> f32 {
+    let a = p.axes();
+    (0..3).map(|i| a[i].dot(d).abs() * p.size[i] * 0.5).sum()
+}
+
+/// The axis of the part that a face normal belongs to, when the face is one
+/// of the six sides of its box: (axis index, outward direction).
+fn box_face(p: &Part, n: Vec3) -> Option<(usize, Vec3)> {
+    let a = p.axes();
+    let i = (0..3).max_by(|x, y| a[*x].dot(n).abs().total_cmp(&a[*y].dot(n).abs()))?;
+    let d = a[i].dot(n);
+    (d.abs() > 0.999).then(|| (i, a[i] * d.signum()))
+}
+
+/// The edge direction of the part, lying on the face with normal `n`, that
+/// is closest to `want` (either way round). `skip` is the axis of the face.
+fn edge_along(p: &Part, n: Vec3, want: Vec3, skip: Option<usize>) -> Option<(usize, Vec3)> {
+    let a = p.axes();
+    let mut best: Option<(f32, usize, Vec3)> = None;
+    for j in 0..3 {
+        if skip == Some(j) {
+            continue;
+        }
+        let flat = a[j] - n * a[j].dot(n);
+        if flat.length() < 0.5 {
+            continue;
+        }
+        let flat = flat.normalize();
+        let d = flat.dot(want);
+        if best.map_or(true, |b| d.abs() > b.0) {
+            best = Some((d.abs(), j, if d < 0.0 { -flat } else { flat }));
+        }
+    }
+    best.map(|(_, j, v)| (j, v))
+}
+
+/// Drawing frame borrowed from a face of another part: Y points out of the
+/// face, X and Z run along that part's own edges and the origin is a corner
+/// of the face. Whatever is drawn in it lines up with the part, however the
+/// part was turned.
+#[derive(Clone, Copy)]
+pub struct Align {
+    pub rot: Quat,
+    pub pos: Vec3,
+}
+
+impl Align {
+    pub fn on_face(part: &Part, point: Vec3, normal: Vec3) -> Align {
+        let n = normal.normalize_or(Vec3::Y);
+        let face = box_face(part, n);
+        let y = face.map_or(n, |f| f.1);
+        // Where X would point without the alignment: the part's edge closest to it is used.
+        let want = if y.y.abs() > 0.7 { Vec3::X } else { Vec3::Y.cross(y).normalize_or(Vec3::X) };
+        let edge = edge_along(part, y, want, face.map(|f| f.0));
+        let x = edge.map_or_else(|| Plane::new(point, y).u, |e| e.1);
+        let z = x.cross(y);
+        let rot = Quat::from_mat3(&Mat3::from_cols(x, y, z)).normalize();
+        // The grid starts at the corner of the face (the middle of it on slanted faces).
+        let mut pos = part.pos + y * (point - part.pos).dot(y);
+        if face.is_some() {
+            pos -= x * reach(part, x) + z * reach(part, z);
+        }
+        Align { rot, pos }
+    }
+
+    pub fn local(&self, p: Vec3) -> Vec3 {
+        self.rot.inverse() * (p - self.pos)
+    }
+
+    pub fn local_dir(&self, d: Vec3) -> Vec3 {
+        self.rot.inverse() * d
+    }
+
+    pub fn world(&self, p: Vec3) -> Vec3 {
+        self.pos + self.rot * p
+    }
+
+    /// Moves a tree built in the frame's own space out to the world.
+    pub fn apply(&self, tree: &mut Tree) {
+        tree.each_part_mut(&mut |p| {
+            p.pos = self.world(p.pos);
+            p.rot = (self.rot * p.rot).normalize();
+            straighten(p);
+        });
+    }
+}
+
+/// A plain block turned by whole quarter turns is the same block with its
+/// sizes swapped: keep it unrotated, as the drawing tools make it.
+fn straighten(p: &mut Part) {
+    if !matches!(p.shape, Shape::Block) || p.merged.is_some() {
+        return;
+    }
+    let m = Mat3::from_quat(p.rot);
+    if [m.x_axis, m.y_axis, m.z_axis].iter().all(|a| a.abs().max_element() > 0.99999) {
+        p.size = m.x_axis.abs() * p.size.x + m.y_axis.abs() * p.size.y + m.z_axis.abs() * p.size.z;
+        p.rot = Quat::IDENTITY;
+    }
+}
+
+/// The rotation made only of quarter turns that is closest to `q`.
+pub fn quarter_turns(q: Quat) -> Quat {
+    let m = Mat3::from_quat(q).to_cols_array_2d();
+    let mut out = [[0.0f32; 3]; 3];
+    let (mut cols, mut rows) = ([false; 3], [false; 3]);
+    let mut last = 0;
+    for _ in 0..3 {
+        let mut best = (0, 0, -1.0f32);
+        for c in 0..3 {
+            for r in 0..3 {
+                if !cols[c] && !rows[r] && m[c][r].abs() > best.2 {
+                    best = (c, r, m[c][r].abs());
+                }
+            }
+        }
+        let (c, r, _) = best;
+        out[c][r] = if m[c][r] < 0.0 { -1.0 } else { 1.0 };
+        cols[c] = true;
+        rows[r] = true;
+        last = c;
+    }
+    let mut s = Mat3::from_cols_array_2d(&out);
+    if s.determinant() < 0.0 {
+        // A mirror is not a rotation: flip the axis that matched worst.
+        out[last] = out[last].map(|v| -v);
+        s = Mat3::from_cols_array_2d(&out);
+    }
+    Quat::from_mat3(&s).normalize()
+}
+
+/// Axes of an opening cut through the face with this normal: (across, up,
+/// through). Normally the opening stands upright; `aligned` makes it follow
+/// the part instead, with its sides along the part's own edges.
+pub fn opening_axes(target: &Part, normal: Vec3, aligned: bool) -> Option<(Vec3, Vec3, Vec3)> {
+    if !aligned {
+        let wall = normal.y.abs() < 0.7;
+        let n = if wall { Vec3::new(normal.x, 0.0, normal.z).normalize_or_zero() } else { Vec3::new(0.0, normal.y.signum(), 0.0) };
+        if n == Vec3::ZERO {
+            return None;
+        }
+        let pl = Plane::new(Vec3::ZERO, n);
+        return Some((pl.u, pl.v, n));
+    }
+    let n0 = normal.normalize_or_zero();
+    if n0 == Vec3::ZERO {
+        return None;
+    }
+    let face = box_face(target, n0);
+    let n = face.map_or(n0, |f| f.1);
+    let up = Plane::new(Vec3::ZERO, n).v;
+    let v = edge_along(target, n, up, face.map(|f| f.0)).map_or(up, |e| e.1);
+    Some((v.cross(n), v, n))
+}
+
+/// Height of the bottom of an opening above the foot of its wall, measured
+/// along the opening's own "up". None on floors and ceilings.
+pub fn opening_sill(neg: &Part, wall: &Part) -> Option<f32> {
+    let up = neg.axes()[1];
+    (up.y > 0.5).then(|| (neg.pos - wall.pos).dot(up) - neg.size.y * 0.5 + reach(wall, up))
+}
+
+/// Was the opening made to follow a tilted part (instead of standing upright)?
+pub fn opening_tilted(neg: &Part) -> bool {
+    let [u, v, n] = neg.axes();
+    !(v.y > 0.9999 || (n.y.abs() > 0.9999 && u.x.abs() > 0.9999))
+}
+
 /// Negative part that cuts a door or window into the clicked face.
 /// `sill`: None = door (resting on the bottom of the wall); Some(None) = free
 /// window, centered on the cursor; Some(Some(h)) = window with a fixed sill.
-pub fn opening(target: &Part, point: Vec3, normal: Vec3, w: f32, h: f32, sill: Option<Option<f32>>, snap: f32) -> Option<Part> {
-    let wall = normal.y.abs() < 0.7;
-    if !wall && !matches!(sill, Some(None)) {
+/// `aligned`: follow the rotation of the part (see `opening_axes`); the grid
+/// then starts at the part's own corner.
+pub fn opening(target: &Part, point: Vec3, normal: Vec3, w: f32, h: f32, sill: Option<Option<f32>>, snap: f32, aligned: bool) -> Option<Part> {
+    let (u, v, n) = opening_axes(target, normal, aligned)?;
+    if v.y <= 0.5 && !matches!(sill, Some(None)) {
         // Doors and a fixed sill only make sense on walls.
         return None;
     }
-    let n = if wall { Vec3::new(normal.x, 0.0, normal.z).normalize_or_zero() } else { Vec3::new(0.0, normal.y.signum(), 0.0) };
-    if n == Vec3::ZERO {
-        return None;
-    }
-    let pl = Plane::new(point, n);
-    let axes = target.axes();
-    let thick: f32 = (0..3).map(|i| axes[i].dot(n).abs() * target.size[i]).sum();
+    let thick = reach(target, n) * 2.0;
     let edge = |x: f32| if snap > 0.0 { (x / snap).round() * snap } else { x };
+    let (ou, ov) = if aligned { (target.pos.dot(u) - reach(target, u), target.pos.dot(v) - reach(target, v)) } else { (0.0, 0.0) };
     // Horizontally and vertically, the edge of the opening lands on the grid.
-    let cu = edge(point.dot(pl.u) - w * 0.5) + w * 0.5;
-    let bottom = target.aabb().0.y;
+    let cu = ou + edge(point.dot(u) - ou - w * 0.5) + w * 0.5;
+    let bottom = target.pos.dot(v) - reach(target, v);
     let (cv, height) = match sill {
         None => (bottom - 0.1 + (h + 0.1) * 0.5, h + 0.1),
         Some(Some(sill)) => (bottom + sill + h * 0.5, h),
-        Some(None) => (edge(point.dot(pl.v) - h * 0.5) + h * 0.5, h),
+        Some(None) => (ov + edge(point.dot(v) - ov - h * 0.5) + h * 0.5, h),
     };
-    let center = pl.u * cu + pl.v * cv + n * target.pos.dot(n);
+    let center = u * cu + v * cv + n * target.pos.dot(n);
     Some(Part {
         pos: center,
-        rot: Quat::from_mat3(&Mat3::from_cols(pl.u, pl.v, n)).normalize(),
+        rot: Quat::from_mat3(&Mat3::from_cols(u, v, n)).normalize(),
         size: Vec3::new(w, height, thick + 0.4),
         color: OPENING_COLOR,
         shape: Shape::Block,
@@ -301,11 +460,93 @@ pub fn demo() -> Vec<Tree> {
     }
     out.push(Tree::group(tr!("Cover", "Coberturas"), Kind::Folder, covers));
 
-    let mut pillars = Vec::new();
-    for x in [12.0, 20.0, 28.0] {
-        pillars.push(pillar(v(x, 28.0), 0.0, &p));
-    }
-    out.push(Tree::group(tr!("Pillars", "Pilares"), Kind::Folder, pillars));
-
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn turned(rot: Quat) -> Part {
+        let mut p = Part::block(Vec3::new(10.0, 3.0, -4.0), Vec3::new(8.0, 6.0, 4.0), DEFAULT_COLOR);
+        p.rot = rot;
+        p
+    }
+
+    fn parallel(a: Vec3, b: Vec3) -> bool {
+        a.dot(b).abs() > 0.9999
+    }
+
+    #[test]
+    fn drawing_on_a_turned_part_follows_it() {
+        let base = turned(Quat::from_rotation_y(0.5) * Quat::from_rotation_x(0.2));
+        let up = base.axes()[1];
+        let top = base.pos + up * 3.0;
+        let f = Align::on_face(&base, top + base.axes()[0] * 1.3, up);
+        // The face is the ground of the frame and its corner is the origin.
+        assert!((f.rot * Vec3::Y).dot(up) > 0.9999);
+        assert!(f.local(top).y.abs() < 1e-4);
+        let c = f.local(top);
+        assert!((c.x.abs() - 4.0).abs() < 1e-3 && (c.z.abs() - 2.0).abs() < 1e-3, "corner is not the origin: {c}");
+        let mut t = block(Vec3::new(1.0, 0.0, 1.0), Vec3::new(3.0, 0.0, 2.0), 0.0, &Params { height: 5.0, ..Params::default() }).unwrap();
+        f.apply(&mut t);
+        t.each_part(&mut |p| {
+            let a = p.axes();
+            let b = base.axes();
+            assert!((0..3).all(|i| (0..3).any(|j| parallel(a[i], b[j]))), "the block is not lined up with the part");
+            // It rests on the face: its middle is half its height above it.
+            assert!(((p.pos - top).dot(up) - 2.5).abs() < 1e-3);
+        });
+    }
+
+    #[test]
+    fn drawing_on_a_straight_part_stays_unrotated() {
+        let base = turned(Quat::IDENTITY);
+        for n in [Vec3::Y, Vec3::X, Vec3::NEG_Z] {
+            let f = Align::on_face(&base, base.pos + n * 4.0, n);
+            let mut t = block(Vec3::new(0.0, 0.0, 0.0), Vec3::new(2.0, 0.0, 3.0), 0.0, &Params { height: 1.0, ..Params::default() }).unwrap();
+            f.apply(&mut t);
+            t.each_part(&mut |p| {
+                assert_eq!(p.rot, Quat::IDENTITY, "face {n}");
+                let h = p.half_extent();
+                assert!((h.dot(n.abs()) - 0.5).abs() < 1e-4, "it does not grow out of face {n}");
+            });
+        }
+    }
+
+    #[test]
+    fn opening_follows_a_tilted_wall_only_when_asked() {
+        // A wall facing +Z, rolled around its own normal.
+        let wall = turned(Quat::from_rotation_z(0.3));
+        let point = wall.pos + Vec3::Z * 2.0;
+        let plain = opening(&wall, point, Vec3::Z, 2.0, 2.0, Some(None), 0.0, false).unwrap();
+        assert!(plain.axes()[1].y > 0.9999 && !opening_tilted(&plain));
+        let neg = opening(&wall, point, Vec3::Z, 2.0, 2.0, Some(None), 0.0, true).unwrap();
+        assert!(opening_tilted(&neg));
+        assert!(parallel(neg.axes()[0], wall.axes()[0]) && parallel(neg.axes()[1], wall.axes()[1]) && parallel(neg.axes()[2], wall.axes()[2]));
+        assert!(neg.axes()[1].dot(wall.axes()[1]) > 0.0, "the opening is upside down");
+        // Centered on the clicked point, in the middle of the wall's thickness.
+        assert!((neg.pos - wall.pos).length() < 1e-3);
+        // A door rests on the foot of the wall, measured along the wall itself.
+        let door = opening(&wall, point, Vec3::Z, 2.0, 4.0, None, 1.0, true).unwrap();
+        let sill = opening_sill(&door, &wall).unwrap();
+        assert!((sill + 0.1).abs() < 1e-3, "sill {sill}");
+        // With the grid on, the side of the opening lands a whole step from the wall's own corner.
+        let w = opening(&wall, point + wall.axes()[0] * 0.3, Vec3::Z, 2.0, 2.0, Some(None), 1.0, true).unwrap();
+        let from_corner = (w.pos - wall.pos).dot(w.axes()[0]) - 1.0 + 4.0;
+        assert!((from_corner - from_corner.round()).abs() < 1e-3, "{from_corner}");
+    }
+
+    #[test]
+    fn quarter_turns_picks_the_closest_square_rotation() {
+        for (ax, quarters) in [(Vec3::Y, 1), (Vec3::X, 2), (Vec3::Z, 3), (Vec3::Y, 0)] {
+            let exact = Quat::from_axis_angle(ax, quarters as f32 * std::f32::consts::FRAC_PI_2);
+            let near = (Quat::from_rotation_y(0.2) * Quat::from_rotation_x(-0.15) * exact).normalize();
+            let got = quarter_turns(near);
+            assert!(got.dot(exact).abs() > 0.9999, "{ax} x{quarters}");
+        }
+        // Halfway cases still give a proper rotation, never a mirror.
+        let m = Mat3::from_quat(quarter_turns(Quat::from_euler(glam::EulerRot::YXZ, 0.785, 0.785, 0.785)));
+        assert!((m.determinant() - 1.0).abs() < 1e-4);
+    }
 }

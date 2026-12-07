@@ -516,7 +516,6 @@ impl App {
             Tool::Floor => (Icon::Floor, tr!("Floor", "Piso")),
             Tool::Stairs => (Icon::Stairs, tr!("Stairs", "Escada")),
             Tool::Ramp => (Icon::Ramp, tr!("Ramp", "Rampa")),
-            Tool::Pillar => (Icon::Pillar, tr!("Pillar", "Pilar")),
             Tool::Door => (Icon::Door, tr!("Door", "Porta")),
             Tool::Window => (Icon::Window, tr!("Window", "Janela")),
             Tool::Stamp => (Icon::Preset, "Preset"),
@@ -685,7 +684,6 @@ impl App {
             tl(Icon::Room, tr!("Room", "Sala"), tr!("Draw a room with four walls", "Desenhar uma sala com quatro paredes"), Tool::Room, Cmd::ToolRoom),
             tl(Icon::Floor, tr!("Floor", "Piso"), tr!("Draw a floor", "Desenhar um piso"), Tool::Floor, Cmd::ToolFloor),
             tl(Icon::Stairs, tr!("Stairs", "Escada"), tr!("Draw stairs", "Desenhar uma escada"), Tool::Stairs, Cmd::ToolStairs),
-            tl(Icon::Pillar, tr!("Pillar", "Pilar"), tr!("Place pillars", "Colocar pilares"), Tool::Pillar, Cmd::ToolPillar),
         ];
         let openings = [
             tl(
@@ -772,7 +770,7 @@ impl App {
                 icons::paint(ui.painter(), r.shrink(1.0), icon, t.accent);
                 ui.label(semi(if tool == Tool::Stamp { preset.as_str() } else { name }, 13.0).color(t.text));
             });
-            if matches!(tool, Tool::Block | Tool::Wall | Tool::Room | Tool::Stairs | Tool::Ramp | Tool::Pillar) {
+            if matches!(tool, Tool::Block | Tool::Wall | Tool::Room | Tool::Stairs | Tool::Ramp) {
                 opt_num(ui, t, tr!("Height", "Altura"), &mut p.height, 0.1..=500.0, 0.25);
             }
             if matches!(tool, Tool::Wall | Tool::Room) {
@@ -790,9 +788,6 @@ impl App {
                 }
                 Tool::Stairs => {
                     opt_num(ui, t, tr!("Step", "Degrau"), &mut p.step, 0.1..=20.0, 0.05);
-                }
-                Tool::Pillar => {
-                    opt_num(ui, t, tr!("Side", "Lado"), &mut p.pillar, 0.1..=100.0, 0.1);
                 }
                 Tool::Door => {
                     opt_num(ui, t, tr!("Width", "Largura"), &mut p.door_w, 0.5..=100.0, 0.25);
@@ -895,7 +890,9 @@ impl App {
                                 )
                                 .to_string()
                             } else {
-                                self.tool.hint().replace("{key}", &self.cfg.lift_key)
+                                let align = self.keys.text(Cmd::Align);
+                                let align = if align.is_empty() { tr!("the align key", "a tecla de alinhar").to_string() } else { align };
+                                self.tool.hint().replace("{key}", &self.cfg.lift_key).replace("{align}", &align)
                             };
                             ui.add(egui::Label::new(egui::RichText::new(hint).size(12.0).color(t.text_dim)).truncate());
                         });
@@ -1662,15 +1659,17 @@ impl App {
     fn opening_props(&mut self, ui: &mut egui::Ui) {
         let t = self.theme();
         let Some((id, idx, neg)) = self.selected_opening() else { return };
-        let Some(base) = self.scene.part(id).map(|p| p.aabb().0.y) else { return };
+        let Some(wall) = self.scene.part(id) else { return };
+        // Measured along the opening itself, so it also works on a wall that was turned or tilted.
         let up = neg.axes()[1];
-        let on_wall = up.y > 0.99;
-        let bottom = neg.pos.y - neg.size.y * 0.5;
+        let sill0 = crate::layout::opening_sill(&neg, wall);
+        let on_wall = sill0.is_some();
+        let sill0 = sill0.unwrap_or(0.0);
         // A door goes a little below the foot of the wall so no rim is left.
-        let door = on_wall && bottom < base - 0.05;
-        let extra = if door { base - bottom } else { 0.0 };
+        let door = on_wall && sill0 < -0.05;
+        let extra = if door { -sill0 } else { 0.0 };
         section(ui, t, if door { tr!("DOOR", "PORTA") } else { tr!("WINDOW", "JANELA") });
-        let (mut w, mut h, mut sill) = (neg.size.x, neg.size.y - extra, bottom - base);
+        let (mut w, mut h, mut sill) = (neg.size.x, neg.size.y - extra, sill0);
         let mut changed = opt_num(ui, t, tr!("Width", "Largura"), &mut w, 0.25..=500.0, 0.25).changed();
         changed |= opt_num(ui, t, tr!("Height", "Altura"), &mut h, 0.25..=500.0, 0.25).changed();
         if on_wall && !door {
@@ -1684,7 +1683,7 @@ impl App {
             n.size.x = w;
             n.size.y = h + extra;
             // The bottom stays where it is (or follows the sill); the height grows upwards.
-            let lift = if on_wall && !door { sill - (bottom - base) } else { 0.0 };
+            let lift = if on_wall && !door { sill - sill0 } else { 0.0 };
             n.pos += up * ((n.size.y - neg.size.y) * 0.5 + lift);
             self.change_opening(id, idx, n);
         }
@@ -1839,6 +1838,10 @@ impl App {
                             (tr!("Drag a door / window", "Arrastar uma porta / janela").into(), tr!("Moves it along the wall or onto another wall", "Move pela parede ou para outra parede")),
                             (tr!("Click a door / window, then Del", "Clicar numa porta / janela e Del").into(), tr!("Removes it and closes the wall", "Remove e fecha a parede")),
                             (tr!("Click with a preset", "Clique com um preset").into(), tr!("Places the preset there", "Coloca o preset ali")),
+                            (
+                                trf!("Hold {} over a part", "Segurar {} sobre uma peça", k(Cmd::Align)),
+                                tr!("What you draw, place or drag takes that part's rotation", "O que você desenha, coloca ou arrasta pega a rotação dela"),
+                            ),
                         ],
                     ),
                     (

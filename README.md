@@ -103,7 +103,7 @@ picked.
 | 6 | Wall: click point by point; click the last point again, right-click or press Enter to finish |
 | 7 | Room: drag a rectangle to get all four walls (floor and ceiling optional) |
 | 8 · 9 · 0 | Floor (drag a rectangle) · Stairs and Ramp (drag in the direction of the climb) |
-| palette | Pillar (click the ground) · Door (click a wall) · Window (click anywhere on a wall, floor or ceiling) |
+| palette | Door (click a wall) · Window (click anywhere on a wall, floor or ceiling) |
 
 Every tool is a tile in the palette on the left; the keys above are just shortcuts.
 The tiles without a default key can get one in the settings.
@@ -125,6 +125,20 @@ openings and reach the part behind.
 
 ![Moving a window to another wall](docs/move-window.png)
 
+**Following a turned part:** hold **C** with the mouse over a part and whatever you are
+doing takes that part's rotation, however it was turned or tilted:
+
+- a door or window is cut square to the part instead of standing upright;
+- blocks, walls, rooms, floors, stairs, ramps and presets are drawn on the face under
+  the mouse, along the part's own edges;
+- a part being dragged turns to match the one under it and rests on that face.
+
+The grid then starts at that part's corner, so things line up with its edges. Let go of
+the key and the next piece is straight again. The key can be changed in the settings
+(Tools → Follow the part under the mouse).
+
+![Walls and a window following turned parts](docs/align.png)
+
 **Editing**
 
 | Action | Shortcut |
@@ -132,6 +146,7 @@ openings and reach the part behind.
 | Undo / redo | Ctrl+Z / Ctrl+Y |
 | Copy, cut, paste, duplicate | Ctrl+C / X / V / D |
 | Rotate 90° / tilt 90° | R / T |
+| Follow the rotation of the part under the mouse | hold C |
 | Rename | F2 or double-click in the explorer |
 | Group as model / ungroup | Ctrl+G / Ctrl+U |
 | Union / subtract / separate | Ctrl+Shift+G / Ctrl+Shift+X / Ctrl+Shift+U |

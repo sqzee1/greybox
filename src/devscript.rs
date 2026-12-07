@@ -5,6 +5,7 @@
 //! `mods [ctrl] [shift] [alt]`, `scroll dy`, `text abc`, `shot file.ppm`,
 //! `wait frames`, `sleep ms`, `copy`, `cut`, `paste`, `quit` and
 //! `cam x y z yaw pitch` (degrees), which puts the 3D camera in a known place.
+//! `hold Name` and `release Name` keep a key down across the steps in between.
 
 use eframe::egui::{self, pos2, Event, Modifiers, PointerButton, Pos2};
 use std::collections::VecDeque;
@@ -100,6 +101,10 @@ impl Script {
                         eprintln!("script: unknown key in '{line}'");
                     }
                 }
+                "hold" | "release" => match w.get(1).and_then(|n| egui::Key::from_name(n)) {
+                    Some(k) => steps.push_back(Step::Key(k, *cmd == "hold")),
+                    None => eprintln!("script: unknown key in '{line}'"),
+                },
                 "mods" => steps.push_back(Step::Mods(mods_from(&w[1..]))),
                 "scroll" => steps.push_back(Step::Ev(Event::MouseWheel {
                     unit: egui::MouseWheelUnit::Point,

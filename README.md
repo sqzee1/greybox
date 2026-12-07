@@ -43,6 +43,18 @@ rsvg-convert -w 256 -h 256 assets/greybox.svg -o ~/.local/share/icons/hicolor/25
 Requires OpenGL 3.3 or newer. On Linux it runs on both Wayland and X11.
 Pushing a `v*` tag makes GitHub Actions build all three systems and publish a release.
 
+## The interface
+
+- **Left:** the palette. Every piece you can draw sits there as a tile (shapes,
+  structure, openings); click one and its options show up right below. The **Presets**
+  tab is next to it.
+- **Top:** the transform tools, union and grouping actions, and on the right the grid,
+  angle and collide switches.
+- **Right:** the explorer with the scene tree and, under it, the properties of
+  whatever is selected.
+- **Viewport:** the 3D · Plan · Front · Side switch, and the axis gizmo in the corner
+  (click X, Y or Z to look along that axis; click it again to go back to 3D).
+
 ## Language
 
 The interface is in English by default. Brazilian Portuguese can be chosen in
@@ -78,7 +90,17 @@ picked.
 | 6 | Wall: click point by point; click the last point again, right-click or press Enter to finish |
 | 7 | Room: drag a rectangle to get all four walls (floor and ceiling optional) |
 | 8 · 9 · 0 | Floor (drag a rectangle) · Stairs and Ramp (drag in the direction of the climb) |
-| toolbar | Pillar (click the ground) · Door (click a wall) · Window (click anywhere on a wall, floor or ceiling) |
+| palette | Cylinder · Triangle · Hexagon · Cone · Pyramid · Sphere (drag on the ground or on top of a part) |
+| palette | Pillar (click the ground) · Door (click a wall) · Window (click anywhere on a wall, floor or ceiling) |
+
+Every tool is a tile in the palette on the left; the keys above are just shortcuts.
+The tiles without a default key can get one in the settings.
+
+**Shapes with any number of sides:** the Cylinder works like the one in Blender. Its
+**Sides** option turns it into a triangle (3), a hexagon (6), an octagon (8) or a smooth
+cylinder (32), and the Cone does the same for pyramids. "Regular base" keeps all sides
+the same length; turn it off to stretch the base freely. The number of sides can still
+be changed afterwards, in the properties of the part.
 
 **Height with the mouse:** while drawing a block, room, floor, stairs, ramp or wall,
 hold **Ctrl** and move the mouse: the base stays locked and the mouse pulls the height
@@ -86,7 +108,16 @@ instead. Release Ctrl to go back to adjusting the base. The key can be changed t
 or Alt in the settings.
 
 **Windows:** a window opens wherever you click, at whatever height you like. To keep
-them all at the same height, turn on "Fixed sill" in the tool bar.
+them all at the same height, turn on "Fixed sill" in the tool options.
+
+**Moving doors and windows:** with the Select tool (or the Door / Window tool), drag a
+door or window that already exists: it slides along its wall, and dropping it on
+another wall, floor or ceiling moves it there, closing the old hole. A door stays on
+the floor. Click one to select it: its width, height and sill are in the properties
+panel, and Del removes it. Esc while dragging puts it back; hold Alt to ignore the
+openings and reach the part behind.
+
+![Moving a window to another wall](docs/move-window.png)
 
 **Editing**
 
@@ -107,7 +138,7 @@ them all at the same height, turn on "Fixed sill" in the tool bar.
 
 Dragging a part with the Select tool slides it over other surfaces: the ground, the
 tops of other parts and their sides too (hover over a wall's face and the part sticks
-to it). With **Collide** turned on in the tool bar, the part stops flush against its
+to it). With **Collide** turned on in the top bar, the part stops flush against its
 neighbors instead of passing through them; turn it off to overlap parts on purpose.
 Dragging over empty space does a box selection. Shift or Ctrl+click adds to the
 selection.
@@ -142,8 +173,8 @@ block 8×8, crate, cover, rock and tree).
 ## Organizing
 
 In the explorer you can rename items, drag parts into folders and models, hide them
-(the dot on the right of the row) and lock them. A part's color is in the properties
-panel. A **Folder** only organizes; a **Model** behaves like a single part, and
+(the dot on the right of the row) and lock them. A part's color, size and number of
+sides are in the properties panel. A **Folder** only organizes; a **Model** behaves like a single part, and
 double-clicking it lets you go inside to work on a specific part.
 
 ## Union and cutting
@@ -151,7 +182,8 @@ double-clicking it lets you go inside to work on a specific part.
 - **Union** merges the selected parts into a single mesh.
 - Mark a part as **negative** and union it with another to cut a hole.
 - **Separate** gives back the original parts.
-- **Door** and **Window** make that cut straight into the wall.
+- **Door** and **Window** make that cut straight into the wall, and the cut can be
+  dragged somewhere else later.
 
 ## Exporting
 
@@ -166,11 +198,24 @@ the map goes into Roblox 1:1, and each Greybox unit is 1 stud.
 | OBJ | geometry + an `.mtl` file |
 | RBXM | a Model with anchored Parts and WedgeParts, with names, colors and folders |
 
+How the shapes go into Roblox:
+
+| Greybox | Roblox |
+| --- | --- |
+| Block, ramp | Part, WedgePart |
+| Cylinder (16 sides or more) | Part with the Cylinder shape |
+| Sphere | Part with the Ball shape |
+| Triangle | a Model with two WedgeParts |
+| Hexagon, octagon and other regular prisms with an even number of sides | a Model with rotated blocks that fill the exact shape |
+
 RBXM limitations, because Roblox does not accept free-form meshes in this format:
 
 - unions come out as a Model with the source parts (negative ones are red and
   translucent, with "(negative)" in the name), so you can redo the union in Studio;
-- parts with an edited mesh come out as a Part the size of their bounding box.
+- parts with an edited mesh come out as a Part the size of their bounding box;
+- cones, pyramids, prisms with an odd number of sides (other than the triangle) and
+  prisms stretched out of their regular shape have no Roblox equivalent and come out
+  as a block of the same size; the export message says how many.
 
 It also works without opening the window:
 
@@ -181,9 +226,12 @@ greybox --export map.greybox map.glb 0.28   # third argument = scale (ignored fo
 
 ## Themes
 
-**Theme** menu: Graphite, Midnight, Carbon, Studio, Nord, Dracula, Gruvbox, Solarized,
+**View → Theme**: Graphite, Midnight, Carbon, Studio, Nord, Dracula, Gruvbox, Solarized,
 Light and Paper. The choice is saved in `~/.config/greybox/config.json`
 (`%APPDATA%\greybox\config.json` on Windows).
+
+![Nord theme](docs/theme-nord.png)
+![Light theme with the export window](docs/theme-light-export.png)
 
 ## Performance
 

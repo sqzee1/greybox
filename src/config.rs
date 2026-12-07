@@ -16,6 +16,10 @@ pub struct Config {
     pub rot_snap_on: bool,
     pub show_grid: bool,
     pub tex_grid: bool,
+    /// Polygon edges drawn over the parts.
+    pub wireframe: bool,
+    /// Sun shadows and soft shade where parts meet.
+    pub shadows: bool,
     pub cam_speed: f32,
     /// When dragging, parts rest against their neighbors instead of passing through them.
     pub collide: bool,
@@ -38,6 +42,8 @@ impl Default for Config {
             rot_snap_on: true,
             show_grid: true,
             tex_grid: true,
+            wireframe: false,
+            shadows: true,
             cam_speed: 32.0,
             collide: true,
             lift_key: "Ctrl".into(),

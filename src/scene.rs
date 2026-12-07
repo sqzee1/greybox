@@ -12,15 +12,37 @@ pub const DEFAULT_COLOR: [u8; 3] = [163, 162, 165];
 pub const MIN_SIZE: f32 = 0.05;
 
 #[derive(Clone, Serialize, Deserialize)]
+#[serde(from = "SavedShape")]
 pub enum Shape {
     Block,
     Wedge,
     Mesh(Rc<PolyMesh>),
-    /// Upright prism with this many sides (3 = triangle, 6 = hexagon, many = cylinder).
+}
+
+/// What a file may hold: the shapes above plus the cylinders, cones and
+/// spheres that existed for a while. Those open as plain meshes.
+#[derive(Deserialize)]
+enum SavedShape {
+    Block,
+    Wedge,
+    Mesh(Rc<PolyMesh>),
     Prism(u8),
-    /// Cone with this many sides at the base (4 = pyramid).
     Cone(u8),
     Sphere,
+}
+
+impl From<SavedShape> for Shape {
+    fn from(s: SavedShape) -> Shape {
+        match s {
+            SavedShape::Block => Shape::Block,
+            SavedShape::Wedge => Shape::Wedge,
+            SavedShape::Mesh(m) => Shape::Mesh(m),
+            SavedShape::Prism(4) => Shape::Block,
+            SavedShape::Prism(n) => Shape::Mesh(Rc::new(mesh::legacy::prism(n))),
+            SavedShape::Cone(n) => Shape::Mesh(Rc::new(mesh::legacy::cone(n))),
+            SavedShape::Sphere => Shape::Mesh(Rc::new(mesh::legacy::sphere())),
+        }
+    }
 }
 
 impl Shape {
@@ -29,26 +51,6 @@ impl Shape {
             Shape::Block => mesh::block_mesh(),
             Shape::Wedge => mesh::wedge_mesh(),
             Shape::Mesh(m) => m.clone(),
-            Shape::Prism(n) => mesh::prism_mesh(*n),
-            Shape::Cone(n) => mesh::cone_mesh(*n),
-            Shape::Sphere => mesh::sphere_mesh(),
-        }
-    }
-
-    /// Number of sides, for the shapes where it can be changed.
-    pub fn sides(&self) -> Option<u8> {
-        match self {
-            Shape::Prism(n) | Shape::Cone(n) => Some(*n),
-            _ => None,
-        }
-    }
-
-    pub fn with_sides(&self, n: u8) -> Shape {
-        let n = n.clamp(mesh::MIN_SIDES, mesh::MAX_SIDES);
-        match self {
-            Shape::Prism(_) => Shape::Prism(n),
-            Shape::Cone(_) => Shape::Cone(n),
-            other => other.clone(),
         }
     }
 
@@ -58,14 +60,6 @@ impl Shape {
             Shape::Block => tr!("Block", "Bloco"),
             Shape::Wedge => tr!("Ramp", "Rampa"),
             Shape::Mesh(_) => tr!("Edited mesh", "Malha editada"),
-            Shape::Prism(3) => tr!("Triangle", "Triângulo"),
-            Shape::Prism(4) => tr!("Block", "Bloco"),
-            Shape::Prism(6) => tr!("Hexagon", "Hexágono"),
-            Shape::Prism(n) if *n >= mesh::ROUND_SIDES => tr!("Cylinder", "Cilindro"),
-            Shape::Prism(_) => tr!("Prism", "Prisma"),
-            Shape::Cone(n) if *n >= mesh::ROUND_SIDES => tr!("Cone", "Cone"),
-            Shape::Cone(_) => tr!("Pyramid", "Pirâmide"),
-            Shape::Sphere => tr!("Sphere", "Esfera"),
         }
     }
 }
@@ -261,6 +255,28 @@ pub fn union_sources(u: &Part) -> Vec<Tree> {
     out
 }
 
+/// Do the boxes of two parts run into each other (touching is not enough)?
+pub fn boxes_overlap(a: &Part, b: &Part) -> bool {
+    let (ax, bx) = (a.axes(), b.axes());
+    let (ha, hb) = (a.size * 0.5, b.size * 0.5);
+    let d = b.pos - a.pos;
+    // Separating axis test: the three axes of each box and their cross products.
+    let mut axes: Vec<Vec3> = ax.iter().chain(bx.iter()).copied().collect();
+    for i in ax {
+        for j in bx {
+            let c = i.cross(j);
+            if c.length_squared() > 1e-6 {
+                axes.push(c.normalize());
+            }
+        }
+    }
+    axes.iter().all(|n| {
+        let ra: f32 = (0..3).map(|k| ha[k] * ax[k].dot(*n).abs()).sum();
+        let rb: f32 = (0..3).map(|k| hb[k] * bx[k].dot(*n).abs()).sum();
+        d.dot(*n).abs() < ra + rb - 0.01
+    })
+}
+
 /// Ray against an oriented box: distances where it enters and leaves.
 pub fn ray_box(pos: Vec3, rot: Quat, size: Vec3, o: Vec3, d: Vec3) -> Option<(f32, f32)> {
     let inv = rot.inverse();
@@ -294,6 +310,9 @@ pub struct Node {
     pub kind: Kind,
     pub visible: bool,
     pub locked: bool,
+    /// A union opened up so its parts can be edited: a model for now, one
+    /// part again as soon as the user leaves it.
+    pub fused: bool,
     pub parent: Id,
     pub children: Vec<Id>,
 }
@@ -313,6 +332,9 @@ pub struct Tree {
     pub visible: bool,
     #[serde(default)]
     pub locked: bool,
+    /// See `Node::fused`.
+    #[serde(default, skip_serializing_if = "no")]
+    pub fused: bool,
     #[serde(default)]
     pub children: Vec<Tree>,
 }
@@ -321,13 +343,17 @@ fn yes() -> bool {
     true
 }
 
+fn no(b: &bool) -> bool {
+    !*b
+}
+
 impl Tree {
     pub fn part(name: &str, part: Part) -> Tree {
-        Tree { name: name.to_string(), kind: Kind::Part(part), visible: true, locked: false, children: Vec::new() }
+        Tree { name: name.to_string(), kind: Kind::Part(part), visible: true, locked: false, fused: false, children: Vec::new() }
     }
 
     pub fn group(name: &str, kind: Kind, children: Vec<Tree>) -> Tree {
-        Tree { name: name.to_string(), kind, visible: true, locked: false, children }
+        Tree { name: name.to_string(), kind, visible: true, locked: false, fused: false, children }
     }
 
     pub fn each_part(&self, f: &mut dyn FnMut(&Part)) {
@@ -361,6 +387,7 @@ impl Scene {
             kind: Kind::Folder,
             visible: true,
             locked: false,
+            fused: false,
             parent: ROOT,
             children: Vec::new(),
         };
@@ -407,6 +434,7 @@ impl Scene {
             kind,
             visible: true,
             locked: false,
+            fused: false,
             parent,
             children: Vec::new(),
         })));
@@ -422,6 +450,7 @@ impl Scene {
             let n = self.node_mut(id);
             n.visible = tree.visible;
             n.locked = tree.locked;
+            n.fused = tree.fused;
         }
         for c in &tree.children {
             self.insert_tree(id, None, c);
@@ -436,6 +465,7 @@ impl Scene {
             kind: n.kind.clone(),
             visible: n.visible,
             locked: n.locked,
+            fused: n.fused,
             children: n.children.iter().map(|c| self.to_tree(*c)).collect(),
         }
     }
@@ -538,5 +568,40 @@ impl Scene {
             }
         }
         any.then_some((lo, hi))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn boxes_overlap_only_when_they_run_into_each_other() {
+        let wall = Part::block(Vec3::new(0.0, 6.0, 0.0), Vec3::new(20.0, 12.0, 1.0), DEFAULT_COLOR);
+        let through = Part::block(Vec3::new(3.0, 4.0, 0.0), Vec3::new(4.0, 4.0, 6.0), DEFAULT_COLOR);
+        let touching = Part::block(Vec3::new(0.0, 6.0, 1.0), Vec3::new(4.0, 4.0, 1.0), DEFAULT_COLOR);
+        let away = Part::block(Vec3::new(0.0, 6.0, 9.0), Vec3::new(4.0, 4.0, 1.0), DEFAULT_COLOR);
+        assert!(boxes_overlap(&wall, &through) && boxes_overlap(&through, &wall));
+        assert!(!boxes_overlap(&wall, &touching), "resting against a face is not crossing it");
+        assert!(!boxes_overlap(&wall, &away));
+        // A box turned 45°: its corner pokes through the wall, then it sits past
+        // the wall's end, where only its world-aligned bounds still reach it.
+        let turned = |x: f32| Part { rot: Quat::from_rotation_y(std::f32::consts::FRAC_PI_4), ..Part::block(Vec3::new(x, 6.0, 2.0), Vec3::splat(4.0), DEFAULT_COLOR) };
+        assert!(boxes_overlap(&wall, &turned(8.0)));
+        assert!(!boxes_overlap(&wall, &turned(12.0)));
+    }
+
+    /// A union left open for editing must survive a save, so it can be joined
+    /// again when the file is opened; ordinary nodes stay as compact as before.
+    #[test]
+    fn open_union_flag_round_trips() {
+        let mut model = Tree::group("Wall", Kind::Model, vec![Tree::part("Wall", Part::block(Vec3::ZERO, Vec3::ONE, DEFAULT_COLOR))]);
+        assert!(!serde_json::to_string(&model).unwrap().contains("fused"));
+        model.fused = true;
+        let back: Tree = serde_json::from_str(&serde_json::to_string(&model).unwrap()).unwrap();
+        assert!(back.fused && !back.children[0].fused);
+        let mut scene = Scene::new();
+        let id = scene.insert_tree(ROOT, None, &back);
+        assert!(scene.node(id).fused && scene.to_tree(id).fused);
     }
 }

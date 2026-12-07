@@ -1,13 +1,9 @@
 //! Roblox binary model (.rbxm): Part, WedgePart, Model and Folder.
 //!
-//! Blocks, ramps, cylinders and spheres map straight to Roblox parts. Even
-//! regular prisms (hexagon, octagon) and triangles are rebuilt out of blocks
-//! and wedges inside a Model. Edited meshes, cones and odd prisms have no Part
-//! equivalent: they become a block the size of their bounding box. Unions
-//! become a Model with the source parts (negative ones come out translucent,
-//! ready for Union/Negate in Studio).
+//! Edited meshes have no Part equivalent: they become a block the size of
+//! their bounding box. Unions become a Model with the source parts (negative
+//! ones come out translucent, ready for Union/Negate in Studio).
 
-use crate::mesh::{regular_aspect, regular_width, ROUND_SIDES};
 use crate::scene::{Kind, Part, Shape, Tree};
 use glam::{Mat3, Quat, Vec3};
 
@@ -26,13 +22,7 @@ struct Inst {
     size: Vec3,
     color: [u8; 3],
     transparency: f32,
-    /// Roblox `PartType`: 0 = Ball, 1 = Block, 2 = Cylinder.
-    shape: u32,
 }
-
-const BALL: u32 = 0;
-const BLOCK: u32 = 1;
-const CYLINDER: u32 = 2;
 
 #[derive(Default)]
 pub struct Stats {
@@ -58,7 +48,6 @@ impl Ctx {
             size: Vec3::ONE,
             color: [163, 162, 165],
             transparency: 0.0,
-            shape: BLOCK,
         });
         self.insts.len() as i32 - 1
     }
@@ -85,64 +74,20 @@ impl Ctx {
             }
             return;
         }
-        let round = (p.size.x - p.size.z).abs() <= 1e-3 * p.size.x.max(p.size.z);
-        match p.shape {
-            Shape::Wedge => self.leaf(WEDGE, BLOCK, name, p, parent, Vec3::ZERO, Quat::IDENTITY, p.size),
-            Shape::Block | Shape::Prism(4) => self.leaf(PART, BLOCK, name, p, parent, Vec3::ZERO, Quat::IDENTITY, p.size),
-            Shape::Sphere => {
-                if !round || (p.size.x - p.size.y).abs() > 1e-3 * p.size.x {
-                    self.stats.approx += 1;
-                }
-                self.leaf(PART, BALL, name, p, parent, Vec3::ZERO, Quat::IDENTITY, p.size);
-            }
-            // Roblox cylinders lie along their X axis: stand it up.
-            Shape::Prism(n) if n >= ROUND_SIDES => {
-                if !round {
-                    self.stats.approx += 1;
-                }
-                let up = Quat::from_rotation_z(std::f32::consts::FRAC_PI_2);
-                self.leaf(PART, CYLINDER, name, p, parent, Vec3::ZERO, up, Vec3::new(p.size.y, p.size.x, p.size.z));
-            }
-            // Triangle: two wedges back to back, standing on their sides.
-            Shape::Prism(3) => {
-                let id = self.push(MODEL, name, parent);
-                let size = Vec3::new(p.size.y, p.size.x * 0.5, p.size.z);
-                for side in [1.0_f32, -1.0] {
-                    let rot = Quat::from_mat3(&Mat3::from_cols(Vec3::new(0.0, -side, 0.0), Vec3::new(side, 0.0, 0.0), Vec3::Z));
-                    self.leaf(WEDGE, BLOCK, name, p, id, Vec3::new(side * p.size.x * 0.25, 0.0, 0.0), rot, size);
-                }
-            }
-            // Regular prism with an even number of sides: one block per pair of opposite sides.
-            Shape::Prism(n) if n % 2 == 0 && (p.size.z / p.size.x - regular_aspect(n)).abs() < 2e-3 => {
-                let id = self.push(MODEL, name, parent);
-                let step = std::f32::consts::PI / n as f32;
-                // Distance from the center to a corner of the base.
-                let radius = p.size.x / regular_width(n);
-                let size = Vec3::new(2.0 * radius * step.sin(), p.size.y, 2.0 * radius * step.cos());
-                for j in 0..n / 2 {
-                    let normal = std::f32::consts::FRAC_PI_2 + step + 2.0 * step * (j as f32 + 0.5);
-                    let rot = Quat::from_rotation_y(std::f32::consts::FRAC_PI_2 - normal);
-                    self.leaf(PART, BLOCK, name, p, id, Vec3::ZERO, rot, size);
-                }
-            }
-            _ => {
+        let class = match p.shape {
+            Shape::Wedge => WEDGE,
+            Shape::Block => PART,
+            Shape::Mesh(_) => {
                 self.stats.approx += 1;
-                self.leaf(PART, BLOCK, name, p, parent, Vec3::ZERO, Quat::IDENTITY, p.size);
+                PART
             }
-        }
-    }
-
-    /// One Roblox part placed inside `p`: `offset` and `rot` are in the part's own space.
-    #[allow(clippy::too_many_arguments)]
-    fn leaf(&mut self, class: usize, shape: u32, name: &str, p: &Part, parent: i32, offset: Vec3, rot: Quat, size: Vec3) {
+        };
         let id = self.push(class, name, parent) as usize;
         let scale = self.scale;
-        let base = p.rot.normalize();
         let inst = &mut self.insts[id];
-        inst.shape = shape;
-        inst.pos = (p.pos + base * offset) * scale;
-        inst.rot = (base * rot).normalize();
-        inst.size = (size * scale).max(Vec3::splat(0.001));
+        inst.pos = p.pos * scale;
+        inst.rot = p.rot.normalize();
+        inst.size = (p.size * scale).max(Vec3::splat(0.001));
         inst.color = p.color;
         if p.negative {
             inst.transparency = 0.6;
@@ -368,12 +313,6 @@ pub fn write(trees: &[Tree], scale: f32) -> (Vec<u8>, Stats) {
         let mut d = prop_header(cid, "Transparency", 0x04);
         floats(&mut d, &list.iter().map(|i| i.transparency).collect::<Vec<_>>());
         chunk(&mut out, b"PROP", &d);
-
-        if *class == PART {
-            let mut d = prop_header(cid, "shape", 0x12);
-            interleave(&mut d, &list.iter().map(|i| i.shape).collect::<Vec<_>>());
-            chunk(&mut out, b"PROP", &d);
-        }
 
         // Material = SmoothPlastic (272); smooth surfaces.
         for (name, value) in [("Material", 272u32), ("TopSurface", 0), ("BottomSurface", 0)] {

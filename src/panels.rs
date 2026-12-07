@@ -6,7 +6,6 @@ use crate::camera::View;
 use crate::export::Format;
 use crate::icons::{self, Icon};
 use crate::keys::{self, Cmd, Combo, CMDS};
-use crate::mesh;
 use crate::presets::{self, Rand};
 use crate::scene::*;
 use crate::theme::{self, mix, semibold, Theme};
@@ -85,8 +84,20 @@ fn tool_btn(ui: &mut egui::Ui, t: &Theme, icon: Icon, label: Option<&str>, selec
     resp.on_hover_text(tip).clicked()
 }
 
+/// Toolbar action: greyed out while the selection gives it nothing to do
+/// (the tooltip then says what to select).
+fn action_btn(ui: &mut egui::Ui, t: &Theme, icon: Icon, label: Option<&str>, enabled: bool, tip: &str) -> bool {
+    let galley = label_galley(ui, label);
+    let w = galley.as_ref().map_or(30.0, |g| g.size().x + 36.0);
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, 30.0), Sense::click());
+    let hov = ui.ctx().animate_bool_with_time(resp.id, resp.hovered() && enabled, 0.1);
+    let fg = if enabled { t.text } else { mix(t.text_dim, t.panel, 0.45) };
+    icon_label(ui, rect, icon, galley, mix(Color32::TRANSPARENT, t.hover, hov), fg);
+    resp.on_hover_text(tip).clicked() && enabled
+}
+
 /// Toolbar switch: tinted with the accent color while on. Returns true when it was flipped.
-fn toggle_btn(ui: &mut egui::Ui, t: &Theme, icon: Icon, label: Option<&str>, on: &mut bool, tip: &str) -> bool {
+pub fn toggle_btn(ui: &mut egui::Ui, t: &Theme, icon: Icon, label: Option<&str>, on: &mut bool, tip: &str) -> bool {
     let galley = label_galley(ui, label);
     let w = galley.as_ref().map_or(30.0, |g| g.size().x + 36.0);
     let (rect, resp) = ui.allocate_exact_size(vec2(w, 30.0), Sense::click());
@@ -178,21 +189,6 @@ pub fn segmented<T: Copy + PartialEq>(ui: &mut egui::Ui, t: &Theme, salt: &str, 
     picked
 }
 
-/// Small pill used for quick choices (number of sides, for example).
-fn chip(ui: &mut egui::Ui, t: &Theme, text: &str, on: bool, w: f32) -> bool {
-    let (rect, resp) = ui.allocate_exact_size(vec2(w, 21.0), Sense::click());
-    let (bg, fg) = if on {
-        (t.accent, t.on_accent)
-    } else if resp.hovered() {
-        (t.hover, t.text)
-    } else {
-        (t.card(), t.text_dim)
-    };
-    ui.painter().rect_filled(rect, 6.0, bg);
-    ui.painter().text(rect.center(), Align2::CENTER_CENTER, text, FontId::proportional(11.5), fg);
-    resp.clicked()
-}
-
 fn sep(ui: &mut egui::Ui, t: &Theme) {
     let (rect, _) = ui.allocate_exact_size(vec2(7.0, 30.0), Sense::hover());
     ui.painter().line_segment([pos2(rect.center().x, rect.top() + 7.0), pos2(rect.center().x, rect.bottom() - 7.0)], Stroke::new(1.0_f32, t.border));
@@ -209,22 +205,6 @@ fn opt_row<R>(ui: &mut egui::Ui, t: &Theme, label: &str, add: impl FnOnce(&mut e
 
 fn opt_num(ui: &mut egui::Ui, t: &Theme, label: &str, v: &mut f32, range: std::ops::RangeInclusive<f32>, speed: f32) -> egui::Response {
     opt_row(ui, t, label, |ui| ui.add_sized([88.0, 22.0], egui::DragValue::new(v).range(range).speed(speed).max_decimals(2)))
-}
-
-/// Number of sides: a value plus quick picks for the usual shapes.
-fn sides_rows(ui: &mut egui::Ui, t: &Theme, sides: &mut u8, quick: &[u8]) {
-    opt_row(ui, t, tr!("Sides", "Lados"), |ui| {
-        ui.add_sized([88.0, 22.0], egui::DragValue::new(sides).range(mesh::MIN_SIDES..=mesh::MAX_SIDES).speed(0.12))
-    });
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 3.0;
-        let w = ((ui.available_width() - 3.0 * (quick.len() - 1) as f32) / quick.len() as f32).floor().clamp(18.0, 40.0);
-        for n in quick {
-            if chip(ui, t, &n.to_string(), *sides == *n, w) {
-                *sides = *n;
-            }
-        }
-    });
 }
 
 /// The quick colors, eight per row, sized to the width available.
@@ -292,8 +272,6 @@ struct Tile {
     label: &'static str,
     tip: &'static str,
     tool: Tool,
-    /// Number of sides this tile sets before the tool starts.
-    sides: Option<u8>,
     cmd: Option<Cmd>,
     active: bool,
 }
@@ -437,7 +415,20 @@ impl App {
             }
             ui.separator();
             self.mi(ui, tr!("Focus on Selection", "Focar na seleção"), Cmd::Focus, true);
-            let mut changed = ui.checkbox(&mut self.cfg.show_grid, tr!("Ground grid", "Grade do chão")).changed();
+            ui.separator();
+            let wire = self.tip(tr!("Wireframe", "Wireframe"), Cmd::Wireframe);
+            let shadows = self.tip(tr!("Shadows and soft shading", "Sombras e sombreado suave"), Cmd::Shadows);
+            let mut changed = false;
+            if ui.checkbox(&mut self.cfg.wireframe, wire).on_hover_text(tr!("Shows the edges of every polygon over the parts", "Mostra as arestas de todos os polígonos sobre as peças")).changed() {
+                // The edges are built together with the parts.
+                self.dirty = true;
+                changed = true;
+            }
+            changed |= ui
+                .checkbox(&mut self.cfg.shadows, shadows)
+                .on_hover_text(tr!("Sun shadows and soft shade where parts meet. Turn off on slow computers.", "Sombras do sol e sombreado suave onde as peças se encontram. Desligue em computadores lentos."))
+                .changed();
+            changed |= ui.checkbox(&mut self.cfg.show_grid, tr!("Ground grid", "Grade do chão")).changed();
             changed |= ui.checkbox(&mut self.cfg.tex_grid, tr!("Grid texture on parts", "Textura de grade nas peças")).changed();
             if changed {
                 self.cfg.save();
@@ -479,7 +470,8 @@ impl App {
                 self.acts.push(Act::EnterModel(id));
             }
         }
-        if self.edit_root != ROOT && item(ui, tr!("Exit Model", "Sair do modelo"), &self.keys.text(Cmd::Cancel), true) {
+        let leave = if self.scene.get(self.edit_root).map_or(false, |n| n.fused) { tr!("Finish Editing the Union", "Concluir edição da união") } else { tr!("Exit Model", "Sair do modelo") };
+        if self.edit_root != ROOT && item(ui, leave, &self.keys.text(Cmd::Cancel), true) {
             self.acts.push(Act::ExitModel);
         }
         self.mi(ui, tr!("Group as Model", "Agrupar como modelo"), Cmd::GroupModel, has_sel);
@@ -487,9 +479,14 @@ impl App {
         self.mi(ui, tr!("Ungroup", "Desagrupar"), Cmd::Ungroup, has_sel);
         self.mi(ui, tr!("Save as Preset", "Salvar como preset"), Cmd::SavePreset, has_sel);
         ui.separator();
+        let is_union = single_id.map_or(false, |id| self.scene.part(id).map_or(false, |p| p.merged.is_some()));
         self.mi(ui, tr!("Union", "Unir"), Cmd::Union, has_sel);
-        self.mi(ui, tr!("Negate (cutting part)", "Negar (peça de corte)"), Cmd::Negate, has_sel);
+        self.mi(ui, tr!("Subtract (cut with this part)", "Recortar (cortar com esta peça)"), Cmd::Subtract, has_sel);
+        if is_union && item(ui, tr!("Edit Union Parts", "Editar partes da união"), &self.keys.text(Cmd::Confirm), true) {
+            self.acts.push(Act::EnterModel(single_id.unwrap()));
+        }
         self.mi(ui, tr!("Separate Union", "Separar união"), Cmd::Separate, has_sel);
+        self.mi(ui, tr!("Negative Part (cuts on Union)", "Peça negativa (corta ao Unir)"), Cmd::Negate, has_sel);
         ui.separator();
         self.mi(ui, tr!("Edit Mesh", "Editar malha"), Cmd::EditMesh, has_sel);
         self.mi(ui, tr!("Rotate 90°", "Girar 90°"), Cmd::RotateY, has_sel);
@@ -497,7 +494,7 @@ impl App {
     }
 
     /// Tooltip with the current shortcut in parentheses.
-    fn tip(&self, text: &str, cmd: Cmd) -> String {
+    pub fn tip(&self, text: &str, cmd: Cmd) -> String {
         let k = self.keys.text(cmd);
         if k.is_empty() {
             text.to_string()
@@ -506,7 +503,7 @@ impl App {
         }
     }
 
-    /// Icon and name of the current tool (follows the number of sides).
+    /// Icon and name of the current tool.
     pub fn tool_face(&self) -> (Icon, &'static str) {
         match self.tool {
             Tool::Select => (Icon::Select, tr!("Select", "Selecionar")),
@@ -523,21 +520,6 @@ impl App {
             Tool::Door => (Icon::Door, tr!("Door", "Porta")),
             Tool::Window => (Icon::Window, tr!("Window", "Janela")),
             Tool::Stamp => (Icon::Preset, "Preset"),
-            Tool::Prism => {
-                let n = self.params.sides;
-                let icon = match n {
-                    3 => Icon::Triangle,
-                    4 => Icon::Block,
-                    n if n >= mesh::ROUND_SIDES => Icon::Cylinder,
-                    _ => Icon::Hexagon,
-                };
-                (icon, Shape::Prism(n).label())
-            }
-            Tool::Cone => {
-                let n = self.params.cone_sides;
-                (if n >= mesh::ROUND_SIDES { Icon::Cone } else { Icon::Pyramid }, Shape::Cone(n).label())
-            }
-            Tool::Sphere => (Icon::Sphere, tr!("Sphere", "Esfera")),
         }
     }
 
@@ -550,13 +532,45 @@ impl App {
             (Tool::Scale, Icon::Scale, tr!("Scale", "Escala"), tr!("Resize", "Redimensionar"), Cmd::ToolScale),
             (Tool::Rotate, Icon::Rotate, tr!("Rotate", "Girar"), tr!("Rotate", "Girar"), Cmd::ToolRotate),
         ];
-        let actions: [(Icon, &str, &str, Cmd); 6] = [
-            (Icon::Union, tr!("Union", "Unir"), tr!("Merges the selected parts into one; negative parts are subtracted", "Mescla as peças selecionadas numa só; peças negativas são subtraídas"), Cmd::Union),
-            (Icon::Negate, tr!("Negate", "Negar"), tr!("Turns the part into a negative (cutting) part to use with Union", "Transforma a peça em peça de corte para usar com Unir"), Cmd::Negate),
-            (Icon::Separate, tr!("Separate", "Separar"), tr!("Undoes a union, bringing back the original parts", "Desfaz uma união, devolvendo as peças originais"), Cmd::Separate),
-            (Icon::Model, tr!("Model", "Modelo"), tr!("Groups the selection into a model", "Agrupa a seleção num modelo"), Cmd::GroupModel),
-            (Icon::Folder, tr!("Folder", "Pasta"), tr!("Groups the selection into a folder", "Agrupa a seleção numa pasta"), Cmd::GroupFolder),
-            (Icon::Ungroup, tr!("Ungroup", "Desagrupar"), tr!("Undoes the model or folder", "Desfaz o modelo ou a pasta"), Cmd::Ungroup),
+        // What the selection allows, so each action can say what it needs.
+        let parts = self.selected_parts();
+        let unions = parts.iter().any(|id| self.scene.part(*id).map_or(false, |p| p.merged.is_some()));
+        let groups = self.sel.iter().any(|id| self.scene.get(*id).map_or(false, |n| n.is_container()));
+        let has_sel = !self.sel.is_empty();
+        let actions: [(Icon, &str, &str, &str, Cmd, bool); 6] = [
+            (
+                Icon::Union,
+                tr!("Union", "Unir"),
+                tr!("Joins the selected parts into a single part", "Junta as peças selecionadas numa peça só"),
+                tr!("Select two or more parts to join", "Selecione duas ou mais peças para unir"),
+                Cmd::Union,
+                parts.len() >= 2,
+            ),
+            (
+                Icon::Subtract,
+                tr!("Subtract", "Recortar"),
+                tr!(
+                    "The selected part cuts its shape out of every part it runs into, and goes away.\nWith several selected, the last one picked cuts the others.",
+                    "A peça selecionada abre um buraco com o formato dela em tudo que atravessa, e some.\nCom várias selecionadas, a última escolhida recorta as outras."
+                ),
+                tr!("Put a part across the one you want to cut and select it", "Coloque uma peça atravessando a que quer recortar e selecione-a"),
+                Cmd::Subtract,
+                !parts.is_empty(),
+            ),
+            (
+                Icon::Separate,
+                tr!("Separate", "Separar"),
+                tr!(
+                    "Takes a union or a cut apart, bringing back the original parts.\nTo only change it, double-click the part instead.",
+                    "Desmonta uma união ou um recorte, devolvendo as peças originais.\nPara só alterar, dê duplo clique na peça."
+                ),
+                tr!("Select a part made with Union or Subtract", "Selecione uma peça feita com Unir ou Recortar"),
+                Cmd::Separate,
+                unions,
+            ),
+            (Icon::Model, tr!("Model", "Modelo"), tr!("Groups the selection into a model", "Agrupa a seleção num modelo"), tr!("Select what should go into the model", "Selecione o que vai entrar no modelo"), Cmd::GroupModel, has_sel),
+            (Icon::Folder, tr!("Folder", "Pasta"), tr!("Groups the selection into a folder", "Agrupa a seleção numa pasta"), tr!("Select what should go into the folder", "Selecione o que vai entrar na pasta"), Cmd::GroupFolder, has_sel),
+            (Icon::Ungroup, tr!("Ungroup", "Desagrupar"), tr!("Undoes the model or folder", "Desfaz o modelo ou a pasta"), tr!("Select a model or a folder", "Selecione um modelo ou uma pasta"), Cmd::Ungroup, groups),
         ];
         let mesh_label = tr!("Edit Mesh", "Editar malha");
         let snaps = [tr!("Grid", "Grade"), tr!("Angle", "Ângulo"), tr!("Collide", "Encostar")];
@@ -611,8 +625,9 @@ impl App {
                 });
                 for group in actions.chunks(3) {
                     bar_group(ui, t, |ui| {
-                        for (icon, label, tip, cmd) in group {
-                            if tool_btn(ui, t, *icon, name(label), false, &self.tip(tip, *cmd)) {
+                        for (icon, label, tip, needs, cmd, enabled) in group {
+                            let tip = if *enabled { self.tip(tip, *cmd) } else { format!("{}\n\n{}", self.tip(tip, *cmd), needs) };
+                            if action_btn(ui, t, *icon, name(label), *enabled, &tip) {
                                 self.run_cmd(*cmd);
                             }
                         }
@@ -660,42 +675,17 @@ impl App {
     /// of the chosen one below.
     fn create_tab(&mut self, ui: &mut egui::Ui) {
         let t = self.theme();
-        let tool = self.tool;
-        let (sides, cone) = (self.params.sides, self.params.cone_sides);
-        let named = matches!(sides, 3 | 6);
-        let tl = |icon, label, tip, tool, sides, cmd, active| Tile { icon, label, tip, tool, sides, cmd, active };
+        let tl = |icon, label, tip, tool, cmd| Tile { icon, label, tip, tool, cmd: Some(cmd), active: self.tool == tool };
         let shapes = [
-            tl(Icon::Block, tr!("Block", "Bloco"), tr!("Draw a block on the ground, on top of a part or on a wall", "Desenhar um bloco no chão, sobre uma peça ou numa parede"), Tool::Block, None, Some(Cmd::ToolBlock), tool == Tool::Block),
-            tl(
-                Icon::Cylinder,
-                tr!("Cylinder", "Cilindro"),
-                tr!("Draw a cylinder; change the number of sides to get any prism", "Desenhar um cilindro; mude o número de lados para obter qualquer prisma"),
-                Tool::Prism,
-                Some(if named { 32 } else { sides }),
-                Some(Cmd::ToolCylinder),
-                tool == Tool::Prism && !named,
-            ),
-            tl(Icon::Triangle, tr!("Triangle", "Triângulo"), tr!("Draw a triangular prism", "Desenhar um prisma triangular"), Tool::Prism, Some(3), None, tool == Tool::Prism && sides == 3),
-            tl(Icon::Hexagon, tr!("Hexagon", "Hexágono"), tr!("Draw a hexagonal prism", "Desenhar um prisma hexagonal"), Tool::Prism, Some(6), None, tool == Tool::Prism && sides == 6),
-            tl(
-                Icon::Cone,
-                tr!("Cone", "Cone"),
-                tr!("Draw a cone; change the number of sides to get any pyramid", "Desenhar um cone; mude o número de lados para obter qualquer pirâmide"),
-                Tool::Cone,
-                Some(if cone == 4 { 32 } else { cone }),
-                Some(Cmd::ToolCone),
-                tool == Tool::Cone && cone != 4,
-            ),
-            tl(Icon::Pyramid, tr!("Pyramid", "Pirâmide"), tr!("Draw a pyramid with a square base", "Desenhar uma pirâmide de base quadrada"), Tool::Cone, Some(4), None, tool == Tool::Cone && cone == 4),
-            tl(Icon::Sphere, tr!("Sphere", "Esfera"), tr!("Draw a sphere", "Desenhar uma esfera"), Tool::Sphere, None, Some(Cmd::ToolSphere), tool == Tool::Sphere),
-            tl(Icon::Ramp, tr!("Ramp", "Rampa"), tr!("Draw a ramp", "Desenhar uma rampa"), Tool::Ramp, None, Some(Cmd::ToolRamp), tool == Tool::Ramp),
+            tl(Icon::Block, tr!("Block", "Bloco"), tr!("Draw a block on the ground, on top of a part or on a wall", "Desenhar um bloco no chão, sobre uma peça ou numa parede"), Tool::Block, Cmd::ToolBlock),
+            tl(Icon::Ramp, tr!("Ramp", "Rampa"), tr!("Draw a ramp", "Desenhar uma rampa"), Tool::Ramp, Cmd::ToolRamp),
         ];
         let structure = [
-            tl(Icon::Wall, tr!("Wall", "Parede"), tr!("Draw walls point by point", "Desenhar paredes ponto a ponto"), Tool::Wall, None, Some(Cmd::ToolWall), tool == Tool::Wall),
-            tl(Icon::Room, tr!("Room", "Sala"), tr!("Draw a room with four walls", "Desenhar uma sala com quatro paredes"), Tool::Room, None, Some(Cmd::ToolRoom), tool == Tool::Room),
-            tl(Icon::Floor, tr!("Floor", "Piso"), tr!("Draw a floor", "Desenhar um piso"), Tool::Floor, None, Some(Cmd::ToolFloor), tool == Tool::Floor),
-            tl(Icon::Stairs, tr!("Stairs", "Escada"), tr!("Draw stairs", "Desenhar uma escada"), Tool::Stairs, None, Some(Cmd::ToolStairs), tool == Tool::Stairs),
-            tl(Icon::Pillar, tr!("Pillar", "Pilar"), tr!("Place pillars", "Colocar pilares"), Tool::Pillar, None, Some(Cmd::ToolPillar), tool == Tool::Pillar),
+            tl(Icon::Wall, tr!("Wall", "Parede"), tr!("Draw walls point by point", "Desenhar paredes ponto a ponto"), Tool::Wall, Cmd::ToolWall),
+            tl(Icon::Room, tr!("Room", "Sala"), tr!("Draw a room with four walls", "Desenhar uma sala com quatro paredes"), Tool::Room, Cmd::ToolRoom),
+            tl(Icon::Floor, tr!("Floor", "Piso"), tr!("Draw a floor", "Desenhar um piso"), Tool::Floor, Cmd::ToolFloor),
+            tl(Icon::Stairs, tr!("Stairs", "Escada"), tr!("Draw stairs", "Desenhar uma escada"), Tool::Stairs, Cmd::ToolStairs),
+            tl(Icon::Pillar, tr!("Pillar", "Pilar"), tr!("Place pillars", "Colocar pilares"), Tool::Pillar, Cmd::ToolPillar),
         ];
         let openings = [
             tl(
@@ -703,9 +693,7 @@ impl App {
                 tr!("Door", "Porta"),
                 tr!("Cut a door in a wall. Drag an existing door to move it.", "Abrir uma porta numa parede. Arraste uma porta existente para movê-la."),
                 Tool::Door,
-                None,
-                Some(Cmd::ToolDoor),
-                tool == Tool::Door,
+                Cmd::ToolDoor,
             ),
             tl(
                 Icon::Window,
@@ -715,9 +703,7 @@ impl App {
                     "Abrir uma janela em qualquer ponto de uma parede, piso ou teto. Arraste uma janela existente para movê-la."
                 ),
                 Tool::Window,
-                None,
-                Some(Cmd::ToolWindow),
-                tool == Tool::Window,
+                Cmd::ToolWindow,
             ),
         ];
         for (title, tiles) in [(tr!("SHAPES", "FORMAS"), &shapes[..]), (tr!("STRUCTURE", "ESTRUTURA"), &structure[..]), (tr!("OPENINGS", "ABERTURAS"), &openings[..])] {
@@ -749,11 +735,6 @@ impl App {
                         // Clicking the piece in use puts it away.
                         self.acts.push(Act::Tool(Tool::Select));
                         continue;
-                    }
-                    match (tl.tool, tl.sides) {
-                        (Tool::Prism, Some(n)) => self.params.sides = n,
-                        (Tool::Cone, Some(n)) => self.params.cone_sides = n,
-                        _ => {}
                     }
                     self.acts.push(Act::Tool(tl.tool));
                 }
@@ -791,19 +772,7 @@ impl App {
                 icons::paint(ui.painter(), r.shrink(1.0), icon, t.accent);
                 ui.label(semi(if tool == Tool::Stamp { preset.as_str() } else { name }, 13.0).color(t.text));
             });
-            if tool == Tool::Prism {
-                sides_rows(ui, t, &mut p.sides, &[3, 4, 5, 6, 8, 12, 32]);
-            }
-            if tool == Tool::Cone {
-                sides_rows(ui, t, &mut p.cone_sides, &[3, 4, 5, 6, 8, 32]);
-            }
-            if matches!(tool, Tool::Prism | Tool::Cone) {
-                ui.checkbox(&mut p.regular, tr!("Regular base", "Base regular")).on_hover_text(tr!(
-                    "On: every side has the same length. Off: the base stretches freely with the mouse.",
-                    "Ligado: todos os lados têm o mesmo comprimento. Desligado: a base estica livremente com o mouse."
-                ));
-            }
-            if matches!(tool, Tool::Block | Tool::Prism | Tool::Cone | Tool::Wall | Tool::Room | Tool::Stairs | Tool::Ramp | Tool::Pillar) {
+            if matches!(tool, Tool::Block | Tool::Wall | Tool::Room | Tool::Stairs | Tool::Ramp | Tool::Pillar) {
                 opt_num(ui, t, tr!("Height", "Altura"), &mut p.height, 0.1..=500.0, 0.25);
             }
             if matches!(tool, Tool::Wall | Tool::Room) {
@@ -1307,31 +1276,9 @@ impl App {
                 if part.negative {
                     p.rect_stroke(ir.shrink(1.0), 2.0, Stroke::new(1.5_f32, Color32::from_rgb(235, 90, 90)), StrokeKind::Inside);
                 } else {
-                    let poly = |n: usize, start: f32| -> Vec<egui::Pos2> {
-                        (0..n)
-                            .map(|k| {
-                                let a = start + k as f32 * std::f32::consts::TAU / n as f32;
-                                ir.center() + vec2(a.cos(), a.sin()) * 6.8
-                            })
-                            .collect()
-                    };
-                    let up = -std::f32::consts::FRAC_PI_2;
                     match &part.shape {
                         Shape::Wedge => {
                             p.add(egui::Shape::convex_polygon(vec![ir.left_bottom(), ir.right_bottom(), ir.right_top()], c, Stroke::NONE));
-                        }
-                        Shape::Sphere => {
-                            p.circle_filled(ir.center(), 6.3, c);
-                            p.circle_filled(ir.center() + vec2(-2.0, -2.2), 1.6, mix(c, Color32::WHITE, 0.55));
-                        }
-                        Shape::Prism(n) if *n != 4 && *n <= 8 => {
-                            p.add(egui::Shape::convex_polygon(poly(*n as usize, up), c, Stroke::NONE));
-                        }
-                        Shape::Prism(n) if *n > 8 => {
-                            p.circle_filled(ir.center(), 6.3, c);
-                        }
-                        Shape::Cone(_) => {
-                            p.add(egui::Shape::convex_polygon(vec![pos2(ir.center().x, ir.top()), ir.right_bottom(), ir.left_bottom()], c, Stroke::NONE));
                         }
                         _ => {
                             p.rect_filled(ir.shrink(0.5), 3.0, c);
@@ -1633,29 +1580,6 @@ impl App {
             let sc = vec3_row(ui, tr!("Size", "Tamanho"), &mut size, step, MIN_SIZE);
             let rc = vec3_row(ui, tr!("Rotation", "Rotação"), &mut rot, 1.0, f32::MIN);
             let nc = ui.checkbox(&mut negative, tr!("Negative part (cuts on union)", "Peça negativa (corta ao unir)")).changed();
-            let shape = part.shape.clone();
-            if let (Some(old), false) = (shape.sides(), part.merged.is_some()) {
-                section(ui, t, tr!("SHAPE", "FORMA"));
-                let mut n = old;
-                let quick: &[u8] = if matches!(shape, Shape::Cone(_)) { &[3, 4, 5, 6, 8, 32] } else { &[3, 4, 5, 6, 8, 12, 32] };
-                sides_rows(ui, t, &mut n, quick);
-                if n != old {
-                    self.begin_prop_edit();
-                    if let Some(p) = self.scene.part_mut(id) {
-                        // A regular base stays regular with the new number of sides.
-                        if (p.size.z / p.size.x - mesh::regular_aspect(old)).abs() < 0.02 {
-                            p.size.z = p.size.x * mesh::regular_aspect(n);
-                        }
-                        p.shape = shape.with_sides(n);
-                    }
-                    // A part still called "Cylinder" follows its new shape.
-                    let node = self.scene.node_mut(id);
-                    if node.name == shape.label() {
-                        node.name = shape.with_sides(n).label().to_string();
-                    }
-                    self.touch();
-                }
-            }
             if pc || sc || rc || nc {
                 self.begin_prop_edit();
                 if let Some(p) = self.scene.part_mut(id) {
@@ -1711,6 +1635,13 @@ impl App {
             }
             if let Some(id) = single_part {
                 if self.scene.part(id).map_or(false, |p| p.merged.is_some()) {
+                    if ui
+                        .button(tr!("Edit parts", "Editar partes"))
+                        .on_hover_text(tr!("Opens the union to move, resize or delete its parts and cuts (double-click)", "Abre a união para mover, redimensionar ou apagar suas peças e recortes (duplo clique)"))
+                        .clicked()
+                    {
+                        self.acts.push(Act::EnterModel(id));
+                    }
                     if ui.button(tr!("Separate union", "Separar união")).clicked() {
                         self.acts.push(Act::Separate);
                     }
@@ -1895,13 +1826,13 @@ impl App {
                             (tr!("Middle button + drag", "Botão do meio + arrastar").into(), tr!("Pan the view", "Deslocar a vista")),
                             (k(Cmd::Focus), tr!("Focus on selection", "Focar na seleção")),
                             (k(Cmd::ToggleView), tr!("Toggle 3D / floor plan", "Alternar 3D / planta")),
+                            (k(Cmd::Wireframe), tr!("Wireframe: the edges of every polygon", "Wireframe: as arestas de todos os polígonos")),
                         ],
                     ),
                     (
                         tr!("DRAWING", "DESENHO"),
                         vec![
-                            (tr!("Drag", "Arrastar").into(), tr!("Block, cylinder, cone, sphere, room, floor, stairs, ramp", "Bloco, cilindro, cone, esfera, sala, piso, escada, rampa")),
-                            (tr!("Sides, in the options", "Lados, nas opções").into(), tr!("Cylinder into triangle, hexagon or any prism", "Cilindro vira triângulo, hexágono ou qualquer prisma")),
+                            (tr!("Drag", "Arrastar").into(), tr!("Block, room, floor, stairs, ramp", "Bloco, sala, piso, escada, rampa")),
                             (trf!("Hold {lift} while drawing", "Segurar {lift} ao desenhar"), tr!("Pull the height with the mouse", "Puxar a altura com o mouse")),
                             (tr!("Block on a wall", "Bloco sobre uma parede").into(), tr!("The block grows out of it", "O bloco nasce saindo dela")),
                             (tr!("Click with Door / Window", "Clique com Porta / Janela").into(), tr!("Cuts the opening at the clicked point", "Abre o vão no ponto clicado")),
@@ -1915,12 +1846,14 @@ impl App {
                         vec![
                             (tr!("Click", "Clique").into(), tr!("Select (Shift or Ctrl adds)", "Selecionar (Shift ou Ctrl soma)")),
                             (tr!("Alt + click", "Alt + clique").into(), tr!("Select the part inside the model", "Selecionar a peça dentro do modelo")),
-                            (tr!("Double-click", "Duplo clique").into(), tr!("Enter the model", "Entrar no modelo")),
+                            (tr!("Double-click", "Duplo clique").into(), tr!("Enter the model, or open a union to change its parts and cuts", "Entrar no modelo, ou abrir uma união para mexer nas peças e recortes")),
                             (tr!("Drag part", "Arrastar peça").into(), tr!("Move; collides with the ground, walls and sides", "Mover; encosta no chão, nas paredes e nas laterais")),
                             (format!("{} / {}", k(Cmd::RotateY), k(Cmd::Tilt)), tr!("Rotate / tilt 90°", "Girar / inclinar 90°")),
                             (k(Cmd::Duplicate), tr!("Duplicate", "Duplicar")),
                             (format!("{} / {}", k(Cmd::GroupModel), k(Cmd::Ungroup)), tr!("Group into model / ungroup", "Agrupar em modelo / desagrupar")),
-                            (format!("{} / {} / {}", k(Cmd::Union), k(Cmd::Negate), k(Cmd::Separate)), tr!("Union / negate / separate", "Unir / negar / separar")),
+                            (k(Cmd::Union), tr!("Union: joins the selected parts into one", "Unir: junta as peças selecionadas numa só")),
+                            (k(Cmd::Subtract), tr!("Subtract: the selected part cuts everything it runs into", "Recortar: a peça selecionada corta tudo que atravessa")),
+                            (k(Cmd::Separate), tr!("Separate: takes a union or a cut apart", "Separar: desmonta uma união ou um recorte")),
                             (k(Cmd::EditMesh), tr!("Edit mesh", "Editar malha")),
                             (k(Cmd::SavePreset), tr!("Save selection as preset", "Salvar seleção como preset")),
                             (k(Cmd::Rename), tr!("Rename", "Renomear")),
@@ -2056,6 +1989,14 @@ impl App {
                             }
                         });
                     });
+                    cfg_changed |= ui
+                        .checkbox(&mut self.cfg.shadows, tr!("Shadows and soft shading", "Sombras e sombreado suave"))
+                        .on_hover_text(tr!("Sun shadows and soft shade where parts meet. Turn off on slow computers.", "Sombras do sol e sombreado suave onde as peças se encontram. Desligue em computadores lentos."))
+                        .changed();
+                    if ui.checkbox(&mut self.cfg.wireframe, tr!("Wireframe (polygon edges)", "Wireframe (arestas dos polígonos)")).changed() {
+                        self.dirty = true;
+                        cfg_changed = true;
+                    }
                     cfg_changed |= ui.checkbox(&mut self.cfg.show_grid, tr!("Ground grid", "Grade do chão")).changed();
                     cfg_changed |= ui.checkbox(&mut self.cfg.tex_grid, tr!("Grid texture on parts", "Textura de grade nas peças")).changed();
                     ui.horizontal(|ui| {

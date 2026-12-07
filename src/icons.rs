@@ -18,19 +18,14 @@ pub enum Icon {
     Door,
     Window,
     Union,
-    Negate,
+    Subtract,
     Separate,
     Model,
     Folder,
     Ungroup,
     Mesh,
+    Wire,
     Preset,
-    Cylinder,
-    Triangle,
-    Hexagon,
-    Cone,
-    Pyramid,
-    Sphere,
     Grid,
     Angle,
     Collide,
@@ -127,9 +122,12 @@ pub fn paint(p: &egui::Painter, r: Rect, icon: Icon, color: Color32) {
             line(&[(0.1, 0.5), (0.9, 0.5)]);
         }
         Icon::Union => closed(&[(0.08, 0.08), (0.6, 0.08), (0.6, 0.4), (0.92, 0.4), (0.92, 0.92), (0.4, 0.92), (0.4, 0.6), (0.08, 0.6)]),
-        Icon::Negate => {
-            rect(0.1, 0.1, 0.9, 0.9);
-            line(&[(0.3, 0.5), (0.7, 0.5)]);
+        Icon::Subtract => {
+            // A block with a corner bitten out by another one (dotted).
+            closed(&[(0.08, 0.08), (0.66, 0.08), (0.66, 0.34), (0.34, 0.34), (0.34, 0.66), (0.08, 0.66)]);
+            for (a, b) in [((0.72, 0.4), (0.92, 0.4)), ((0.92, 0.4), (0.92, 0.62)), ((0.92, 0.7), (0.92, 0.92)), ((0.92, 0.92), (0.7, 0.92)), ((0.62, 0.92), (0.4, 0.92)), ((0.4, 0.92), (0.4, 0.72))] {
+                line(&[a, b]);
+            }
         }
         Icon::Separate => {
             rect(0.06, 0.06, 0.48, 0.48);
@@ -150,45 +148,6 @@ pub fn paint(p: &egui::Painter, r: Rect, icon: Icon, color: Color32) {
         Icon::Preset => {
             closed(&[(0.36, 0.06), (0.64, 0.06), (0.64, 0.42), (0.86, 0.58), (0.86, 0.72), (0.14, 0.72), (0.14, 0.58), (0.36, 0.42)]);
             line(&[(0.1, 0.92), (0.9, 0.92)]);
-        }
-        Icon::Cylinder => {
-            let top = arc(0.5, 0.24, 0.36, 0.15, 0.0, 360.0);
-            tint(&top);
-            closed(&top);
-            line(&arc(0.5, 0.76, 0.36, 0.15, 0.0, 180.0));
-            line(&[(0.14, 0.24), (0.14, 0.76)]);
-            line(&[(0.86, 0.24), (0.86, 0.76)]);
-        }
-        Icon::Triangle => {
-            // A triangular prism lying down, its triangle facing the viewer.
-            tint(&[(0.06, 0.88), (0.62, 0.88), (0.34, 0.36)]);
-            closed(&[(0.06, 0.88), (0.62, 0.88), (0.34, 0.36)]);
-            line(&[(0.34, 0.36), (0.66, 0.12), (0.94, 0.64), (0.62, 0.88)]);
-        }
-        Icon::Hexagon => {
-            let top = [(0.28, 0.12), (0.72, 0.12), (0.94, 0.28), (0.72, 0.44), (0.28, 0.44), (0.06, 0.28)];
-            tint(&top);
-            closed(&top);
-            line(&[(0.06, 0.28), (0.06, 0.7), (0.28, 0.86), (0.72, 0.86), (0.94, 0.7), (0.94, 0.28)]);
-            line(&[(0.28, 0.44), (0.28, 0.86)]);
-            line(&[(0.72, 0.44), (0.72, 0.86)]);
-        }
-        Icon::Cone => {
-            let mut body = vec![(0.5, 0.08)];
-            body.extend(arc(0.5, 0.76, 0.38, 0.15, 0.0, 180.0));
-            tint(&body);
-            closed(&body);
-        }
-        Icon::Pyramid => {
-            tint(&[(0.5, 0.08), (0.46, 0.92), (0.06, 0.7)]);
-            closed(&[(0.5, 0.08), (0.94, 0.66), (0.46, 0.92), (0.06, 0.7)]);
-            line(&[(0.5, 0.08), (0.46, 0.92)]);
-        }
-        Icon::Sphere => {
-            let round = arc(0.5, 0.5, 0.42, 0.42, 0.0, 360.0);
-            tint(&round);
-            closed(&round);
-            line(&arc(0.5, 0.5, 0.42, 0.15, 0.0, 180.0));
         }
         Icon::Grid => {
             rect(0.1, 0.1, 0.9, 0.9);
@@ -216,6 +175,12 @@ pub fn paint(p: &egui::Painter, r: Rect, icon: Icon, color: Color32) {
             line(&[(0.5, 0.64), (0.5, 0.08)]);
             line(&[(0.28, 0.3), (0.5, 0.08), (0.72, 0.3)]);
             line(&[(0.1, 0.56), (0.1, 0.9), (0.9, 0.9), (0.9, 0.56)]);
+        }
+        Icon::Wire => {
+            // A cube seen from a corner, all edges showing.
+            closed(&[(0.5, 0.06), (0.9, 0.28), (0.9, 0.72), (0.5, 0.94), (0.1, 0.72), (0.1, 0.28)]);
+            line(&[(0.1, 0.28), (0.5, 0.5), (0.9, 0.28)]);
+            line(&[(0.5, 0.5), (0.5, 0.94)]);
         }
         Icon::Mesh => {
             rect(0.18, 0.18, 0.82, 0.82);

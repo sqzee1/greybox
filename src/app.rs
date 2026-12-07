@@ -33,11 +33,6 @@ pub enum Tool {
     Window,
     /// Places the chosen preset where the user clicks.
     Stamp,
-    /// Prism with `params.sides` sides: triangle, hexagon, cylinder.
-    Prism,
-    /// Cone with `params.cone_sides` sides: pyramid, cone.
-    Cone,
-    Sphere,
 }
 
 impl Tool {
@@ -88,15 +83,6 @@ impl Tool {
                 "Click to place the preset · rotate with the rotate key · each click rerolls the variations",
                 "Clique para colocar o preset · gire com a tecla de girar · cada clique sorteia de novo as variações",
             ),
-            Tool::Prism => tr!(
-                "Drag on the ground or on top of a part · change Sides for a triangle, hexagon or cylinder · hold {key} and move to pull the height",
-                "Arraste no chão ou em cima de uma peça · mude Lados para triângulo, hexágono ou cilindro · segure {key} e mova para puxar a altura",
-            ),
-            Tool::Cone => tr!(
-                "Drag on the ground or on top of a part · 4 sides make a pyramid · hold {key} and move to pull the height",
-                "Arraste no chão ou em cima de uma peça · 4 lados formam uma pirâmide · segure {key} e mova para puxar a altura",
-            ),
-            Tool::Sphere => tr!("Drag on the ground or on top of a part to size the sphere", "Arraste no chão ou em cima de uma peça para dar o tamanho da esfera"),
         }
     }
 }
@@ -143,6 +129,7 @@ pub enum Act {
     GroupFolder,
     Ungroup,
     Union,
+    Subtract,
     Negate,
     Separate,
     Focus,
@@ -233,6 +220,10 @@ pub struct App {
     pub flat: Vec<FlatPart>,
     pub preview: Vec<Part>,
     pub preview_drawn: bool,
+    /// Model that was being edited when the parts were last listed.
+    pub walk_root: Id,
+    /// The sun's view of the scene, refitted when the parts change.
+    pub light: Option<crate::render::Light>,
 
     pub drag: Drag,
     /// The wheel changed the camera speed during the current right-button hold,
@@ -306,6 +297,8 @@ impl App {
             flat: Vec::new(),
             preview: Vec::new(),
             preview_drawn: false,
+            walk_root: ROOT,
+            light: None,
             drag: Drag::None,
             speed_scrolled: false,
             speed_scroll_t: f64::NEG_INFINITY,
@@ -708,6 +701,126 @@ impl App {
         }
     }
 
+    /// One-click cut: the selected part bites its shape out of every part it
+    /// runs into. With several selected, the last one picked cuts the others.
+    fn subtract(&mut self, now: f64) {
+        let tops = self.scene.top_level(&self.sel);
+        let Some((&cutter, rest)) = tops.split_last() else {
+            self.say(tr!("Select the part that will do the cutting.", "Selecione a peça que vai cortar."), true, now);
+            return;
+        };
+        let mut ids = Vec::new();
+        self.scene.parts_under(cutter, &mut ids);
+        let cutters: Vec<(String, Part)> = ids.iter().map(|id| (self.scene.node(*id).name.clone(), Part { negative: true, ..self.scene.part(*id).unwrap().clone() })).collect();
+        let hits = |p: &Part| !p.negative && cutters.iter().any(|(_, c)| boxes_overlap(p, c));
+        let targets: Vec<Id> = if rest.is_empty() {
+            self.flat.iter().filter(|f| f.pickable && !f.selected).map(|f| f.id).filter(|id| self.scene.part(*id).map_or(false, hits)).collect()
+        } else {
+            let mut t = Vec::new();
+            for top in rest {
+                self.scene.parts_under(*top, &mut t);
+            }
+            t.retain(|id| self.scene.part(*id).map_or(false, hits));
+            t
+        };
+        if targets.is_empty() {
+            self.say(
+                tr!("That part does not run into any other. Move it into the part you want to cut.", "Essa peça não atravessa nenhuma outra. Coloque-a dentro da peça que quer recortar."),
+                true,
+                now,
+            );
+            return;
+        }
+        let before = self.scene.clone();
+        let mut cut = Vec::new();
+        for id in targets {
+            let part = self.scene.part(id).unwrap().clone();
+            let mut trees = if part.merged.is_some() { union_sources(&part) } else { vec![Tree::part(&self.scene.node(id).name, part.clone())] };
+            trees.extend(cutters.iter().filter(|(_, c)| boxes_overlap(&part, c)).map(|(name, c)| Tree::part(name, c.clone())));
+            // Fails when nothing would be left of the part: that one stays as it was.
+            if self.set_union_sources(id, trees).is_ok() {
+                cut.push(id);
+            }
+        }
+        if cut.is_empty() {
+            self.say(tr!("Nothing would be left of the part.", "Não sobraria nada da peça."), true, now);
+            return;
+        }
+        self.scene.remove(cutter);
+        self.undo.push(before);
+        self.redo.clear();
+        let n = cut.len();
+        self.sel = cut;
+        self.after_restore();
+        self.say(if n == 1 { tr!("Cut 1 part. Double-click it to move or remove the cut.", "1 peça recortada. Dê duplo clique nela para mover ou remover o recorte.").to_string() } else { trf!("Cut {n} parts. Double-click one to move or remove the cut.", "{n} peças recortadas. Dê duplo clique numa delas para mover ou remover o recorte.") }, false, now);
+    }
+
+    /// Opens a union up: its parts come back as a model that is edited as
+    /// usual, and they are joined again when the user leaves it.
+    fn edit_union(&mut self, id: Id) {
+        let Some(u) = self.scene.part(id).filter(|p| p.merged.is_some() && !p.negative).cloned() else { return };
+        self.push_undo();
+        let node = self.scene.node(id);
+        let (name, parent, visible, locked) = (node.name.clone(), node.parent, node.visible, node.locked);
+        let idx = self.scene.index_in_parent(id);
+        let model = self.scene.add(parent, Some(idx), &name, Kind::Model);
+        let n = self.scene.node_mut(model);
+        (n.fused, n.visible, n.locked) = (true, visible, locked);
+        for mut t in union_sources(&u) {
+            // The union may have been recolored since it was made.
+            t.each_part_mut(&mut |p| {
+                if !p.negative {
+                    p.color = u.color;
+                }
+            });
+            self.scene.insert_tree(model, None, &t);
+        }
+        self.scene.remove(id);
+        self.exit_edit();
+        self.edit_root = model;
+        self.expanded.insert(model);
+        self.reveal(model);
+        self.set_sel(Vec::new());
+        self.touch();
+    }
+
+    /// Joins again the unions that were opened for editing and then left.
+    pub fn close_unions(&mut self, models: &[Id], now: f64) {
+        for &m in models {
+            let Some(node) = self.scene.get(m) else { continue };
+            let (name, parent, visible, locked) = (node.name.clone(), node.parent, node.visible, node.locked);
+            let idx = self.scene.index_in_parent(m);
+            let trees: Vec<Tree> = node.children.iter().map(|c| self.scene.to_tree(*c)).collect();
+            let part = match trees.as_slice() {
+                [] => None,
+                // A single plain part left: no union needed.
+                [Tree { kind: Kind::Part(p), .. }] if !p.negative => Some(p.clone()),
+                _ => match merge_trees(&trees) {
+                    Ok(p) => Some(p),
+                    Err(e) => {
+                        // Cannot be joined (only cutting parts left, for example): it stays a model.
+                        self.scene.node_mut(m).fused = false;
+                        self.say(e, true, now);
+                        continue;
+                    }
+                },
+            };
+            let at = self.sel.iter().position(|s| *s == m);
+            self.scene.remove(m);
+            if let Some(p) = part {
+                let id = self.scene.add(parent, Some(idx), &name, Kind::Part(p));
+                let n = self.scene.node_mut(id);
+                (n.visible, n.locked) = (visible, locked);
+                if let Some(i) = at {
+                    self.sel[i] = id;
+                }
+            }
+        }
+        let scene = &self.scene;
+        self.sel.retain(|id| scene.exists(*id));
+        self.dirty = true;
+    }
+
     fn separate(&mut self, now: f64) {
         let merged: Vec<Id> = self
             .scene
@@ -806,7 +919,9 @@ impl App {
     }
 
     fn enter_model(&mut self, id: Id) {
-        if self.scene.get(id).map_or(false, |n| matches!(n.kind, Kind::Model)) {
+        if self.scene.part(id).map_or(false, |p| p.merged.is_some()) {
+            self.edit_union(id);
+        } else if self.scene.get(id).map_or(false, |n| matches!(n.kind, Kind::Model)) {
             self.exit_edit();
             self.edit_root = id;
             self.expanded.insert(id);
@@ -1150,6 +1265,7 @@ impl App {
             Act::GroupFolder => self.group(Kind::Folder, tr!("Folder", "Pasta")),
             Act::Ungroup => self.ungroup(),
             Act::Union => self.union(now),
+            Act::Subtract => self.subtract(now),
             Act::Negate => self.negate(),
             Act::Separate => self.separate(now),
             Act::Focus => self.focus(),
@@ -1227,6 +1343,7 @@ impl App {
             Cmd::GroupFolder => Act::GroupFolder,
             Cmd::Ungroup => Act::Ungroup,
             Cmd::Union => Act::Union,
+            Cmd::Subtract => Act::Subtract,
             Cmd::Negate => Act::Negate,
             Cmd::Separate => Act::Separate,
             Cmd::EditMesh => Act::EditMesh,
@@ -1252,13 +1369,22 @@ impl App {
             Cmd::ToolPillar => Act::Tool(Tool::Pillar),
             Cmd::ToolDoor => Act::Tool(Tool::Door),
             Cmd::ToolWindow => Act::Tool(Tool::Window),
-            Cmd::ToolCylinder => Act::Tool(Tool::Prism),
-            Cmd::ToolCone => Act::Tool(Tool::Cone),
-            Cmd::ToolSphere => Act::Tool(Tool::Sphere),
             Cmd::Focus => Act::Focus,
             Cmd::ToggleView => Act::View(if self.cam.view == View::Top { View::Persp } else { View::Top }),
             Cmd::ViewFront => Act::View(View::Front),
             Cmd::ViewSide => Act::View(View::Side),
+            Cmd::Wireframe => {
+                self.cfg.wireframe = !self.cfg.wireframe;
+                self.cfg.save();
+                // The edges are built together with the parts.
+                self.dirty = true;
+                return;
+            }
+            Cmd::Shadows => {
+                self.cfg.shadows = !self.cfg.shadows;
+                self.cfg.save();
+                return;
+            }
             Cmd::Help => Act::Help,
             // Camera keys act while held down (see camera_input).
             Cmd::CamForward | Cmd::CamBack | Cmd::CamLeft | Cmd::CamRight | Cmd::CamUp | Cmd::CamDown => return,
@@ -1310,6 +1436,12 @@ impl App {
     /// Test script (GREYBOX_SCRIPT): screenshots and shutdown.
     fn script_hook(&mut self, ctx: &egui::Context) {
         let Some(script) = &mut self.script else { return };
+        if let Some([x, y, z, yaw, pitch]) = script.cam.take() {
+            self.cam.view = View::Persp;
+            self.cam.pos = Vec3::new(x, y, z);
+            self.cam.yaw = yaw.to_radians();
+            self.cam.pitch = pitch.to_radians();
+        }
         if std::mem::take(&mut script.want_shot) {
             ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(Default::default()));
         }

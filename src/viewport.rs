@@ -7,7 +7,7 @@ use crate::camera::View;
 use crate::layout;
 use crate::panels;
 use crate::mesh::PolyMesh;
-use crate::render::{self, push_seg, FrameParams, LineVtx, MeshBuf, Vtx};
+use crate::render::{self, push_seg, FrameParams, Seg, MeshBuf, Vtx};
 use crate::scene::*;
 use eframe::egui::{self, pos2, vec2, Align2, Color32, FontId, Pos2, Rect, Sense, Stroke};
 use glam::{Mat4, Quat, Vec2, Vec3};
@@ -191,7 +191,19 @@ fn push_part(part: &Part, color: [u8; 4], buf: &mut MeshBuf) {
     }
 }
 
-fn push_box(out: &mut Vec<LineVtx>, c: Vec3, axes: [Vec3; 3], half: Vec3, color: [u8; 4], w: f32) {
+/// Every polygon edge of a part, for the wireframe: dark on light parts,
+/// light on dark ones.
+fn push_wire(part: &Part, out: &mut Vec<Seg>) {
+    let [r, g, b] = part.color.map(|c| c as f32 / 255.0);
+    let bright = !part.negative && 0.299 * r + 0.587 * g + 0.114 * b > 0.42;
+    let color = if bright { [0, 0, 0, 165] } else { [255, 255, 255, 135] };
+    let wv = part.world_verts();
+    for (a, b) in part.shape.mesh().edges() {
+        push_seg(out, wv[a as usize], wv[b as usize], color, 1.15);
+    }
+}
+
+fn push_box(out: &mut Vec<Seg>, c: Vec3, axes: [Vec3; 3], half: Vec3, color: [u8; 4], w: f32) {
     let corner = |i: usize| {
         c + axes[0] * if i & 1 != 0 { half.x } else { -half.x }
             + axes[1] * if i & 2 != 0 { half.y } else { -half.y }
@@ -202,52 +214,15 @@ fn push_box(out: &mut Vec<LineVtx>, c: Vec3, axes: [Vec3; 3], half: Vec3, color:
     }
 }
 
-fn push_outline(out: &mut Vec<LineVtx>, part: &Part, color: [u8; 4], w: f32) {
+fn push_outline(out: &mut Vec<Seg>, part: &Part, color: [u8; 4], w: f32) {
     if matches!(part.shape, Shape::Block) || part.merged.is_some() {
         push_box(out, part.pos, part.axes(), part.size * 0.5, color, w);
         return;
     }
-    let at = |l: Vec3| part.pos + part.rot * (l * part.size);
-    match part.shape {
-        // A sphere is outlined by its three great circles, not by every facet.
-        Shape::Sphere => {
-            for axis in 0..3 {
-                let (u, v) = ((axis + 1) % 3, (axis + 2) % 3);
-                let pt = |k: usize| {
-                    let a = k as f32 / 48.0 * TAU;
-                    let mut l = Vec3::ZERO;
-                    l[u] = 0.5 * a.cos();
-                    l[v] = 0.5 * a.sin();
-                    at(l)
-                };
-                for k in 0..48 {
-                    push_seg(out, pt(k), pt(k + 1), color, w);
-                }
-            }
-        }
-        // Round prisms and cones: the rims plus four side lines.
-        Shape::Prism(n) | Shape::Cone(n) if n > 12 => {
-            let wv = part.world_verts();
-            let n = n as usize;
-            let cone = matches!(part.shape, Shape::Cone(_));
-            for k in 0..n {
-                push_seg(out, wv[k], wv[(k + 1) % n], color, w);
-                if !cone {
-                    push_seg(out, wv[n + k], wv[n + (k + 1) % n], color, w);
-                }
-            }
-            for q in 0..4 {
-                let k = q * n / 4 % n;
-                push_seg(out, wv[k], if cone { wv[n] } else { wv[n + k] }, color, w);
-            }
-        }
-        _ => {
-            let m = part.shape.mesh();
-            let wv = part.world_verts();
-            for (a, b) in m.edges() {
-                push_seg(out, wv[a as usize], wv[b as usize], color, w);
-            }
-        }
+    let m = part.shape.mesh();
+    let wv = part.world_verts();
+    for (a, b) in m.edges() {
+        push_seg(out, wv[a as usize], wv[b as usize], color, w);
     }
 }
 
@@ -567,8 +542,8 @@ impl App {
                 let Some(p) = self.scene.part(f.id) else { continue };
                 // Only straight parts: ramps, edited meshes and rotated parts do not block.
                 let straight = p.axes().iter().all(|a| a.abs().max_element() > 0.999);
-                // Blocks, prisms and unions stop the drag at their box; slopes and round tops do not.
-                let boxy = matches!(p.shape, Shape::Block | Shape::Prism(_)) || p.merged.is_some();
+                // Blocks and unions stop the drag at their box; slopes do not.
+                let boxy = matches!(p.shape, Shape::Block) || p.merged.is_some();
                 if p.negative || !straight || !boxy {
                     continue;
                 }
@@ -971,7 +946,8 @@ impl App {
             other => other,
         };
 
-        if resp.double_clicked() {
+        // A third quick click still counts (a click just before makes it "triple").
+        if resp.double_clicked() || resp.triple_clicked() {
             match self.pick(ro, rd, false) {
                 Some(h) => {
                     let target = self.select_target(h.id, false);
@@ -981,6 +957,9 @@ impl App {
                         self.reveal(target);
                         let inner = self.select_target(h.id, false);
                         self.set_sel(vec![inner]);
+                    } else if self.scene.part(target).map_or(false, |p| p.merged.is_some()) {
+                        // A union opens up so its parts and cuts can be changed.
+                        self.acts.push(Act::EnterModel(target));
                     }
                 }
                 None => {
@@ -1183,9 +1162,6 @@ impl App {
                         (Tool::Floor, _) => layout::floor(start, pt, y, p),
                         (Tool::Stairs, _) => layout::stairs(start, pt, y, p),
                         (Tool::Ramp, _) => layout::ramp(start, pt, y, p),
-                        (Tool::Prism, _) => layout::solid(Shape::Prism(p.sides), start, pt, y, p),
-                        (Tool::Cone, _) => layout::solid(Shape::Cone(p.cone_sides), start, pt, y, p),
-                        (Tool::Sphere, _) => layout::solid(Shape::Sphere, start, pt, y, p),
                         _ => None,
                     };
                     let d = pt - start;
@@ -1330,8 +1306,13 @@ impl App {
 
     // ---- draw batches ------------------------------------------------------
 
-    fn walk_flat(&self, id: Id, sel: &HashSet<Id>, mut selected: bool, mut inside: bool, mut locked: bool, out: &mut Vec<FlatPart>) {
+    /// Lists the visible parts. `stray` gets the unions opened for editing
+    /// that the user is no longer inside of.
+    fn walk_flat(&self, id: Id, sel: &HashSet<Id>, mut selected: bool, mut inside: bool, mut locked: bool, out: &mut Vec<FlatPart>, stray: &mut Vec<Id>) {
         let n = self.scene.node(id);
+        if n.fused && id != self.edit_root && !self.scene.is_ancestor(id, self.edit_root) {
+            stray.push(id);
+        }
         if !n.visible {
             return;
         }
@@ -1342,20 +1323,31 @@ impl App {
             out.push(FlatPart { id, selected, dim: !inside, pickable: inside && !locked });
         }
         for c in &n.children {
-            self.walk_flat(*c, sel, selected, inside, locked, out);
+            self.walk_flat(*c, sel, selected, inside, locked, out, stray);
         }
     }
 
-    fn build_batches(&mut self) {
+    fn build_batches(&mut self, now: f64) {
+        // What is dimmed and what can be picked follows the model being edited.
+        self.dirty |= self.walk_root != self.edit_root;
         if self.dirty {
             if !self.scene.exists(self.edit_root) {
                 self.edit_root = ROOT;
             }
-            let sel: HashSet<Id> = self.sel.iter().copied().collect();
             let mut flat = std::mem::take(&mut self.flat);
-            flat.clear();
-            self.walk_flat(ROOT, &sel, false, false, false, &mut flat);
+            // A second pass only when a union that was open has to be joined first.
+            for _ in 0..2 {
+                let sel: HashSet<Id> = self.sel.iter().copied().collect();
+                let mut stray = Vec::new();
+                flat.clear();
+                self.walk_flat(ROOT, &sel, false, false, false, &mut flat, &mut stray);
+                if stray.is_empty() {
+                    break;
+                }
+                self.close_unions(&stray, now);
+            }
             self.flat = flat;
+            self.walk_root = self.edit_root;
         }
         let do_static = self.dirty;
         let do_dyn = self.dirty || self.dirty_dyn || !self.preview.is_empty() || self.preview_drawn;
@@ -1364,12 +1356,18 @@ impl App {
         }
         let t = self.theme();
         let mut bufs: [MeshBuf; 4] = Default::default();
+        // Polygon edges of the static and of the selected parts.
+        let wire_on = self.cfg.wireframe;
+        let mut wire: [Vec<Seg>; 2] = Default::default();
         for f in &self.flat {
             if (f.selected && !do_dyn) || (!f.selected && !do_static) {
                 continue;
             }
             let Some(p) = self.scene.part(f.id) else { continue };
             let base = if f.selected { render::DYN_OPAQUE } else { render::STATIC_OPAQUE };
+            if wire_on {
+                push_wire(p, &mut wire[f.selected as usize]);
+            }
             if p.negative {
                 push_part(p, [255, 84, 84, if f.dim { 50 } else { 105 }], &mut bufs[base + 1]);
             } else if f.dim {
@@ -1388,22 +1386,28 @@ impl App {
             }
         }
         let [so, sa, d_o, da] = bufs;
+        let [wire_static, wire_dyn] = wire;
         if let Ok(mut r) = self.renderer.lock() {
             if do_static {
                 r.pending[render::STATIC_OPAQUE] = Some(so);
                 r.pending[render::STATIC_ALPHA] = Some(sa);
+                r.pending_wire[0] = Some(wire_static);
             }
             if do_dyn {
                 r.pending[render::DYN_OPAQUE] = Some(d_o);
                 r.pending[render::DYN_ALPHA] = Some(da);
+                r.pending_wire[1] = Some(wire_dyn);
             }
         }
+        // The shadow map is fitted around everything that can cast a shadow.
+        let ids: Vec<Id> = self.flat.iter().map(|f| f.id).collect();
+        self.light = self.scene.bounds(&ids).map(|(lo, hi)| render::Light::fit(lo.min(Vec3::ZERO), hi.max(Vec3::ZERO)));
         self.preview_drawn = !self.preview.is_empty();
         self.dirty = false;
         self.dirty_dyn = false;
     }
 
-    fn build_lines(&self, v: &Vp) -> Vec<LineVtx> {
+    fn build_lines(&self, v: &Vp) -> Vec<Seg> {
         let t = self.theme();
         let mut out = Vec::new();
         let accent = col(t.accent, 255);
@@ -1559,7 +1563,7 @@ impl App {
             });
         }
 
-        self.build_batches();
+        self.build_batches(now);
         let lines = self.build_lines(&v);
         let error = match self.renderer.lock() {
             Ok(mut r) => {
@@ -1595,7 +1599,18 @@ impl App {
             fwd: self.cam.forward(),
             ortho: self.cam.is_ortho(),
             show_grid: self.cfg.show_grid,
-            tex_grid: self.cfg.tex_grid,
+            // The grid texture would hide the polygon edges.
+            tex_grid: self.cfg.tex_grid && !self.cfg.wireframe,
+            wire: self.cfg.wireframe,
+            light: self.light.filter(|_| self.cfg.shadows && !self.cam.is_ortho()),
+            px_per_stud: {
+                let h = rect.height() * ui.ctx().pixels_per_point();
+                if self.cam.is_ortho() { h / self.cam.ortho_h } else { h * 0.5 / (self.cam.fov * 0.5).tan() }
+            },
+            fog: {
+                let c = |a: u8, b: u8| (a as f32 + b as f32) / 510.0;
+                [c(t.sky_top.r(), t.sky_bottom.r()), c(t.sky_top.g(), t.sky_bottom.g()), c(t.sky_top.b(), t.sky_bottom.b()), if self.cam.is_ortho() { 0.0 } else { 0.28 }]
+            },
             grid_origin,
             grid_u,
             grid_v,
@@ -1609,7 +1624,7 @@ impl App {
             callback: Arc::new(eframe::egui_glow::CallbackFn::new(move |info, painter| {
                 let px = info.viewport_in_pixels();
                 if let Ok(mut r) = renderer.lock() {
-                    r.paint(painter.gl(), [px.width_px as f32, px.height_px as f32], &params);
+                    r.paint(painter.gl(), [px.left_px, px.from_bottom_px, px.width_px, px.height_px], &params);
                 }
             })),
         });
@@ -1744,28 +1759,54 @@ impl App {
 
         let r = Rect::from_min_size(rect.left_top() + vec2(10.0, 10.0), vec2(rect.width() - 20.0, 32.0));
         let out = ui.allocate_new_ui(egui::UiBuilder::new().max_rect(r), |ui| {
-            frame
-                .show(ui, |ui| {
-                    let views = [(View::Persp, "3D"), (View::Top, tr!("Plan", "Planta")), (View::Front, tr!("Front", "Frente")), (View::Side, tr!("Side", "Lado"))];
-                    if let Some(view) = panels::segmented(ui, t, "views", &views, self.cam.view, false, Color32::TRANSPARENT) {
-                        self.acts.push(Act::View(view));
-                    }
-                })
-                .response
-                .rect
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                let views = frame
+                    .show(ui, |ui| {
+                        let views = [(View::Persp, "3D"), (View::Top, tr!("Plan", "Planta")), (View::Front, tr!("Front", "Frente")), (View::Side, tr!("Side", "Lado"))];
+                        if let Some(view) = panels::segmented(ui, t, "views", &views, self.cam.view, false, Color32::TRANSPARENT) {
+                            self.acts.push(Act::View(view));
+                        }
+                    })
+                    .response
+                    .rect;
+                // Next to the views: the polygon edges on and off.
+                let tip = self.tip(tr!("Wireframe: show the edges of every polygon", "Wireframe: mostrar as arestas de todos os polígonos"), Cmd::Wireframe);
+                let wire = frame
+                    .show(ui, |ui| {
+                        let mut on = self.cfg.wireframe;
+                        if panels::toggle_btn(ui, t, crate::icons::Icon::Wire, None, &mut on, &tip) {
+                            self.run_cmd(Cmd::Wireframe);
+                        }
+                    })
+                    .response
+                    .rect;
+                [views, wire]
+            })
+            .inner
         });
-        rects.push(out.inner);
+        rects.extend(out.inner);
 
         // Centered at the top: what is being edited, with the way out.
         let mut top = rect.top() + 10.0;
         let pill = frame.inner_margin(egui::Margin::symmetric(8, 4));
         if self.edit_root != ROOT && self.scene.exists(self.edit_root) && rect.width() > 560.0 {
-            let name = self.scene.node(self.edit_root).name.clone();
+            let node = self.scene.node(self.edit_root);
+            let (name, fused) = (node.name.clone(), node.fused);
             let mut exit = false;
             rects.push(centered_pill(ui, rect, pill, "model", top, |ui| {
-                ui.label(egui::RichText::new(tr!("Editing model", "Editando modelo")).color(t.text_dim));
-                ui.label(panels::semi(name, 13.0).color(t.accent));
-                exit = ui.button(tr!("Exit", "Sair")).on_hover_text(tr!("Go back to selecting the whole model (Esc)", "Voltar a selecionar o modelo inteiro (Esc)")).clicked();
+                if fused {
+                    // A union opened up: its parts are loose until the user is done.
+                    ui.label(egui::RichText::new(tr!("Editing union", "Editando união")).color(t.text_dim));
+                    ui.label(panels::semi(name, 13.0).color(t.accent));
+                    exit = panels::accent_btn(ui, t, None, tr!("Done", "Concluir"))
+                        .on_hover_text(tr!("Joins the parts again (Esc). Red parts are cuts: move, resize or delete them.", "Junta as peças de novo (Esc). As peças vermelhas são recortes: mova, redimensione ou apague."))
+                        .clicked();
+                } else {
+                    ui.label(egui::RichText::new(tr!("Editing model", "Editando modelo")).color(t.text_dim));
+                    ui.label(panels::semi(name, 13.0).color(t.accent));
+                    exit = ui.button(tr!("Exit", "Sair")).on_hover_text(tr!("Go back to selecting the whole model (Esc)", "Voltar a selecionar o modelo inteiro (Esc)")).clicked();
+                }
             }));
             if exit {
                 self.acts.push(Act::ExitModel);

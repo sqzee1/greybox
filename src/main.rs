@@ -42,12 +42,18 @@ fn main() -> eframe::Result {
     }
 
     let cfg = config::Config::load();
+    let mut viewport = egui::ViewportBuilder::default().with_title("Greybox").with_app_id("greybox").with_inner_size([1440.0, 860.0]).with_min_inner_size([820.0, 520.0]);
+    // Scripted tests can ask for an exact window size ("1440x860"); a window
+    // that cannot be resized is also left alone by tiling window managers.
+    let fixed = std::env::var("GREYBOX_SIZE").ok().and_then(|s| {
+        let (w, h) = s.split_once('x')?;
+        Some([w.parse::<f32>().ok()?, h.parse::<f32>().ok()?])
+    });
+    if let Some(size) = fixed {
+        viewport = viewport.with_inner_size(size).with_min_inner_size(size).with_max_inner_size(size).with_resizable(false);
+    }
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("Greybox")
-            .with_app_id("greybox")
-            .with_inner_size([1440.0, 860.0])
-            .with_min_inner_size([820.0, 520.0]),
+        viewport,
         depth_buffer: 24,
         multisampling: match cfg.msaa {
             0 | 1 => 0,

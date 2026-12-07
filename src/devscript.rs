@@ -119,6 +119,8 @@ impl Script {
     /// Injects the next step into the frame's raw input.
     pub fn feed(&mut self, raw: &mut egui::RawInput) {
         raw.modifiers = self.mods;
+        // The real mouse and keyboard stay out of a scripted run.
+        raw.events.retain(|e| !matches!(e, Event::PointerMoved(_) | Event::PointerButton { .. } | Event::PointerGone | Event::MouseWheel { .. } | Event::MouseMoved(_) | Event::Key { .. } | Event::Text(_)));
         if self.wait > 0 {
             self.wait -= 1;
             return;

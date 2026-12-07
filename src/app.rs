@@ -838,11 +838,7 @@ impl App {
         } else if self.export_dlg.is_some() {
             self.export_dlg = None;
         } else if !matches!(self.drag, Drag::None) {
-            // A door or window being carried goes back to where it was.
-            if let Drag::Opening { before, .. } = std::mem::replace(&mut self.drag, Drag::None) {
-                self.scene = before;
-                self.dirty = true;
-            }
+            self.drop_drag();
         } else if self.open_sel.is_some() {
             self.open_sel = None;
         } else if self.wall_from.is_some() {
@@ -952,8 +948,17 @@ impl App {
         }
         self.lift = None;
         self.wall_from = None;
-        self.drag = Drag::None;
+        self.drop_drag();
         self.tool = t;
+    }
+
+    /// Abandons whatever the mouse was doing. A door or window being
+    /// carried goes back to where it was instead of being lost.
+    pub fn drop_drag(&mut self) {
+        if let Drag::Opening { before, .. } = std::mem::replace(&mut self.drag, Drag::None) {
+            self.scene = before;
+            self.dirty = true;
+        }
     }
 
     // ---- files -------------------------------------------------------------

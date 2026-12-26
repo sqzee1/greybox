@@ -4,7 +4,7 @@
 //! their bounding box. A union whose cuts are blocks lined up with the parts
 //! they cut comes out already cut: each block is split into the smaller
 //! blocks left around the holes, so a stairwell or a doorway is open in
-//! Studio. Any other union becomes a Model with the source parts (negative
+//! Studio. The top of an arch becomes a few steps. Any other union becomes a Model with the source parts (negative
 //! ones translucent, ready for Union/Negate in Studio).
 //!
 //! With a texture asset id, every face of every solid part gets a Texture
@@ -72,12 +72,22 @@ fn subtract_box(mut lo: Vec3, mut hi: Vec3, bmin: Vec3, bmax: Vec3, out: &mut Ve
     }
 }
 
+/// Does it have the outline of a rounded or pointed door?
+fn arched(p: &Part) -> bool {
+    p.merged.is_none() && p.open.is_some() && matches!(p.shape, Shape::Mesh(_))
+}
+
 /// The source parts of a union, split into solid and negative ones. `false`
 /// when one of them is itself a union (a negative one) or a negative part
 /// that is not a block.
 fn leaves(t: &Tree, pos: &mut Vec<(String, Part)>, neg: &mut Vec<Part>) -> bool {
     match &t.kind {
         Kind::Part(p) => {
+            if arched(p) && p.negative {
+                // An arch, as blocks one over the other.
+                neg.extend(crate::doors::bands(p));
+                return true;
+            }
             if p.merged.is_some() || (p.negative && !matches!(p.shape, Shape::Block)) {
                 return false;
             }
@@ -190,6 +200,14 @@ impl Ctx {
                         i.transparency = 0.6;
                     }
                 }
+            }
+            return;
+        }
+        if arched(p) && !p.negative {
+            // The leaf or the glass of a rounded door, also as blocks.
+            let id = self.push(MODEL, name, parent);
+            for b in crate::doors::bands(p) {
+                self.part(name, &b, id);
             }
             return;
         }

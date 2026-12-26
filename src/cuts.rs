@@ -8,7 +8,9 @@
 use crate::app::{merge_trees, App};
 use crate::audio::Sfx;
 use crate::csg;
+use crate::doors::{self, Door};
 use crate::layout;
+use crate::recipe::{Made, Recipe};
 use crate::scene::*;
 use crate::snap;
 use crate::viewport::{axis_snap, line_param, Drag, In, Vp};
@@ -48,7 +50,7 @@ fn bitten(p: &Part, cutters: &[&Part]) -> Option<Part> {
         polys = csg::subtract(polys, csg::part_polys(&local(c)));
     }
     let (c, size, mesh) = csg::to_mesh(&polys)?;
-    Some(Part { pos: p.pos + p.rot * c, size, shape: Shape::Mesh(Rc::new(mesh)), merged: None, wall: None, ..p.clone() })
+    Some(Part { pos: p.pos + p.rot * c, size, shape: Shape::Mesh(Rc::new(mesh)), merged: None, wall: None, open: None, ..p.clone() })
 }
 
 impl App {
@@ -200,7 +202,11 @@ impl App {
 
     /// Something that was moved, turned or resized was let go of.
     pub fn landed(&mut self, ids: &[Id], now: f64) {
-        if self.cut_with(ids, now) > 0 || ids.len() > 400 {
+        if self.cut_with(ids, now) > 0 {
+            return;
+        }
+        self.refit(ids);
+        if ids.len() > 400 {
             return;
         }
         let parts: Vec<(Id, Part)> = ids.iter().filter_map(|id| self.scene.part(*id).map(|p| (*id, p.clone()))).collect();
@@ -210,6 +216,16 @@ impl App {
     /// Turns the selected parts into cuts, which bite at once into whatever
     /// they are in, or a selected cut back into a solid part.
     pub fn negate(&mut self, now: f64) {
+        if self.door_selected().is_some() {
+            self.push_undo();
+            self.door_to_hole(now);
+            return;
+        }
+        if self.selected_opening().map_or(false, |(id, _, neg)| self.is_door_hole(id, &neg)) {
+            self.push_undo();
+            self.hole_to_door(now);
+            return;
+        }
         if let Some((id, idx, _)) = self.selected_opening() {
             self.push_undo();
             let color = self.scene.part(id).map_or(DEFAULT_COLOR, |p| p.color);
@@ -244,6 +260,119 @@ impl App {
                 tr!("Now it is a cut: drag it into the part it should bite.", "Agora é um recorte: arraste para dentro da peça que ele deve furar.")
             };
             self.say(msg, false, now);
+        }
+    }
+
+    // ---- doors and windows as pieces -------------------------------------------
+
+    /// Is it an opening on the side of a wall, where a door could go?
+    pub fn is_door_hole(&self, wall: Id, neg: &Part) -> bool {
+        layout::is_opening(neg) && self.scene.part(wall).map_or(false, |w| layout::opening_sill(neg, w).is_some())
+    }
+
+    /// The selected solid door or window, and the wall it stands in.
+    pub fn door_selected(&self) -> Option<(Id, Made, Door, Option<Id>)> {
+        let [id] = self.sel[..] else { return None };
+        if self.open_sel.is_some() || self.edit.is_some() {
+            return None;
+        }
+        let up = self.scene.get(id)?.parent;
+        let id = if self.scene.get(up).map_or(false, |n| matches!(n.recipe.as_deref(), Some(Recipe::Door(_)))) { up } else { id };
+        let m = self.made(id)?;
+        let Recipe::Door(d) = *m.recipe else { return None };
+        // The part its middle is in; the thinnest one if there are several.
+        let wall = self
+            .flat
+            .iter()
+            .filter(|f| f.pickable && self.scene.get(f.id).map_or(false, |n| n.parent != id))
+            .filter_map(|f| self.scene.part(f.id).map(|p| (f.id, p)))
+            .filter(|(_, p)| {
+                let l = p.rot.inverse() * (m.at.pos - p.pos);
+                !p.negative && (l.abs() - p.size * 0.5).max_element() < 0.05
+            })
+            .min_by(|a, b| a.1.size.min_element().total_cmp(&b.1.size.min_element()))
+            .map(|(id, _)| id);
+        Some((id, m, d, wall))
+    }
+
+    /// The selected solid door becomes an opening in its wall.
+    pub fn door_to_hole(&mut self, now: f64) -> bool {
+        let Some((id, m, d, wall)) = self.door_selected() else { return false };
+        let Some(w) = wall.and_then(|w| self.scene.part(w)) else {
+            self.say(tr!("It is not in a wall: there is nothing to open.", "Ela não está numa parede: não há o que abrir."), true, now);
+            return false;
+        };
+        let neg = doors::to_hole(&d, &m.at, w, self.open_params().deep);
+        let (wall, name) = (wall.unwrap(), self.scene.node(id).name.clone());
+        match self.add_opening(wall, &name, neg.clone()) {
+            Ok(idx) => {
+                self.scene.remove(id);
+                self.set_sel(vec![self.click_target(wall, false)]);
+                self.open_sel = Some((wall, idx));
+                self.touch();
+                self.opening_cut(wall, &neg, now);
+                true
+            }
+            Err(e) => {
+                self.say(e, true, now);
+                false
+            }
+        }
+    }
+
+    /// The selected opening is filled with a solid door or window.
+    pub fn hole_to_door(&mut self, now: f64) {
+        let Some((id, idx, _)) = self.selected_opening() else { return };
+        let Some((_, neg)) = self.take_opening(id, idx) else { return };
+        let Some(wall) = self.scene.part(id) else { return };
+        let (t, up) = (doors::piece(&neg, wall, None), neg.axes()[2]);
+        let parent = self.insert_parent();
+        let new = self.scene.insert_tree(parent, None, &t);
+        self.set_sel(vec![new]);
+        self.touch();
+        self.piece_placed(new, up, now);
+    }
+
+    /// Changes a solid door from the panel: it is made again.
+    pub fn change_door(&mut self, id: Id, at: layout::Align, new: Door) {
+        let Some(m) = self.made(id) else { return };
+        let old = self.scene.node(id).name.clone();
+        if let Recipe::Door(d) = *m.recipe {
+            if old == d.name() {
+                self.scene.node_mut(id).name = new.name().into();
+            }
+        }
+        self.remake(id, &m, Recipe::Door(new), &at, &[]);
+    }
+
+    /// Puts what was carried or resized where it was let go of: a hole in the
+    /// wall, or the solid door it was.
+    fn set_down(&mut self, wall: Id, name: &str, neg: Part, solid: &Option<Tree>, now: f64) -> Result<(), &'static str> {
+        let Some(like) = solid else {
+            let idx = self.add_opening(wall, name, neg.clone())?;
+            self.opening_cut(wall, &neg, now);
+            self.sel = vec![self.click_target(wall, false)];
+            self.open_sel = Some((wall, idx));
+            return Ok(());
+        };
+        let Some(w) = self.scene.part(wall) else { return Err(tr!("That part no longer exists.", "Essa peça não existe mais.")) };
+        let (t, up) = (doors::piece(&neg, w, Some(like)), neg.axes()[2]);
+        let parent = self.insert_parent();
+        let id = self.scene.insert_tree(parent, None, &t);
+        self.sel = vec![id];
+        self.open_sel = None;
+        self.piece_placed(id, up, now);
+        Ok(())
+    }
+
+    /// What is carried or resized, as it is shown on the way.
+    fn show_opening(&mut self, wall: Id, neg: Part, solid: &Option<Tree>) {
+        match (solid, self.scene.part(wall)) {
+            (Some(like), Some(w)) => doors::piece(&neg, w, Some(like)).each_part(&mut |p| self.preview.push(p.clone())),
+            _ => {
+                self.live_only = Some(wall);
+                self.preview.push(neg);
+            }
         }
     }
 
@@ -346,13 +475,13 @@ impl App {
         let Some(wall) = self.scene.part(id) else { return Vec::new() };
         let axes = neg.axes();
         // Through the wall: the axis that sticks out of it the most.
-        let through = (0..3).min_by(|a, b| {
+        let through = if layout::is_opening(neg) { Some(2) } else { (0..3).min_by(|a, b| {
             let over = |i: usize| {
                 let reach: f32 = wall.axes().iter().zip(wall.size.to_array()).map(|(x, s)| x.dot(axes[i]).abs() * s * 0.5).sum();
                 reach - neg.size[i] * 0.5
             };
             over(*a).total_cmp(&over(*b))
-        });
+        }) };
         let Some(k) = through else { return Vec::new() };
         let eye = if self.cam.is_ortho() { -self.cam.forward() } else { self.cam.pos - neg.pos };
         let reach: f32 = wall.axes().iter().zip(wall.size.to_array()).map(|(x, s)| x.dot(axes[k]).abs() * s * 0.5).sum();
@@ -362,12 +491,23 @@ impl App {
         (0..3).filter(|i| *i != k).flat_map(|i| [1.0, -1.0].map(|s| (i, s, mid + axes[i] * (s * neg.size[i] * 0.5)))).collect()
     }
 
+    /// The selected opening, or the selected solid door as the hole it would
+    /// make, with the part it is in and its index there if it is a hole.
+    pub fn held_opening(&self) -> Option<(Id, Part, Option<usize>)> {
+        if let Some((id, idx, neg)) = self.selected_opening() {
+            return Some((id, neg, Some(idx)));
+        }
+        let (_, m, d, wall) = self.door_selected()?;
+        let wall = wall?;
+        Some((wall, doors::to_hole(&d, &m.at, self.scene.part(wall)?, None), None))
+    }
+
     /// The handles to draw, and which one is under the mouse.
     pub fn opening_balls(&self, v: &Vp, mouse: Pos2) -> (Vec<Vec3>, Option<usize>) {
         if !matches!(self.drag, Drag::None) || self.modal.is_some() || self.edit.is_some() {
             return (Vec::new(), None);
         }
-        let Some((id, _, neg)) = self.selected_opening() else { return (Vec::new(), None) };
+        let Some((id, neg, _)) = self.held_opening() else { return (Vec::new(), None) };
         let all: Vec<Vec3> = self.opening_handles(id, &neg).into_iter().map(|h| h.2).collect();
         let hot = all.iter().position(|p| v.project(*p).map_or(false, |s| s.distance(mouse) < 11.0));
         (all, hot)
@@ -426,7 +566,7 @@ impl App {
                     Drag::OpenPress { start, id, idx }
                 }
             }
-            Drag::Opening { before, from, name, neg, door, off, tilted } => {
+            Drag::Opening { before, from, name, neg, door, off, tilted, solid } => {
                 let mut spot = None;
                 let plain = layout::is_opening(&neg);
                 if let Some(h) = if over { self.pick(ro, rd, false) } else { None } {
@@ -439,49 +579,45 @@ impl App {
                         } else if let Some((u, v, _)) = layout::opening_axes(target, n, aligned) {
                             // Same face the opening tool would cut, shifted by where the opening was grabbed.
                             let point = h.point + u * off.x + v * off.y;
-                            let (height, sill) = if door { (neg.size.y - 0.1, None) } else { (neg.size.y, Some(None)) };
-                            spot = layout::opening(target, point, n, neg.size.x, height, sill, step, aligned).map(|o| (h.id, o));
+                            let size = (neg.size.x, if door { neg.size.y - 0.1 } else { neg.size.y });
+                            // A door takes a clear pull to leave the floor and become a window.
+                            let near = if door { 2.0 } else { layout::NEAR_FOOT };
+                            let open = neg.open.unwrap_or_default();
+                            spot = layout::door_or_window(target, point, n, size, size, open, step, aligned, near).map(|(o, _)| (h.id, o));
                         }
                     }
                 }
                 if inp.p_down {
-                    if let Some((id, o)) = &spot {
-                        self.measure = self.opening_measure(*id, o);
-                        self.live_only = plain.then_some(*id);
-                        self.preview.push(o.clone());
+                    if let Some((id, o)) = spot {
+                        self.measure = self.opening_measure(id, &o);
+                        self.show_opening(id, o, &solid);
+                        if !plain {
+                            self.live_only = None;
+                        }
                     }
-                    Drag::Opening { before, from, name, neg, door, off, tilted }
+                    Drag::Opening { before, from, name, neg, door, off, tilted, solid }
                 } else {
-                    // Dropped: cut it into the new spot, or put everything back.
-                    let placed = spot.and_then(|(tid, o)| {
+                    // Dropped: put it into the new spot, or everything back.
+                    let placed = spot.map_or(false, |(tid, o)| {
                         // A cut that is no longer in the part under the mouse goes to the one it is in.
                         let tid = if self.scene.part(tid).map_or(false, |p| boxes_overlap(p, &o)) { tid } else { from };
-                        self.add_opening(tid, &name, o).ok().map(|idx| (tid, idx))
+                        self.set_down(tid, &name, o, &solid, now).is_ok()
                     });
-                    match placed {
-                        Some((tid, idx)) => {
-                            if let Some(p) = self.openings(tid).into_iter().find(|(i, _)| *i == idx).map(|(_, p)| p) {
-                                self.opening_cut(tid, &p, now);
-                            }
-                            self.scene_changed_from(before);
-                            let target = self.click_target(tid, false);
-                            self.sel = vec![target];
-                            self.open_sel = Some((tid, idx));
-                        }
-                        None => {
-                            self.scene = before;
-                            self.dirty = true;
-                            self.say(
-                                tr!("Drop the opening on a wall, floor or ceiling to move it there.", "Solte a abertura sobre uma parede, piso ou teto para movê-la."),
-                                false,
-                                now,
-                            );
-                        }
+                    if placed {
+                        self.scene_changed_from(before);
+                    } else {
+                        self.scene = before;
+                        self.dirty = true;
+                        self.say(
+                            tr!("Drop it on a wall, floor or ceiling to move it there.", "Solte sobre uma parede, piso ou teto para mover."),
+                            false,
+                            now,
+                        );
                     }
                     Drag::None
                 }
             }
-            Drag::OpenSize { before, id, name, neg, axis, side, at, t0 } => {
+            Drag::OpenSize { before, id, name, neg, axis, side, at, t0, solid } => {
                 let dir = neg.axes()[axis] * side;
                 let raw = line_param(ro, rd, at, dir) - t0;
                 let size = (neg.size[axis] + snap::grid(raw, step)).max(if step > 0.0 { step.min(neg.size[axis]) } else { 0.1 });
@@ -492,18 +628,14 @@ impl App {
                 if !inp.mods.shift {
                     n.pos += dir * (grown * 0.5);
                 }
+                doors::shape(&mut n);
                 self.measure = Some(format!("{:.2} × {:.2}", n.size.x, n.size.y));
                 if inp.p_down {
-                    self.live_only = Some(id);
-                    self.preview.push(n);
-                    Drag::OpenSize { before, id, name, neg, axis, side, at, t0 }
+                    self.show_opening(id, n, &solid);
+                    Drag::OpenSize { before, id, name, neg, axis, side, at, t0, solid }
                 } else {
-                    match self.add_opening(id, &name, n.clone()) {
-                        Ok(idx) => {
-                            self.opening_cut(id, &n, now);
-                            self.scene_changed_from(before);
-                            self.open_sel = Some((id, idx));
-                        }
+                    match self.set_down(id, &name, n, &solid, now) {
+                        Ok(()) => self.scene_changed_from(before),
                         Err(e) => {
                             self.scene = before;
                             self.dirty = true;
@@ -552,28 +684,56 @@ impl App {
                 let pl = layout::Plane::new(p, axis_snap(n));
                 Vec2::new((neg.pos - p).dot(pl.u), (neg.pos - p).dot(pl.v))
             });
-            return Some(Drag::Opening { before, from: id, name, neg, door: false, off, tilted: false });
+            return Some(Drag::Opening { before, from: id, name, neg, door: false, off, tilted: false, solid: None });
         }
         // A door reaches below the foot of its wall; a window floats.
         let door = layout::opening_sill(&neg, &wall).map_or(false, |s| s < -0.05);
-        // Where the mouse holds the opening, on its middle plane seen from the camera's side.
+        let off = Self::held_by(&neg, ro, rd);
+        let tilted = layout::opening_tilted(&neg);
+        Some(Drag::Opening { before, from: id, name, neg, door, off, tilted, solid: None })
+    }
+
+    /// Where the mouse holds an opening, on its middle plane seen from the camera's side.
+    fn held_by(neg: &Part, ro: Vec3, rd: Vec3) -> Vec2 {
         let [x, y, z] = neg.axes();
         let (facing, across) = if z.dot(rd) < 0.0 { (z, x) } else { (-z, -x) };
         let den = rd.dot(facing);
         let grab = if den.abs() > 1e-5 { ro + rd * ((neg.pos - ro).dot(facing) / den) } else { neg.pos };
-        let off = Vec2::new((neg.pos - grab).dot(across), (neg.pos - grab).dot(y));
-        let tilted = layout::opening_tilted(&neg);
-        Some(Drag::Opening { before, from: id, name, neg, door, off, tilted })
+        Vec2::new((neg.pos - grab).dot(across), (neg.pos - grab).dot(y))
+    }
+
+    /// Lifts the selected solid door out of its wall, to slide it along.
+    pub fn carry_door(&mut self, ro: Vec3, rd: Vec3) -> Option<Drag> {
+        let (id, m, d, wall) = self.door_selected()?;
+        let wall = wall?;
+        let neg = doors::to_hole(&d, &m.at, self.scene.part(wall)?, None);
+        let before = self.scene.clone();
+        let tree = self.scene.to_tree(id);
+        self.scene.remove(id);
+        self.sel.clear();
+        self.dirty = true;
+        let door = layout::opening_sill(&neg, self.scene.part(wall)?).map_or(false, |s| s < -0.05);
+        let (off, tilted) = (Self::held_by(&neg, ro, rd), layout::opening_tilted(&neg));
+        Some(Drag::Opening { before, from: wall, name: tree.name.clone(), neg, door, off, tilted, solid: Some(tree) })
     }
 
     fn begin_resize(&mut self, handle: usize, ro: Vec3, rd: Vec3) -> Option<Drag> {
-        let (id, idx, neg) = self.selected_opening()?;
+        let (id, neg, idx) = self.held_opening()?;
         let (axis, side, at) = *self.opening_handles(id, &neg).get(handle)?;
         let before = self.scene.clone();
-        let (name, neg) = self.take_opening(id, idx)?;
+        let (name, neg, solid) = match idx {
+            Some(idx) => self.take_opening(id, idx).map(|(name, neg)| (name, neg, None))?,
+            None => {
+                let door = self.door_selected()?.0;
+                let tree = self.scene.to_tree(door);
+                self.scene.remove(door);
+                self.sel.clear();
+                (tree.name.clone(), neg, Some(tree))
+            }
+        };
         self.dirty = true;
         let t0 = line_param(ro, rd, at, neg.axes()[axis] * side);
-        Some(Drag::OpenSize { before, id, name, neg, axis, side, at, t0 })
+        Some(Drag::OpenSize { before, id, name, neg, axis, side, at, t0, solid })
     }
 }
 

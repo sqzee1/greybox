@@ -15,8 +15,8 @@ pub enum Icon {
     Stairs,
     Ramp,
     Door,
-    Window,
     Hole,
+    Brush,
     Vertex,
     Edge,
     Face,
@@ -148,10 +148,12 @@ pub fn paint(p: &egui::Painter, r: Rect, icon: Icon, color: Color32) {
             line(&[(0.06, 0.94), (0.94, 0.94)]);
             p.circle_filled(at(0.64, 0.55), r.width() * 0.07, color);
         }
-        Icon::Window => {
-            rect(0.1, 0.18, 0.9, 0.82);
-            line(&[(0.5, 0.18), (0.5, 0.82)]);
-            line(&[(0.1, 0.5), (0.9, 0.5)]);
+        Icon::Brush => {
+            // A handle, the band and the bristles.
+            line(&[(0.92, 0.08), (0.52, 0.48)]);
+            closed(&[(0.42, 0.42), (0.58, 0.58), (0.5, 0.66), (0.34, 0.5)]);
+            tint(&[(0.34, 0.5), (0.5, 0.66), (0.34, 0.86), (0.08, 0.92), (0.14, 0.66)]);
+            closed(&[(0.34, 0.5), (0.5, 0.66), (0.34, 0.86), (0.08, 0.92), (0.14, 0.66)]);
         }
         Icon::Hole => {
             // A wall with a piece missing.

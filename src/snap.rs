@@ -81,6 +81,16 @@ impl Targets {
         self.walls.extend(wall_line(p));
     }
 
+    /// A line that attracts like a wall without being one (a fence).
+    pub fn add_line(&mut self, a: Vec3, b: Vec3) {
+        self.walls.push(WallLine { a, b, t: 0.0, h: 0.0, e: [0.0; 2] });
+    }
+
+    /// A single point to line up with.
+    pub fn add_point_box(&mut self, p: Vec3) {
+        self.parts.push(Other { lo: p, hi: p, verts: 0..0, edges: 0..0 });
+    }
+
     /// Loose points (the vertices of the mesh being edited that stay put).
     pub fn add_points(&mut self, pts: impl Iterator<Item = Vec3>) {
         self.verts.extend(pts);

@@ -172,7 +172,7 @@ impl Tool {
         (Tool::Floor, "floor"),
         (Tool::Stairs, "stairs"),
         (Tool::Door, "door"),
-        (Tool::Window, "window"),
+        (Tool::Brush, "brush"),
         (Tool::Hole, "hole"),
     ];
 }

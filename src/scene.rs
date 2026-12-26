@@ -1,7 +1,9 @@
 //! Scene: a tree of folders, models and parts. Nodes live in `Rc`, so an
 //! undo snapshot only costs a copy of pointers.
 
+use crate::doors::Open;
 use crate::mesh::{self, PolyMesh};
+use crate::recipe::Recipe;
 use glam::{Mat3, Quat, Vec3};
 use serde::{Deserialize, Serialize};
 use std::rc::Rc;
@@ -86,11 +88,21 @@ pub struct Part {
     /// between. See `walls`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wall: Option<[f32; 2]>,
+    /// A door, a window or the hole of one: its top and how deep it cuts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open: Option<Open>,
+    /// Which piece of its recipe this is (see `recipe`); 0: none.
+    #[serde(default, skip_serializing_if = "zero")]
+    pub tag: u32,
+}
+
+fn zero(v: &u32) -> bool {
+    *v == 0
 }
 
 impl Part {
     pub fn block(pos: Vec3, size: Vec3, color: [u8; 3]) -> Part {
-        Part { pos, rot: Quat::IDENTITY, size, color, shape: Shape::Block, negative: false, merged: None, wall: None }
+        Part { pos, rot: Quat::IDENTITY, size, color, shape: Shape::Block, negative: false, merged: None, wall: None, open: None, tag: 0 }
     }
 
     pub fn world_verts(&self) -> Vec<Vec3> {
@@ -333,6 +345,8 @@ pub struct Node {
     /// A union opened up so its parts can be edited: a model for now, one
     /// part again as soon as the user leaves it.
     pub fused: bool,
+    /// What it is made from, to be made again when it is stretched or bent.
+    pub recipe: Option<Rc<Recipe>>,
     pub parent: Id,
     pub children: Vec<Id>,
 }
@@ -355,6 +369,9 @@ pub struct Tree {
     /// See `Node::fused`.
     #[serde(default, skip_serializing_if = "no")]
     pub fused: bool,
+    /// See `Node::recipe`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recipe: Option<Rc<Recipe>>,
     #[serde(default)]
     pub children: Vec<Tree>,
 }
@@ -369,11 +386,11 @@ fn no(b: &bool) -> bool {
 
 impl Tree {
     pub fn part(name: &str, part: Part) -> Tree {
-        Tree { name: name.to_string(), kind: Kind::Part(part), visible: true, locked: false, fused: false, children: Vec::new() }
+        Tree { name: name.to_string(), kind: Kind::Part(part), visible: true, locked: false, fused: false, recipe: None, children: Vec::new() }
     }
 
     pub fn group(name: &str, kind: Kind, children: Vec<Tree>) -> Tree {
-        Tree { name: name.to_string(), kind, visible: true, locked: false, fused: false, children }
+        Tree { name: name.to_string(), kind, visible: true, locked: false, fused: false, recipe: None, children }
     }
 
     pub fn each_part(&self, f: &mut dyn FnMut(&Part)) {
@@ -408,6 +425,7 @@ impl Scene {
             visible: true,
             locked: false,
             fused: false,
+            recipe: None,
             parent: ROOT,
             children: Vec::new(),
         };
@@ -471,6 +489,7 @@ impl Scene {
             visible: true,
             locked: false,
             fused: false,
+            recipe: None,
             parent,
             children: Vec::new(),
         })));
@@ -487,6 +506,7 @@ impl Scene {
             n.visible = tree.visible;
             n.locked = tree.locked;
             n.fused = tree.fused;
+            n.recipe = tree.recipe.clone();
         }
         for c in &tree.children {
             self.insert_tree(id, None, c);
@@ -502,6 +522,7 @@ impl Scene {
             visible: n.visible,
             locked: n.locked,
             fused: n.fused,
+            recipe: n.recipe.clone(),
             children: n.children.iter().map(|c| self.to_tree(*c)).collect(),
         }
     }

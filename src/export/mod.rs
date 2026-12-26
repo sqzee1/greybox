@@ -318,7 +318,7 @@ mod tests {
     fn rbxm_cuts_block_unions() {
         use crate::scene::Part;
         use glam::Vec3;
-        let tree = |name: &str, p: Part| Tree { name: name.into(), kind: Kind::Part(p), children: Vec::new(), visible: true, locked: false, fused: false };
+        let tree = |name: &str, p: Part| Tree { name: name.into(), kind: Kind::Part(p), children: Vec::new(), visible: true, locked: false, fused: false, recipe: None };
         let slab = Part::block(Vec3::new(0.0, -1.0, 0.0), Vec3::new(20.0, 2.0, 12.0), [200, 200, 200]);
         let mut hole = Part::block(Vec3::new(3.0, -1.0, 1.0), Vec3::new(4.0, 6.0, 5.0), [255, 0, 0]);
         hole.negative = true;
@@ -345,13 +345,32 @@ mod tests {
         assert!((volume - (20.0 * 2.0 * 12.0 - 4.0 * 2.0 * 5.0)).abs() < 1e-2, "volume {volume}");
     }
 
+    /// The leaf of a round-topped door comes out rounded, not as its box.
+    #[test]
+    fn rbxm_keeps_round_doors() {
+        use crate::doors::{Door, Top};
+        use crate::recipe::Recipe;
+        let door = Door { w: 5.0, h: 8.0, d: 1.4, door: true, top: Top::Arch };
+        let tree = Recipe::Door(door).tree("Door", &crate::layout::Align { rot: glam::Quat::IDENTITY, pos: glam::Vec3::new(0.0, 4.0, 0.0) });
+        let dom = rbx_binary::from_reader(rbxm_bytes(&[tree]).as_slice()).expect("invalid rbxm");
+        let mut leaf = 0;
+        for i in dom.descendants().filter(|i| i.class.as_str() == "Part") {
+            let (Some(Variant::Vector3(s)), Some(Variant::CFrame(cf))) = (i.properties.get(&"Size".into()), i.properties.get(&"CFrame".into())) else { panic!("part without size") };
+            // Near the top corners of the opening there must be nothing.
+            let square = cf.orientation.x.x.abs() > 0.999;
+            assert!(!square || cf.position.x + s.x / 2.0 < 2.2 || cf.position.y + s.y / 2.0 < 6.5, "a corner sticks out: {s:?} at {:?}", cf.position);
+            leaf += (i.name == tr!("Leaf", "Folha")) as usize;
+        }
+        assert!(leaf > 3, "{leaf} pieces");
+    }
+
     /// With an asset id, each face of a block gets a Texture with the grid.
     #[test]
     fn rbxm_grid_texture() {
         use crate::scene::Part;
         use glam::Vec3;
         let block = Part::block(Vec3::new(0.0, 4.0, 0.0), Vec3::new(8.0, 8.0, 0.5), [200, 200, 200]);
-        let trees = [Tree { name: "Wall".into(), kind: Kind::Part(block), children: Vec::new(), visible: true, locked: false, fused: false }];
+        let trees = [Tree { name: "Wall".into(), kind: Kind::Part(block), children: Vec::new(), visible: true, locked: false, fused: false, recipe: None }];
         assert_eq!(rbx_asset("https://create.roblox.com/store/asset/123456789/grid").as_deref(), Some("rbxassetid://123456789"));
         assert_eq!(rbx_asset("  "), None);
         let dom = rbx_binary::from_reader(rbxm_textured(&trees, "123456789").as_slice()).expect("invalid rbxm");
@@ -415,14 +434,15 @@ mod file_tests {
     fn rich_scene() -> Vec<Tree> {
         let p = layout::Params::default();
         let mut trees = layout::demo();
-        trees.push(crate::walls::styled(Vec3::new(30.0, 0.0, -30.0), Vec3::new(38.0, 0.0, -22.0), 0.0, &p, p.wall_style, [0.5; 2], true, false).unwrap());
+        let run = crate::walls::Run::new(vec![glam::Vec2::new(30.0, -30.0), glam::Vec2::new(38.0, -22.0)], &p);
+        trees.push(crate::recipe::Recipe::Run(run).tree("Wall", &layout::Align { rot: glam::Quat::IDENTITY, pos: Vec3::ZERO }));
         let mut tilted = Part::block(Vec3::new(-36.0, 9.0, 28.0), Vec3::new(2.0, 6.0, 4.0), [196, 84, 84]);
         tilted.rot = Quat::from_rotation_y(0.7) * Quat::from_rotation_x(0.5) * Quat::from_rotation_z(-0.3);
         trees.push(Tree::part("Tilted", tilted));
 
         // Wall with a door cut out (union with a negative part).
         let wall = Part::block(Vec3::new(0.0, 6.0, 30.0), Vec3::new(20.0, 12.0, 1.0), [163, 162, 165]);
-        let door = layout::opening(&wall, Vec3::new(2.0, 3.0, 30.5), Vec3::Z, 5.0, 8.0, None, 1.0, false).unwrap();
+        let door = layout::opening(&wall, Vec3::new(2.0, 3.0, 30.5), Vec3::Z, (5.0, 8.0), Default::default(), layout::Sit::Foot, 1.0, false).unwrap();
         let polys = csg::subtract(csg::part_polys(&wall), csg::part_polys(&door));
         let (c, size, mesh) = csg::to_mesh(&polys).unwrap();
         let mut sources = vec![Tree::part("Wall", wall), Tree::part("Door", door)];
@@ -438,6 +458,8 @@ mod file_tests {
             negative: false,
             merged: Some(Rc::new(crate::scene::Merged { sources, size0: size })),
             wall: None,
+            open: None,
+            tag: 0,
         };
         trees.push(Tree::group("Facade", Kind::Folder, vec![Tree::part("Wall with door", merged)]));
         trees

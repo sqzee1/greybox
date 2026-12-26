@@ -31,12 +31,14 @@ pub enum Tool {
     Floor,
     Stairs,
     Ramp,
+    /// Doors and windows: which one depends on where it goes.
     Door,
-    Window,
     /// A rectangle cut through whatever is behind it.
     Hole,
     /// Places the chosen preset where the user clicks.
     Stamp,
+    /// Scatters presets while the button is held.
+    Brush,
 }
 
 impl Tool {
@@ -57,12 +59,12 @@ impl Tool {
             ),
             Tool::Rotate => tr!("Drag the rings to rotate around an axis · Ctrl inverts the snap", "Arraste os anéis para girar em torno do eixo · Ctrl inverte o encaixe"),
             Tool::Block => tr!(
-                "Drag the base on the ground, on top of a part or on a wall · let go, pull the height and click · pushed into a part, it cuts it · hold {align} to follow a turned part · right-click puts it away",
-                "Arraste a base no chão, em cima de uma peça ou numa parede · solte, puxe a altura e clique · empurrado para dentro de uma peça, ele recorta · segure {align} para seguir uma peça girada · botão direito guarda a ferramenta",
+                "Drag to draw a block on the ground, on top of a part or on a wall: let go and it is there · hold {key} and move to change the height · hold {align} to follow a turned part · right-click puts it away",
+                "Arraste para desenhar um bloco no chão, em cima de uma peça ou numa parede: soltou, está pronto · segure {key} e mova para mudar a altura · segure {align} para seguir uma peça girada · botão direito guarda a ferramenta",
             ),
             Tool::Wall => tr!(
-                "Click at each corner; the first one closes the walls · Shift locks to 45° · it catches the ends and the middle of other walls, Alt ignores them · Backspace removes the last point · Enter or right-click finishes",
-                "Clique em cada canto; o primeiro fecha as paredes · Shift trava em 45° · gruda nas pontas e no meio de outras paredes, Alt ignora · Backspace tira o último ponto · Enter ou botão direito termina",
+                "Click at each corner; the first one closes it · {wall} again changes between wall, fence and the other styles · hold {key} and move to change the height · starting at the end of another one continues it · Shift locks to 45° · Backspace removes the last point · Enter or right-click finishes",
+                "Clique em cada canto; o primeiro fecha · {wall} de novo troca entre muro, cerca e os outros estilos · segure {key} e mova para mudar a altura · começar na ponta de outro continua ele · Shift trava em 45° · Backspace tira o último ponto · Enter ou botão direito termina",
             ),
             Tool::Room => tr!(
                 "Drag a rectangle to create a room with four walls · hold {key} and move to pull the height · the walls can be bent later by the balls at their ends · hold {align} to follow a turned part",
@@ -73,19 +75,25 @@ impl Tool {
                 "Arraste um retângulo para criar um piso · segure {key} e mova para puxar a espessura · segure {align} para seguir uma peça girada",
             ),
             Tool::Stairs => tr!(
-                "Drag in the climbing direction · over a platform they stop at its side, as tall as it · let go, adjust the height and click · Alt ignores what is around",
-                "Arraste na direção da subida · sobre uma plataforma elas param no lado dela, na mesma altura · solte, ajuste a altura e clique · Alt ignora o que está em volta",
+                "Drag in the climbing direction · over a platform they stop at its side, as tall as it · hold {key} and move to change the height · Alt ignores what is around",
+                "Arraste na direção da subida · sobre uma plataforma elas param no lado dela, na mesma altura · segure {key} e mova para mudar a altura · Alt ignora o que está em volta",
             ),
             Tool::Ramp => tr!(
-                "Drag in the climbing direction · over a platform it stops at its side, as tall as it · let go, adjust the height and click · Alt ignores what is around",
-                "Arraste na direção da subida · sobre uma plataforma ela para no lado dela, na mesma altura · solte, ajuste a altura e clique · Alt ignora o que está em volta",
+                "Drag in the climbing direction · over a platform it stops at its side, as tall as it · hold {key} and move to change the height · Alt ignores what is around",
+                "Arraste na direção da subida · sobre uma plataforma ela para no lado dela, na mesma altura · segure {key} e mova para mudar a altura · Alt ignora o que está em volta",
             ),
-            Tool::Door => tr!("Click a wall face to cut a door: the hole is shown before · hold {align} to follow a turned part", "Clique na face de uma parede para abrir uma porta: o buraco aparece antes · segure {align} para seguir uma peça girada"),
-            Tool::Window => tr!(
-                "Click anywhere on a wall, floor or ceiling to cut a window: the hole is shown before · hold {align} to follow a turned part",
-                "Clique em qualquer ponto de uma parede, piso ou teto para abrir uma janela: o buraco aparece antes · segure {align} para seguir uma peça girada",
+            Tool::Door => tr!(
+                "Click a wall: near its foot it is a door, higher up a window · floors and ceilings take one too · with Negate on it opens the wall, as deep as you set; off, it is a solid door or window · hold {align} to follow a turned part",
+                "Clique numa parede: perto do chão é porta, mais alto é janela · pisos e tetos também servem · com Negar ligado ela abre a parede, na profundidade que você definir; desligado, é uma porta ou janela sólida · segure {align} para seguir uma peça girada",
             ),
-            Tool::Hole => tr!("Drag a rectangle on any face: it is cut through everything behind it, whatever its size", "Arraste um retângulo em qualquer face: ele fura tudo que estiver atrás, do tamanho que for"),
+            Tool::Hole => tr!(
+                "Drag a rectangle on any face to cut it through · hold {key} and move to set how deep it goes",
+                "Arraste um retângulo em qualquer face para furar · segure {key} e mova para definir a profundidade",
+            ),
+            Tool::Brush => tr!(
+                "Hold the button and sweep to scatter the presets · Ctrl erases what was painted · Shift + mouse wheel changes the size · {less} and {more} change the density · click presets in the library to put them in or take them out",
+                "Segure o botão e passe para espalhar os presets · Ctrl apaga o que foi pintado · Shift + roda do mouse muda o tamanho · {less} e {more} mudam a densidade · clique em presets na biblioteca para incluir ou tirar",
+            ),
             Tool::Stamp => tr!(
                 "Click to place the preset · {turn} rotates it · each click rerolls the variations · hold {align} to follow a turned part",
                 "Clique para colocar o preset · {turn} gira · cada clique sorteia de novo as variações · segure {align} para seguir uma peça girada",
@@ -160,7 +168,6 @@ pub enum Opt {
     Vertex,
     Collide,
     Merge,
-    Pull,
     Surface,
     Cut,
     Local,
@@ -171,7 +178,7 @@ pub enum Opt {
 }
 
 impl Opt {
-    pub const ALL: [Opt; 13] = [Opt::Grid, Opt::Guides, Opt::Vertex, Opt::Collide, Opt::Merge, Opt::Pull, Opt::Surface, Opt::Cut, Opt::Local, Opt::Stats, Opt::Hints, Opt::Effects, Opt::Particles];
+    pub const ALL: [Opt; 12] = [Opt::Grid, Opt::Guides, Opt::Vertex, Opt::Collide, Opt::Merge, Opt::Surface, Opt::Cut, Opt::Local, Opt::Stats, Opt::Hints, Opt::Effects, Opt::Particles];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -180,7 +187,6 @@ impl Opt {
             Opt::Vertex => tr!("Vertices catch other corners", "Vértices grudam em outros cantos"),
             Opt::Collide => tr!("Rest against the neighbours", "Encostar nas vizinhas"),
             Opt::Merge => tr!("Merge vertices left together", "Fundir vértices que ficam juntos"),
-            Opt::Pull => tr!("Pull the height after the base", "Puxar a altura depois da base"),
             Opt::Surface => tr!("Follow the surface under the mouse", "Seguir a superfície sob o mouse"),
             Opt::Cut => tr!("Subtract: what is drawn cuts", "Subtrair: o que é desenhado recorta"),
             Opt::Local => tr!("Axes of the part instead of the world", "Eixos da peça em vez dos do mundo"),
@@ -310,14 +316,17 @@ pub struct App {
     /// When the wheel last changed the speed (the smoothed wheel keeps going briefly).
     pub speed_scroll_t: f64,
     pub hover: Option<Id>,
-    /// Last corner of the wall being drawn, its level and the frame it is drawn in.
-    pub wall_from: Option<(Vec3, f32, Option<crate::layout::Align>)>,
-    /// The corners before it, in the order they were clicked.
-    pub wall_run: Vec<Vec3>,
-    /// Enter was pressed: the piece being pulled is as tall as it should be.
-    pub draw_ok: bool,
-    /// The height key was used while drawing the base.
-    pub lifted: bool,
+    /// The wall or fence being drawn, and the point picked in one.
+    /// The last point the mouse gave to what is being drawn.
+    pub draw_last: Option<(Vec3, Vec3)>,
+    pub laying: Option<crate::drawing::Laying>,
+    pub run_pt: Option<(Id, usize)>,
+    /// Where the brush is, which way is up there, and whether it erases.
+    pub brush_ring: Option<(Vec3, Vec3, bool)>,
+    /// The camera on its way to what it was asked to show.
+    pub fly: Option<crate::camera::Fly>,
+    /// Width of the view over its height.
+    pub aspect: f32,
     pub cursor_pt: Option<Vec3>,
     /// Frame the drawing follows while the align key is held.
     pub cursor_frame: Option<crate::layout::Align>,
@@ -437,10 +446,12 @@ impl App {
             speed_scrolled: false,
             speed_scroll_t: f64::NEG_INFINITY,
             hover: None,
-            wall_from: None,
-            wall_run: Vec::new(),
-            draw_ok: false,
-            lifted: false,
+            draw_last: None,
+            laying: None,
+            run_pt: None,
+            brush_ring: None,
+            fly: None,
+            aspect: 1.6,
             cursor_pt: None,
             cursor_frame: None,
             measure: None,
@@ -668,7 +679,7 @@ impl App {
 
     fn delete(&mut self) {
         // With a door or window selected, Delete closes that opening and keeps the wall.
-        if self.remove_selected_opening() {
+        if self.remove_selected_opening() || self.remove_run_point() {
             return;
         }
         let tops = self.scene.top_level(&self.sel);
@@ -972,13 +983,26 @@ impl App {
         self.touch();
     }
 
+    /// Brings the selection (or everything) close enough to fill the view.
     fn focus(&mut self) {
         let mut parts = self.selected_parts();
         if parts.is_empty() {
             self.scene.parts_under(ROOT, &mut parts);
         }
-        if let Some((lo, hi)) = self.scene.bounds(&parts) {
-            self.cam.frame(lo, hi);
+        // With a door or window picked, that is what one wants to see.
+        let bounds = match self.selected_opening() {
+            Some((_, _, neg)) => Some(neg.aabb()),
+            None => self.scene.bounds(&parts),
+        };
+        if let Some((lo, hi)) = bounds {
+            let to = self.cam.framed(lo, hi, self.aspect);
+            self.fly = None;
+            if self.cfg.effects {
+                self.fly = Some(crate::camera::Fly::new(&self.cam, to, self.now, self.cfg.anim_len()));
+                self.want_frame = true;
+            } else {
+                self.cam.go(to);
+            }
         }
     }
 
@@ -1024,8 +1048,10 @@ impl App {
             self.export_dlg = None;
         } else if !matches!(self.drag, Drag::None) {
             self.drop_drag();
-        } else if self.wall_from.is_some() {
+        } else if self.laying.is_some() {
             self.end_wall();
+        } else if self.picked_point().is_some() {
+            self.run_pt = None;
         } else if self.open_sel.is_some() {
             self.open_sel = None;
         } else if self.edit.as_ref().map_or(false, |e| e.count() > 0) {
@@ -1122,6 +1148,8 @@ impl App {
             Some(s) if s > i => Some(s - 1),
             other => other,
         };
+        let names: Vec<&str> = self.presets.iter().map(|p| p.name.as_str()).collect();
+        self.cfg.brush.palette.retain(|p| names.contains(&p.0.as_str()));
         if self.preset_sel.is_none() && self.tool == Tool::Stamp {
             self.tool = Tool::Select;
         }
@@ -1133,6 +1161,9 @@ impl App {
     }
 
     pub fn set_tool(&mut self, t: Tool) {
+        if t == Tool::Brush {
+            self.library = self.library && self.cfg.brush.palette.is_empty();
+        }
         if t.is_layout() {
             self.exit_edit();
         }
@@ -1147,6 +1178,14 @@ impl App {
         match std::mem::replace(&mut self.drag, Drag::None) {
             Drag::Opening { before, .. } | Drag::OpenSize { before, .. } | Drag::WallEnd { before, pushed: true, .. } => {
                 self.scene = before;
+                self.dirty = true;
+            }
+            Drag::RunPoint(d) if d.pushed => {
+                self.scene = d.before;
+                self.dirty = true;
+            }
+            Drag::Brush(s) => {
+                self.scene = s.before();
                 self.dirty = true;
             }
             d @ (Drag::Free { .. } | Drag::Axis(_)) if d.changed() => {
@@ -1435,6 +1474,7 @@ impl App {
             }
             Act::RotateY => self.rotate_sel(Quat::from_rotation_y(std::f32::consts::FRAC_PI_2)),
             Act::Tilt => self.rotate_sel(Quat::from_rotation_x(std::f32::consts::FRAC_PI_2)),
+            Act::Tool(Tool::Brush) => self.pick_brush(now),
             Act::Tool(t) => self.set_tool(t),
             Act::View(v) => self.cam.set_view(v),
             Act::Theme(i) => {
@@ -1503,7 +1543,6 @@ impl App {
             Opt::Vertex => &mut c.snap_vertex,
             Opt::Collide => &mut c.collide,
             Opt::Merge => &mut c.auto_merge,
-            Opt::Pull => &mut c.pull_height,
             Opt::Surface => &mut c.follow_surface,
             Opt::Cut => &mut c.cut_mode,
             Opt::Local => &mut c.axis_local,
@@ -1584,6 +1623,7 @@ impl App {
                 self.sound(Sfx::Select, 1.0);
             }
             Cmd::Nudge(axis, plus) => self.nudge(axis, plus, now),
+            Cmd::GridUp | Cmd::GridDown if self.tool == Tool::Brush => self.brush_density(c == Cmd::GridUp, now),
             Cmd::GridUp | Cmd::GridDown => {
                 const STEPS: [f32; 9] = [0.05, 0.1, 0.25, 0.5, 1.0, 2.0, 4.0, 8.0, 16.0];
                 let s = self.cfg.move_snap;
@@ -1685,11 +1725,7 @@ impl App {
                 None => return,
             },
             Cmd::Confirm => {
-                if matches!(self.drag, Drag::Pull { .. }) {
-                    self.draw_ok = true;
-                    return;
-                }
-                if self.wall_from.is_some() {
+                if self.laying.is_some() {
                     self.end_wall();
                     return;
                 }
@@ -1723,13 +1759,18 @@ impl App {
             Cmd::ToolScale => Act::Tool(Tool::Scale),
             Cmd::ToolRotate => Act::Tool(Tool::Rotate),
             Cmd::ToolBlock => Act::Tool(Tool::Block),
+            Cmd::ToolWall if self.tool == Tool::Wall => {
+                self.next_wall_style(self.now);
+                self.sound(crate::audio::Sfx::Swap, 1.0);
+                return;
+            }
             Cmd::ToolWall => Act::Tool(Tool::Wall),
             Cmd::ToolRoom => Act::Tool(Tool::Room),
             Cmd::ToolFloor => Act::Tool(Tool::Floor),
             Cmd::ToolStairs => Act::Tool(Tool::Stairs),
             Cmd::ToolRamp => Act::Tool(Tool::Ramp),
             Cmd::ToolDoor => Act::Tool(Tool::Door),
-            Cmd::ToolWindow => Act::Tool(Tool::Window),
+            Cmd::ToolBrush => Act::Tool(Tool::Brush),
             Cmd::ToolHole => Act::Tool(Tool::Hole),
             Cmd::Surface => Act::Flip(Opt::Surface),
             Cmd::AxisSpace => Act::Flip(Opt::Local),
@@ -1814,7 +1855,7 @@ impl App {
                         continue;
                     }
                 }
-                if key == egui::Key::Backspace && self.wall_from.is_some() {
+                if key == egui::Key::Backspace && self.laying.is_some() {
                     back = true;
                     continue;
                 }
@@ -2057,6 +2098,11 @@ pub fn merge_trees(trees: &[Tree]) -> Result<Part, &'static str> {
         wall: match parts.iter().filter(|p| !p.negative).collect::<Vec<_>>()[..] {
             [p] if (p.size - size).abs().max_element() < 1e-3 => p.wall,
             _ => None,
+        },
+        open: None,
+        tag: match parts.iter().filter(|p| !p.negative).collect::<Vec<_>>()[..] {
+            [p] => p.tag,
+            _ => 0,
         },
     })
 }

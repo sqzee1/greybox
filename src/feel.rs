@@ -49,9 +49,19 @@ impl App {
     pub fn piece_placed(&mut self, id: Id, up: Vec3, now: f64) {
         let mut ids = Vec::new();
         self.scene.parts_under(id, &mut ids);
-        let parts = Self::parts_of(&self.scene, &ids);
+        self.pieces_placed(&ids, up, now);
+    }
+
+    pub fn pieces_placed(&mut self, ids: &[Id], up: Vec3, now: f64) {
+        let parts = Self::parts_of(&self.scene, ids);
         self.fx.placed(&parts, up, now);
         self.sound(Sfx::Place, place_pitch(Self::largest(&parts)));
+    }
+
+    /// Parts that were made again where they are.
+    pub fn settle_parts(&mut self, ids: &[Id], now: f64) {
+        let parts = Self::parts_of(&self.scene, &ids[..ids.len().min(400)]);
+        self.fx.settled(&parts, now);
     }
 
     /// A door or window was cut into a part.

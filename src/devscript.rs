@@ -123,7 +123,7 @@ impl Script {
                 "scroll" => steps.push_back(Step::Ev(Event::MouseWheel {
                     unit: egui::MouseWheelUnit::Point,
                     delta: egui::vec2(0.0, num(&w, 1)),
-                    modifiers: Modifiers::NONE,
+                    modifiers: mods_from(&w[2..]),
                 })),
                 "text" => steps.push_back(Step::Ev(Event::Text(w[1..].join(" ")))),
                 "shot" => steps.push_back(Step::Shot(w.get(1).unwrap_or(&"shot.ppm").to_string())),

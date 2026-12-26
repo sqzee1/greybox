@@ -1,6 +1,8 @@
 //! Layout tools: generate parts from points drawn on the floor plan.
 
+use crate::doors::{self, Open, Top};
 use crate::scene::{Kind, Part, Shape, Tree, DEFAULT_COLOR};
+use crate::walls::WallStyle;
 use glam::{Mat3, Quat, Vec3};
 
 #[derive(Clone)]
@@ -15,14 +17,19 @@ pub struct Params {
     pub door_h: f32,
     pub win_w: f32,
     pub win_h: f32,
-    pub win_sill: f32,
-    /// Window always at sill height (otherwise it follows the cursor).
-    pub win_fixed: bool,
+    /// Doors and windows open the wall; otherwise they are solid pieces on it.
+    pub negate: bool,
+    /// Holes go all the way through, or only this deep.
+    pub through: bool,
+    pub deep: f32,
+    pub top: Top,
     pub room_floor: bool,
     pub room_ceiling: bool,
-    /// Walls go a little past their loose ends, so the next one closes the corner.
-    pub extend: bool,
-    pub wall_style: crate::walls::WallStyle,
+    pub wall_style: WallStyle,
+    /// Height and thickness of each style of wall.
+    pub walls: [[f32; 2]; WallStyle::ALL.len()],
+    /// Distance between the posts of a fence.
+    pub posts: f32,
     /// Level (Y height) at which the floor plan is drawn.
     pub base_y: f32,
     pub color: [u8; 3],
@@ -40,12 +47,15 @@ impl Default for Params {
             door_h: 8.0,
             win_w: 6.0,
             win_h: 4.0,
-            win_sill: 4.0,
-            win_fixed: false,
+            negate: true,
+            through: true,
+            deep: 1.0,
+            top: Top::Flat,
             room_floor: true,
             room_ceiling: false,
-            extend: true,
-            wall_style: crate::walls::WallStyle::Plain,
+            wall_style: WallStyle::Stone,
+            walls: WallStyle::ALL.map(WallStyle::size),
+            posts: 6.0,
             base_y: 0.0,
             color: DEFAULT_COLOR,
         }
@@ -149,6 +159,8 @@ pub fn ramp(a: Vec3, b: Vec3, y: f32, p: &Params) -> Option<Tree> {
         negative: false,
         merged: None,
         wall: None,
+        open: None,
+        tag: 0,
     };
     Some(Tree::part(tr!("Ramp", "Rampa"), part))
 }
@@ -219,11 +231,11 @@ pub const OPENING_COLOR: [u8; 3] = [255, 90, 90];
 
 /// Is this the cutting part of a door or window made with the Door/Window tools?
 pub fn is_opening(p: &Part) -> bool {
-    p.negative && p.color == OPENING_COLOR && matches!(p.shape, Shape::Block) && p.merged.is_none()
+    p.negative && p.color == OPENING_COLOR && (p.open.is_some() || matches!(p.shape, Shape::Block)) && p.merged.is_none()
 }
 
 /// Half the reach of a part along a direction.
-fn reach(p: &Part, d: Vec3) -> f32 {
+pub fn reach(p: &Part, d: Vec3) -> f32 {
     let a = p.axes();
     (0..3).map(|i| a[i].dot(d).abs() * p.size[i] * 0.5).sum()
 }
@@ -390,19 +402,28 @@ pub fn opening_tilted(neg: &Part) -> bool {
     !(v.y > 0.9999 || (n.y.abs() > 0.9999 && u.x.abs() > 0.9999))
 }
 
+/// Where the bottom of an opening goes.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Sit {
+    /// Wherever the mouse is, its middle on it.
+    Free,
+    /// On the foot of the wall: a door.
+    Foot,
+}
+
+/// Closer than this to the foot of the wall, a window comes down and is a door.
+pub const NEAR_FOOT: f32 = 0.8;
+
 /// Negative part that cuts a door or window into the clicked face, all of it
-/// inside the face when it fits.
-/// `sill`: None = door (resting on the bottom of the wall); Some(None) = free
-/// window, centered on the cursor; Some(Some(h)) = window with a fixed sill.
-/// `aligned`: follow the rotation of the part (see `opening_axes`); the grid
-/// then starts at the part's own corner.
-pub fn opening(target: &Part, point: Vec3, normal: Vec3, w: f32, h: f32, sill: Option<Option<f32>>, snap: f32, aligned: bool) -> Option<Part> {
+/// inside the face when it fits. `aligned`: follow the rotation of the part
+/// (see `opening_axes`); the grid then starts at the part's own corner.
+pub fn opening(target: &Part, point: Vec3, normal: Vec3, size: (f32, f32), open: Open, sit: Sit, snap: f32, aligned: bool) -> Option<Part> {
+    let (w, h) = size;
     let (u, v, n) = opening_axes(target, normal, aligned)?;
-    if v.y <= 0.5 && !matches!(sill, Some(None)) {
-        // Doors and a fixed sill only make sense on walls.
+    if v.y <= 0.5 && sit == Sit::Foot {
+        // Doors only make sense on walls.
         return None;
     }
-    let thick = reach(target, n) * 2.0;
     let edge = |x: f32| if snap > 0.0 { (x / snap).round() * snap } else { x };
     let (ou, ov) = if aligned { (target.pos.dot(u) - reach(target, u), target.pos.dot(v) - reach(target, v)) } else { (0.0, 0.0) };
     // Horizontally and vertically, the edge of the opening lands on the grid.
@@ -413,22 +434,45 @@ pub fn opening(target: &Part, point: Vec3, normal: Vec3, w: f32, h: f32, sill: O
     };
     let cu = inside(ou + edge(point.dot(u) - ou - w * 0.5) + w * 0.5, u, w);
     let bottom = target.pos.dot(v) - reach(target, v);
-    let (cv, height) = match sill {
-        None => (bottom - 0.1 + (h + 0.1) * 0.5, h + 0.1),
-        Some(Some(sill)) => (bottom + sill + h * 0.5, h),
-        Some(None) => (inside(ov + edge(point.dot(v) - ov - h * 0.5) + h * 0.5, v, h), h),
+    let (cv, height) = match sit {
+        Sit::Foot => (bottom - 0.1 + (h + 0.1) * 0.5, h + 0.1),
+        Sit::Free => (inside(ov + edge(point.dot(v) - ov - h * 0.5) + h * 0.5, v, h), h),
     };
-    let center = u * cu + v * cv + n * target.pos.dot(n);
-    Some(Part {
-        pos: center,
-        rot: Quat::from_mat3(&Mat3::from_cols(u, v, n)).normalize(),
-        size: Vec3::new(w, height, thick + 0.4),
-        color: OPENING_COLOR,
-        shape: Shape::Block,
-        negative: true,
-        merged: None,
-        wall: None,
-    })
+    let mut p = Part::block(u * cu + v * cv + n * point.dot(n), Vec3::new(w, height, 1.0), OPENING_COLOR);
+    p.rot = Quat::from_mat3(&Mat3::from_cols(u, v, n)).normalize();
+    p.negative = true;
+    // The top of a hatch in the floor has nothing to be an arch of.
+    p.open = Some(if v.y > 0.5 { open } else { Open { top: Top::Flat, ..open } });
+    set_depth(&mut p, target);
+    doors::shape(&mut p);
+    Some(p)
+}
+
+/// A door when it would come closer than `near` to the foot of the wall, and a
+/// window anywhere else: the opening and whether it is a door.
+pub fn door_or_window(target: &Part, point: Vec3, normal: Vec3, door: (f32, f32), window: (f32, f32), open: Open, snap: f32, aligned: bool, near: f32) -> Option<(Part, bool)> {
+    let free = opening(target, point, normal, window, open, Sit::Free, snap, aligned)?;
+    if opening_sill(&free, target).map_or(false, |s| s < near) {
+        if let Some(p) = opening(target, point, normal, door, open, Sit::Foot, snap, aligned) {
+            return Some((p, true));
+        }
+    }
+    Some((free, false))
+}
+
+/// Makes a hole as deep as it should be in this part: from a little over the
+/// face it opens to (the one its Z points out of) to the depth it was given,
+/// or right through.
+pub fn set_depth(p: &mut Part, target: &Part) {
+    let n = p.axes()[2];
+    let (mid, r) = (target.pos.dot(n), reach(target, n));
+    let deep = p.open.and_then(|o| o.deep).filter(|d| *d < r * 2.0 - 0.01);
+    let (from, to) = match deep {
+        Some(d) => (mid + r - d, mid + r + 0.2),
+        None => (mid - r - 0.2, mid + r + 0.2),
+    };
+    p.pos += n * ((from + to) * 0.5 - p.pos.dot(n));
+    p.size.z = to - from;
 }
 
 /// Example scene to show off the tools.
@@ -484,13 +528,13 @@ mod tests {
     fn a_door_near_the_end_stays_inside_the_wall() {
         let wall = Part::block(Vec3::new(0.0, 6.0, 0.0), Vec3::new(20.0, 12.0, 1.0), [100; 3]);
         for x in [-30.0, -9.7, 9.7, 30.0] {
-            let door = opening(&wall, Vec3::new(x, 3.0, 0.5), Vec3::Z, 5.0, 8.0, None, 1.0, false).unwrap();
+            let door = opening(&wall, Vec3::new(x, 3.0, 0.5), Vec3::Z, (5.0, 8.0), Open::default(), Sit::Foot, 1.0, false).unwrap();
             assert!((door.pos.x.abs() - 7.5).abs() < 1e-4, "{}", door.pos.x);
-            let window = opening(&wall, Vec3::new(x, 40.0, 0.5), Vec3::Z, 5.0, 4.0, Some(None), 1.0, false).unwrap();
+            let window = opening(&wall, Vec3::new(x, 40.0, 0.5), Vec3::Z, (5.0, 4.0), Open::default(), Sit::Free, 1.0, false).unwrap();
             assert!((window.pos.y - 10.0).abs() < 1e-4, "{}", window.pos.y);
         }
         // One that does not fit goes where it was asked.
-        let wide = opening(&wall, Vec3::new(4.0, 3.0, 0.5), Vec3::Z, 30.0, 8.0, None, 1.0, false).unwrap();
+        let wide = opening(&wall, Vec3::new(4.0, 3.0, 0.5), Vec3::Z, (30.0, 8.0), Open::default(), Sit::Foot, 1.0, false).unwrap();
         assert!((wide.pos.x - 4.0).abs() < 1e-4);
     }
 
@@ -536,20 +580,20 @@ mod tests {
         // A wall facing +Z, rolled around its own normal.
         let wall = turned(Quat::from_rotation_z(0.3));
         let point = wall.pos + Vec3::Z * 2.0;
-        let plain = opening(&wall, point, Vec3::Z, 2.0, 2.0, Some(None), 0.0, false).unwrap();
+        let plain = opening(&wall, point, Vec3::Z, (2.0, 2.0), Open::default(), Sit::Free, 0.0, false).unwrap();
         assert!(plain.axes()[1].y > 0.9999 && !opening_tilted(&plain));
-        let neg = opening(&wall, point, Vec3::Z, 2.0, 2.0, Some(None), 0.0, true).unwrap();
+        let neg = opening(&wall, point, Vec3::Z, (2.0, 2.0), Open::default(), Sit::Free, 0.0, true).unwrap();
         assert!(opening_tilted(&neg));
         assert!(parallel(neg.axes()[0], wall.axes()[0]) && parallel(neg.axes()[1], wall.axes()[1]) && parallel(neg.axes()[2], wall.axes()[2]));
         assert!(neg.axes()[1].dot(wall.axes()[1]) > 0.0, "the opening is upside down");
         // Centered on the clicked point, in the middle of the wall's thickness.
         assert!((neg.pos - wall.pos).length() < 1e-3);
         // A door rests on the foot of the wall, measured along the wall itself.
-        let door = opening(&wall, point, Vec3::Z, 2.0, 4.0, None, 1.0, true).unwrap();
+        let door = opening(&wall, point, Vec3::Z, (2.0, 4.0), Open::default(), Sit::Foot, 1.0, true).unwrap();
         let sill = opening_sill(&door, &wall).unwrap();
         assert!((sill + 0.1).abs() < 1e-3, "sill {sill}");
         // With the grid on, the side of the opening lands a whole step from the wall's own corner.
-        let w = opening(&wall, point + wall.axes()[0] * 0.3, Vec3::Z, 2.0, 2.0, Some(None), 1.0, true).unwrap();
+        let w = opening(&wall, point + wall.axes()[0] * 0.3, Vec3::Z, (2.0, 2.0), Open::default(), Sit::Free, 1.0, true).unwrap();
         let from_corner = (w.pos - wall.pos).dot(w.axes()[0]) - 1.0 + 4.0;
         assert!((from_corner - from_corner.round()).abs() < 1e-3, "{from_corner}");
     }

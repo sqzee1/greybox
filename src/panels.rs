@@ -185,6 +185,17 @@ fn opt_num(ui: &mut egui::Ui, t: &Theme, label: &str, v: &mut f32, range: std::o
     opt_row(ui, t, label, |ui| ui.add_sized([88.0, 22.0], egui::DragValue::new(v).range(range).speed(speed).max_decimals(2)))
 }
 
+/// The shape of the top of a door or window.
+fn top_row(ui: &mut egui::Ui, t: &Theme, top: &mut crate::doors::Top) {
+    opt_row(ui, t, tr!("Top", "Topo"), |ui| {
+        egui::ComboBox::from_id_salt("open_top").width(88.0).selected_text(top.name()).show_ui(ui, |ui| {
+            for s in crate::doors::Top::ALL {
+                ui.selectable_value(top, s, s.name());
+            }
+        });
+    });
+}
+
 /// Reads a pasted color: `#RRGGBB`, `RRGGBB`, `#RGB`, `r, g, b` (0–255) or
 /// Roblox's `Color3.fromRGB(r, g, b)` / `Color3.new(r, g, b)` (0–1).
 pub fn parse_color(text: &str) -> Option<[u8; 3]> {
@@ -476,13 +487,18 @@ impl App {
             self.acts.push(Act::EnterModel(single_id.unwrap()));
         }
         self.mi(ui, tr!("Separate Union", "Separar união"), Cmd::Separate, has_sel);
-        self.mi(ui, tr!("Negative Part (cuts on Union)", "Peça negativa (corta ao Unir)"), Cmd::Negate, has_sel);
+        self.mi(ui, tr!("Negate (cuts what it is in)", "Negar (recorta onde estiver)"), Cmd::Negate, has_sel);
         ui.separator();
         self.mi(ui, tr!("Edit Mesh", "Editar malha"), Cmd::EditMesh, has_sel);
         if let Some((id, at)) = self.menu_at.filter(|(id, _)| self.scene.part(*id).map_or(false, |p| crate::walls::wall_line(p).is_some())) {
             if item(ui, tr!("Add a Point to the Wall Here", "Criar um ponto na parede aqui"), tr!("Double-click", "Duplo clique"), true) {
                 let now = self.now;
-                self.split_wall(id, at, now);
+                if self.in_run(id) {
+                    let run = self.scene.node(id).parent;
+                    self.split_run(run, at, now);
+                } else {
+                    self.split_wall(id, at, now);
+                }
             }
         }
         for (name, cmd) in [
@@ -568,15 +584,15 @@ impl App {
             Tool::Scale => (Icon::Scale, tr!("Scale", "Escala")),
             Tool::Rotate => (Icon::Rotate, tr!("Rotate", "Girar")),
             Tool::Block => (Icon::Block, tr!("Block", "Bloco")),
-            Tool::Wall => (Icon::Wall, tr!("Wall", "Parede")),
+            Tool::Wall => (Icon::Wall, tr!("Wall / fence", "Muro / cerca")),
             Tool::Room => (Icon::Room, tr!("Room", "Sala")),
             Tool::Floor => (Icon::Floor, tr!("Floor", "Piso")),
             Tool::Stairs => (Icon::Stairs, tr!("Stairs", "Escada")),
             Tool::Ramp => (Icon::Ramp, tr!("Ramp", "Rampa")),
-            Tool::Door => (Icon::Door, tr!("Door", "Porta")),
-            Tool::Window => (Icon::Window, tr!("Window", "Janela")),
+            Tool::Door => (Icon::Door, tr!("Door / window", "Porta / janela")),
             Tool::Hole => (Icon::Hole, tr!("Hole", "Vão")),
             Tool::Stamp => (Icon::Preset, "Preset"),
+            Tool::Brush => (Icon::Brush, tr!("Brush", "Pincel")),
         }
     }
 
@@ -959,8 +975,9 @@ impl App {
         let parts = self.selected_parts();
         let single = if sel.len() == 1 { Some(sel[0]) } else { None };
 
-        // The door or window that was clicked comes first.
+        // The door or window that was clicked comes first, then the points of a wall.
         self.opening_props(ui);
+        self.run_props(ui);
 
         // Name and kind
         if let Some(id) = single {
@@ -1043,8 +1060,14 @@ impl App {
             let pc = vec3_row(ui, tr!("Position", "Posição"), &mut pos, step, f32::MIN);
             let sc = vec3_row(ui, tr!("Size", "Tamanho"), &mut size, step, MIN_SIZE);
             let rc = vec3_row(ui, tr!("Rotation", "Rotação"), &mut rot, 1.0, f32::MIN);
-            let nc = ui.checkbox(&mut negative, tr!("Negative part (cuts on union)", "Peça negativa (corta ao unir)")).changed();
-            if pc || sc || rc || nc {
+            if ui
+                .checkbox(&mut negative, tr!("Negate", "Negar"))
+                .on_hover_text(tr!("The part becomes a cut in whatever it is in. Click the hole to make it a part again.", "A peça vira um recorte onde estiver encostada. Clique no buraco para ela voltar a ser peça."))
+                .changed()
+            {
+                self.acts.push(Act::Negate);
+            }
+            if pc || sc || rc {
                 self.begin_prop_edit();
                 if let Some(p) = self.scene.part_mut(id) {
                     p.pos = pos;
@@ -1052,7 +1075,6 @@ impl App {
                     if rc {
                         p.rot = Quat::from_euler(EulerRot::YXZ, rot.y.to_radians(), rot.x.to_radians(), rot.z.to_radians());
                     }
-                    p.negative = negative;
                 }
                 self.touch();
             }
@@ -1122,48 +1144,162 @@ impl App {
         });
     }
 
-    /// Size and position of the selected door or window.
+    /// Everything about the selected door or window, a hole or a solid one.
     fn opening_props(&mut self, ui: &mut egui::Ui) {
         let t = self.theme();
-        let Some((id, idx, neg)) = self.selected_opening() else { return };
-        let Some(wall) = self.scene.part(id) else { return };
+        let held = self.held_opening();
+        let solid = self.door_selected();
+        let Some((id, neg, idx)) = held else {
+            // A solid door that is not in any wall.
+            if let Some((id, m, d, _)) = solid {
+                section(ui, t, if d.door { tr!("DOOR", "PORTA") } else { tr!("WINDOW", "JANELA") });
+                let mut new = d;
+                opt_num(ui, t, tr!("Width", "Largura"), &mut new.w, 0.5..=500.0, 0.25);
+                opt_num(ui, t, tr!("Height", "Altura"), &mut new.h, 0.5..=500.0, 0.25);
+                top_row(ui, t, &mut new.top);
+                if new != d {
+                    self.begin_prop_edit();
+                    let mut at = m.at;
+                    at.pos += at.rot * Vec3::Y * ((new.h - d.h) * 0.5);
+                    self.change_door(id, at, new);
+                }
+            }
+            return;
+        };
+        let Some(wall) = self.scene.part(id).map(crate::recipe::uncut) else { return };
         // Measured along the opening itself, so it also works on a wall that was turned or tilted.
         let up = neg.axes()[1];
-        let sill0 = crate::layout::opening_sill(&neg, wall);
+        let sill0 = crate::layout::opening_sill(&neg, &wall);
         let on_wall = sill0.is_some();
         let sill0 = sill0.unwrap_or(0.0);
         // A door goes a little below the foot of the wall so no rim is left.
         let door = on_wall && sill0 < -0.05;
         let extra = if door { -sill0 } else { 0.0 };
-        section(ui, t, if door { tr!("DOOR", "PORTA") } else if on_wall { tr!("WINDOW", "JANELA") } else { tr!("HOLE", "BURACO") });
-        let (mut w, mut h, mut sill) = (neg.size.x, neg.size.y - extra, sill0);
+        let plain = crate::layout::is_opening(&neg);
+        let open = neg.open.unwrap_or_default();
+        section(ui, t, if !plain { tr!("CUT", "RECORTE") } else if door { tr!("DOOR", "PORTA") } else if on_wall { tr!("WINDOW", "JANELA") } else { tr!("HOLE", "BURACO") });
+        let (mut w, mut h, mut sill, mut new) = (neg.size.x, neg.size.y - extra, sill0.max(0.0), open);
         let mut changed = opt_num(ui, t, tr!("Width", "Largura"), &mut w, 0.25..=500.0, 0.25).changed();
         changed |= opt_num(ui, t, tr!("Height", "Altura"), &mut h, 0.25..=500.0, 0.25).changed();
-        if on_wall && !door {
-            changed |= opt_num(ui, t, tr!("Sill", "Peitoril"), &mut sill, -500.0..=500.0, 0.25)
-                .on_hover_text(tr!("Height of the bottom of the window above the foot of the wall", "Altura da base da janela acima do pé da parede"))
+        if on_wall {
+            changed |= opt_num(ui, t, tr!("Above the floor", "Acima do chão"), &mut sill, 0.0..=500.0, 0.25)
+                .on_hover_text(tr!("Height of its bottom above the foot of the wall. At 0 it is a door.", "Altura da base acima do pé da parede. Em 0 ela é uma porta."))
                 .changed();
         }
-        if changed {
+        if plain && on_wall {
+            top_row(ui, t, &mut new.top);
+        }
+        let mut negate = idx.is_some();
+        let flip = ui
+            .checkbox(&mut negate, tr!("Negate", "Negar"))
+            .on_hover_text(tr!("On: opens the wall. Off: a solid piece set in it.", "Ligado: abre a parede. Desligado: uma peça sólida encaixada nela."))
+            .changed();
+        if plain && idx.is_some() {
+            let thick = crate::layout::reach(&wall, neg.axes()[2]) * 2.0;
+            let mut through = new.deep.map_or(true, |d| d >= thick - 0.01);
+            if ui.checkbox(&mut through, tr!("Goes through the wall", "Atravessa a parede")).changed() {
+                new.deep = (!through).then_some((thick * 0.5).max(0.05));
+            }
+            if let Some(d) = new.deep.as_mut().filter(|_| !through) {
+                opt_num(ui, t, tr!("Depth", "Profundidade"), d, 0.05..=thick.max(0.1), 0.05);
+            }
+        }
+        changed |= new != open;
+        if flip {
+            self.acts.push(Act::Negate);
+        } else if changed {
             self.begin_prop_edit();
             let mut n = neg.clone();
             n.size.x = w;
-            n.size.y = h + extra;
-            // The bottom stays where it is (or follows the sill); the height grows upwards.
-            let lift = if on_wall && !door { sill - sill0 } else { 0.0 };
-            n.pos += up * ((n.size.y - neg.size.y) * 0.5 + lift);
-            self.change_opening(id, idx, n);
+            if on_wall {
+                // The bottom stays where it is (or follows the sill); the height grows upwards.
+                let low = if sill < 0.01 { -0.1 } else { sill };
+                let mid0 = sill0 + neg.size.y * 0.5;
+                n.size.y = sill + h - low;
+                n.pos += up * ((low + sill + h) * 0.5 - mid0);
+            } else {
+                n.size.y = h;
+                n.pos += up * ((h - neg.size.y) * 0.5);
+            }
+            if plain {
+                n.open = Some(new);
+                crate::layout::set_depth(&mut n, &wall);
+                crate::doors::shape(&mut n);
+            }
+            match (idx, solid) {
+                (Some(idx), _) => self.change_opening(id, idx, n),
+                (None, Some((door, ..))) => {
+                    let (d, at) = crate::doors::from_hole(&n, &wall);
+                    self.change_door(door, at, d);
+                }
+                _ => {}
+            }
         }
         ui.add_space(2.0);
-        ui.horizontal(|ui| {
-            if ui.button(tr!("Remove", "Remover")).on_hover_text("Del").clicked() {
-                self.remove_selected_opening();
-            }
-        });
+        if idx.is_some() {
+            ui.horizontal(|ui| {
+                if ui.button(tr!("Remove", "Remover")).on_hover_text("Del").clicked() {
+                    self.remove_selected_opening();
+                }
+            });
+        }
         ui.label(
             egui::RichText::new(tr!("Drag it in the scene to move it, even onto another wall. The balls pull its sides.", "Arraste na cena para mover, até para outra parede. As bolinhas puxam os lados."))
                 .size(11.5)
                 .color(t.text_dim),
+        );
+    }
+
+    /// Style, measures and points of the selected wall or fence.
+    fn run_props(&mut self, ui: &mut egui::Ui) {
+        let Some((id, _, run)) = self.run_selected() else { return };
+        let t = self.theme();
+        section(ui, t, tr!("WALL", "MURO"));
+        let (mut new, mut from) = (run.clone(), run.same());
+        opt_row(ui, t, tr!("Style", "Estilo"), |ui| {
+            egui::ComboBox::from_id_salt("run_style").width(112.0).selected_text(new.style.name()).show_ui(ui, |ui| {
+                for s in crate::walls::WallStyle::ALL {
+                    ui.selectable_value(&mut new.style, s, s.name());
+                }
+            });
+        });
+        if new.style != run.style && [run.h, run.t] == run.style.size() {
+            // Still at its usual measures: it takes the ones of the new style.
+            [new.h, new.t] = new.style.size();
+        }
+        opt_num(ui, t, tr!("Height", "Altura"), &mut new.h, 0.2..=500.0, 0.25);
+        opt_num(ui, t, tr!("Thickness", "Espessura"), &mut new.t, 0.1..=50.0, 0.1);
+        if new.style == crate::walls::WallStyle::Fence {
+            opt_num(ui, t, tr!("Posts every", "Postes a cada"), &mut new.posts, 1.0..=100.0, 0.25);
+        }
+        let mut closed = run.closed;
+        if run.pts.len() > 2 && ui.checkbox(&mut closed, tr!("Closed all around", "Fechado em volta")).changed() {
+            (new, from) = new.with_closed(closed);
+        }
+        if new != run {
+            self.begin_prop_edit();
+            self.change_run(id, new, from);
+        }
+        let n = run.pts.len();
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new(trf!("{n} points", "{n} pontos")).size(12.0).color(t.text_dim));
+            let picked = self.picked_point().is_some() && n > 2;
+            if ui
+                .add_enabled(picked, egui::Button::new(tr!("Remove point", "Remover ponto")))
+                .on_hover_text("Del")
+                .on_disabled_hover_text(tr!("Click a white ball first", "Clique antes numa bolinha branca"))
+                .clicked()
+            {
+                self.remove_run_point();
+            }
+        });
+        ui.label(
+            egui::RichText::new(tr!(
+                "White balls move its points; blue diamonds, or a double click on the wall, make new ones.",
+                "As bolinhas brancas movem os pontos; os losangos azuis, ou um duplo clique no muro, criam novos."
+            ))
+            .size(11.5)
+            .color(t.text_dim),
         );
     }
 
@@ -1325,14 +1461,17 @@ impl App {
                         vec![
                             (trf!("Hold {}", "Segurar {}", k(Cmd::BuildWheel)), tr!("Build wheel: point at a piece and let go. Right-click keeps it in the favorites", "Roda de construir: aponte para a peça e solte. Botão direito põe nos favoritos")),
                             (trf!("Tap {}", "Tocar {}", k(Cmd::BuildWheel)), tr!("Pick the last piece again", "Pegar de novo a última peça")),
-                            (tr!("1 to 0", "1 a 0").into(), tr!("Block, wall, presets, room, floor, stairs, ramp, door, window, hole", "Bloco, parede, presets, sala, piso, escada, rampa, porta, janela, vão")),
-                            (tr!("Drag, let go, pull, click", "Arrastar, soltar, puxar, clicar").into(), tr!("Base and then height of a block, a ramp or stairs", "Base e depois altura de um bloco, rampa ou escada")),
+                            (tr!("1 to 0", "1 a 0").into(), tr!("Block, wall or fence, presets, room, floor, stairs, ramp, door or window, preset brush, hole", "Bloco, muro ou cerca, presets, sala, piso, escada, rampa, porta ou janela, pincel de presets, vão")),
+                            (tr!("Drag and let go", "Arrastar e soltar").into(), tr!("Places the block, room, floor, ramp or stairs", "Coloca o bloco, sala, piso, rampa ou escada")),
                             (tr!("Stairs over a platform", "Escada sobre uma plataforma").into(), tr!("They stop at its side, as tall as it", "Param no lado dela, na mesma altura")),
                             (tr!("Yellow lines", "Linhas amarelas").into(), tr!("Lined up with another part; Alt ignores them", "Alinhado com outra peça; Alt ignora")),
-                            (trf!("Hold {lift} while drawing", "Segurar {lift} ao desenhar"), tr!("Pull the height of a wall, room or floor", "Puxar a altura de uma parede, sala ou piso")),
+                            (trf!("Hold {lift} while drawing", "Segurar {lift} ao desenhar"), tr!("Change the height; in a cut, how deep it goes", "Mudar a altura; num recorte, a profundidade")),
                             (trf!("Hold {}", "Segurar {}", k(Cmd::Align)), tr!("What you draw or drag takes the rotation of the part under the mouse", "O que você desenha ou arrasta pega a rotação da peça sob o mouse")),
-                            (tr!("Balls at the ends of a wall", "Bolinhas nas pontas da parede").into(), tr!("Pull the corner; the walls joined there come along", "Puxam o canto; as paredes ligadas ali vão junto")),
-                            (tr!("Double-click a wall", "Duplo clique na parede").into(), tr!("New point, to bend it there", "Ponto novo, para dobrar ali")),
+                            (trf!("{} again", "{} de novo", k(Cmd::ToolWall)), tr!("Next style: stone wall, fence, plain wall, low wall, battlements", "Próximo estilo: muro, cerca, parede lisa, mureta, muralha")),
+                            (tr!("White balls of a wall or fence", "Bolinhas brancas do muro ou cerca").into(), tr!("Pull its points; Del takes out the one picked", "Puxam os pontos; Del tira o escolhido")),
+                            (tr!("Blue diamonds, or double-click", "Losangos azuis, ou duplo clique").into(), tr!("New point, to bend the wall there", "Ponto novo, para dobrar o muro ali")),
+                            (tr!("Doors and windows", "Portas e janelas").into(), tr!("On the floor of the wall it is a door, higher up a window", "No chão da parede é porta, mais alto é janela")),
+                            (k(Cmd::ToolBrush), tr!("Preset brush: hold and sweep; Ctrl erases, Shift + wheel changes the size", "Pincel de presets: segure e passe; Ctrl apaga, Shift + roda muda o tamanho")),
                         ],
                     ),
                     (
@@ -1570,7 +1709,6 @@ impl App {
 
                     section(ui, t, tr!("DRAWING", "DESENHO"));
                     for (o, tip) in [
-                        (Opt::Pull, tr!("Blocks, ramps and stairs: drag the base, let go, pull the height and click. Off: they use the height of the bar.", "Blocos, rampas e escadas: arraste a base, solte, puxe a altura e clique. Desligado: usam a altura da barra.")),
                         (Opt::Surface, tr!("The same as holding the align key all the time", "O mesmo que segurar a tecla de alinhar o tempo todo")),
                         (Opt::Cut, tr!("Blocks and ramps you draw open a hole in whatever they go through", "Blocos e rampas que você desenha abrem um buraco no que atravessam")),
                     ] {

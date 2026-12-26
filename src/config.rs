@@ -31,8 +31,6 @@ pub struct Config {
     pub snap_vertex: bool,
     /// Vertices left on top of each other become one.
     pub auto_merge: bool,
-    /// After its base, a block asks for its height with the mouse.
-    pub pull_height: bool,
     /// What is drawn follows the part under the mouse without holding the key.
     pub follow_surface: bool,
     /// What is drawn cuts instead of adding.
@@ -67,6 +65,8 @@ pub struct Config {
     pub music_volume: f32,
     pub music_album: String,
     pub music_track: usize,
+    /// The brush that scatters presets.
+    pub brush: crate::brush::Brush,
     /// Pieces kept in the favorites of the build wheel, and the last one used.
     pub favorites: Vec<String>,
     pub last_piece: String,
@@ -93,7 +93,6 @@ impl Default for Config {
             guides: true,
             snap_vertex: true,
             auto_merge: false,
-            pull_height: true,
             follow_surface: false,
             cut_mode: false,
             show_stats: false,
@@ -115,6 +114,7 @@ impl Default for Config {
             music_volume: 0.5,
             music_album: crate::audio::AUTUMN.into(),
             music_track: 0,
+            brush: Default::default(),
             favorites: Vec::new(),
             last_piece: "block".into(),
             show_explorer: true,

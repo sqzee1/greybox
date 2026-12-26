@@ -11,7 +11,6 @@ use crate::keys::Cmd;
 use crate::panels::{self, accent_btn, action_btn, mini_btn, palette_grid, rgb, section, semi, sep, toggle_btn, tool_btn, xyz_row, ISLAND_R};
 use crate::presets::{self, Rand};
 use crate::theme::{mix, Theme};
-use crate::viewport::Drag;
 use crate::weather::{Shade, WEATHERS};
 use eframe::egui::{self, pos2, vec2, Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, StrokeKind};
 
@@ -99,11 +98,19 @@ fn opt(ui: &mut egui::Ui, t: &Theme, label: &str, v: &mut f32, range: std::ops::
     r
 }
 
+/// How deep a hole goes: right through, or this much.
+fn depth_opt(ui: &mut egui::Ui, t: &Theme, p: &mut crate::layout::Params) {
+    ui.checkbox(&mut p.through, tr!("Goes through", "Atravessa")).on_hover_text(tr!("Off: the hole is only as deep as you say", "Desligado: o buraco vai só até a profundidade que você disser"));
+    if !p.through {
+        opt(ui, t, tr!("Depth", "Profundidade"), &mut p.deep, 0.05..=500.0, 0.05);
+    }
+}
+
 impl App {
     /// Works out where things go, before the 3D view is drawn.
     pub fn shell_metrics(&mut self, ctx: &egui::Context) {
         let w = ctx.screen_rect().width();
-        let right_open = self.preset_open().is_some() || !self.sel.is_empty();
+        let right_open = self.preset_open().is_some() || self.tool == Tool::Brush || !self.sel.is_empty();
         let s = &mut self.shell;
         s.second_row = s.left_w + s.bar_w + s.right_w + 2.0 * EDGE + 2.0 * GAP > w;
         s.top = EDGE + BAR_H + GAP + if s.second_row { BAR_H + GAP } else { 0.0 };
@@ -113,7 +120,7 @@ impl App {
     /// Preset whose settings show on the right.
     fn preset_open(&self) -> Option<usize> {
         let i = self.preset_sel.filter(|i| *i < self.presets.len())?;
-        (self.tool == Tool::Stamp || (self.library && self.sel.is_empty())).then_some(i)
+        (matches!(self.tool, Tool::Stamp | Tool::Brush) || (self.library && self.sel.is_empty())).then_some(i)
     }
 
     pub fn shell(&mut self, ctx: &egui::Context) {
@@ -357,20 +364,26 @@ impl App {
     fn dock(&mut self, ctx: &egui::Context) {
         let t = self.theme();
         let screen = ctx.screen_rect();
-        let tools: [(Tool, &str, Cmd); 13] = [
+        let tools: [(Tool, &str, Cmd); 12] = [
             (Tool::Select, tr!("Select and drag parts", "Selecionar e arrastar peças"), Cmd::ToolSelect),
             (Tool::Move, tr!("Move along the axes with the arrows", "Mover nos eixos com as setas"), Cmd::ToolMove),
             (Tool::Scale, tr!("Scale: resize", "Escala: redimensionar"), Cmd::ToolScale),
             (Tool::Rotate, tr!("Rotate", "Girar"), Cmd::ToolRotate),
             (Tool::Block, tr!("Block: on the ground, on top of a part or on a wall", "Bloco: no chão, sobre uma peça ou numa parede"), Cmd::ToolBlock),
             (Tool::Ramp, tr!("Ramp", "Rampa"), Cmd::ToolRamp),
-            (Tool::Wall, tr!("Wall, point by point", "Parede, ponto a ponto"), Cmd::ToolWall),
+            (Tool::Wall, tr!("Wall or fence, point by point", "Muro ou cerca, ponto a ponto"), Cmd::ToolWall),
             (Tool::Room, tr!("Room with four walls", "Sala com quatro paredes"), Cmd::ToolRoom),
             (Tool::Floor, tr!("Floor", "Piso"), Cmd::ToolFloor),
             (Tool::Stairs, tr!("Stairs", "Escada"), Cmd::ToolStairs),
-            (Tool::Door, tr!("Door: cut into a wall. Drag an existing door to move it.", "Porta: aberta numa parede. Arraste uma porta existente para movê-la."), Cmd::ToolDoor),
-            (Tool::Window, tr!("Window: cut anywhere on a wall, floor or ceiling. Drag an existing one to move it.", "Janela: em qualquer ponto de uma parede, piso ou teto. Arraste uma existente para movê-la."), Cmd::ToolWindow),
-            (Tool::Hole, tr!("Hole: drag a rectangle on any face and it is cut through. Drag an existing one to move it.", "Vão: arraste um retângulo em qualquer face e ele é furado. Arraste um existente para movê-lo."), Cmd::ToolHole),
+            (
+                Tool::Door,
+                tr!(
+                    "Door or window: on the floor of a wall it is a door, higher up a window. Drag an existing one to move it.",
+                    "Porta ou janela: no chão da parede é porta, mais alto é janela. Arraste uma existente para movê-la."
+                ),
+                Cmd::ToolDoor,
+            ),
+            (Tool::Hole, tr!("Hole: drag a rectangle on any face and it is cut, through or as deep as you want. Drag an existing one to move it.", "Vão: arraste um retângulo em qualquer face e ele é furado, até o outro lado ou na profundidade que quiser. Arraste um existente para movê-lo."), Cmd::ToolHole),
         ];
         let editing = self.edit.is_some();
         let mut wheel = None;
@@ -421,6 +434,16 @@ impl App {
                 if resp.clicked() {
                     self.acts.push(Act::Library);
                 }
+                let on = self.tool == Tool::Brush;
+                let tip = self.tip(tr!("Brush: sweep to scatter presets over the scene", "Pincel: passe para espalhar presets pela cena"), Cmd::ToolBrush);
+                let (r, resp) = btn(ui, Icon::Brush, on, &tip);
+                if on {
+                    active = Some(r);
+                }
+                if resp.clicked() {
+                    self.exit_edit();
+                    self.acts.push(Act::Tool(if on { Tool::Select } else { Tool::Brush }));
+                }
                 let (r, resp) = btn(ui, Icon::Wheel, false, &self.wheel_tip());
                 if resp.clicked() {
                     wheel = Some(r.center());
@@ -460,6 +483,7 @@ impl App {
         let (mut cutting, mut flip_cut) = (self.cfg.cut_mode, false);
         let cut_tip = self.tip(tr!("Subtract: what you draw cuts everything it goes through", "Subtrair: o que você desenha recorta tudo que atravessa"), Cmd::CutMode);
         let at = pos2(self.shell.dock.center().x, self.shell.dock.top() - GAP);
+        let mut brush = self.cfg.brush.clone();
         let p = &mut self.params;
         let (rect, _) = float(ctx, t, "island_options", at, Align2::CENTER_BOTTOM, 5, |ui| {
             panels::row(ui, |ui| {
@@ -471,10 +495,10 @@ impl App {
                 if tool == Tool::Block {
                     opt(ui, t, tr!("Height", "Altura"), &mut p.block_h, 0.1..=500.0, 0.25);
                 }
-                if matches!(tool, Tool::Wall | Tool::Room | Tool::Stairs | Tool::Ramp) {
+                if matches!(tool, Tool::Room | Tool::Stairs | Tool::Ramp) {
                     opt(ui, t, tr!("Height", "Altura"), &mut p.height, 0.1..=500.0, 0.25);
                 }
-                if matches!(tool, Tool::Wall | Tool::Room) {
+                if tool == Tool::Room {
                     opt(ui, t, tr!("Thickness", "Espessura"), &mut p.thickness, 0.1..=50.0, 0.1);
                 }
                 match tool {
@@ -484,7 +508,12 @@ impl App {
                                 ui.selectable_value(&mut p.wall_style, s, s.name());
                             }
                         });
-                        ui.checkbox(&mut p.extend, tr!("Close corners", "Fechar cantos"));
+                        let size = &mut p.walls[p.wall_style.index()];
+                        opt(ui, t, tr!("Height", "Altura"), &mut size[0], 0.2..=500.0, 0.25);
+                        opt(ui, t, tr!("Thickness", "Espessura"), &mut size[1], 0.1..=50.0, 0.1);
+                        if p.wall_style == crate::walls::WallStyle::Fence {
+                            opt(ui, t, tr!("Posts every", "Postes a cada"), &mut p.posts, 1.0..=100.0, 0.25);
+                        }
                     }
                     Tool::Room => {
                         ui.checkbox(&mut p.room_floor, tr!("Floor", "Piso"));
@@ -494,19 +523,33 @@ impl App {
                         opt(ui, t, tr!("Step", "Degrau"), &mut p.step, 0.1..=20.0, 0.05);
                     }
                     Tool::Door => {
-                        opt(ui, t, tr!("Width", "Largura"), &mut p.door_w, 0.5..=100.0, 0.25);
-                        opt(ui, t, tr!("Height", "Altura"), &mut p.door_h, 0.5..=100.0, 0.25);
-                    }
-                    Tool::Window => {
-                        opt(ui, t, tr!("Width", "Largura"), &mut p.win_w, 0.5..=100.0, 0.25);
-                        opt(ui, t, tr!("Height", "Altura"), &mut p.win_h, 0.5..=100.0, 0.25);
-                        ui.checkbox(&mut p.win_fixed, tr!("Fixed sill", "Peitoril fixo")).on_hover_text(tr!(
-                            "Off: the window goes where you click. On: always at the sill height.",
-                            "Desligado: a janela fica onde você clicar. Ligado: sempre na altura do peitoril."
-                        ));
-                        if p.win_fixed {
-                            opt(ui, t, tr!("Sill", "Peitoril"), &mut p.win_sill, 0.0..=100.0, 0.25);
+                        for (name, w, h) in [(tr!("Door", "Porta"), &mut p.door_w, &mut p.door_h), (tr!("Window", "Janela"), &mut p.win_w, &mut p.win_h)] {
+                            panels::field_label(ui, egui::RichText::new(name).size(12.0), None, t.text_dim);
+                            for (v, tip) in [(w, tr!("Width", "Largura")), (h, tr!("Height", "Altura"))] {
+                                ui.add_sized([42.0, panels::FIELD_H], egui::DragValue::new(v).range(0.5..=100.0).speed(0.25).max_decimals(2)).on_hover_text(tip);
+                            }
+                            ui.add_space(4.0);
                         }
+                        egui::ComboBox::from_id_salt("door_top").width(72.0).selected_text(p.top.name()).show_ui(ui, |ui| {
+                            for s in crate::doors::Top::ALL {
+                                ui.selectable_value(&mut p.top, s, s.name());
+                            }
+                        });
+                        sep(ui, t);
+                        ui.checkbox(&mut p.negate, tr!("Negate", "Negar")).on_hover_text(tr!(
+                            "On: opens the wall. Off: a solid door or window, set in the wall.",
+                            "Ligado: abre a parede. Desligado: uma porta ou janela sólida, encaixada na parede."
+                        ));
+                        if p.negate {
+                            depth_opt(ui, t, p);
+                        }
+                    }
+                    Tool::Hole => depth_opt(ui, t, p),
+                    Tool::Brush => {
+                        opt(ui, t, tr!("Size", "Tamanho"), &mut brush.radius, 0.5..=200.0, 0.1);
+                        opt(ui, t, tr!("Density", "Densidade"), &mut brush.density, 0.05..=60.0, 0.05);
+                        opt(ui, t, tr!("Gap", "Espaço"), &mut brush.gap, -20.0..=100.0, 0.05);
+                        ui.checkbox(&mut brush.erase, tr!("Eraser", "Borracha")).on_hover_text(tr!("Takes out only what the brush painted · or hold Ctrl", "Tira só o que o pincel pintou · ou segure Ctrl"));
                     }
                     Tool::Stamp => {
                         turn = ui.button(tr!("Rotate 90°", "Girar 90°")).on_hover_text(&rotate).clicked();
@@ -520,17 +563,17 @@ impl App {
                 if matches!(tool, Tool::Floor) || (tool == Tool::Room && (p.room_floor || p.room_ceiling)) {
                     opt(ui, t, tr!("Floor thickness", "Espessura do piso"), &mut p.floor, 0.1..=50.0, 0.1);
                 }
-                if matches!(tool, Tool::Door | Tool::Window | Tool::Hole) {
-                    if tool == Tool::Hole {
-                        panels::field_label(ui, egui::RichText::new(tr!("Drag a rectangle on a wall, floor or ceiling", "Arraste um retângulo numa parede, piso ou teto")).size(12.0), None, t.text_dim);
-                    }
+                if matches!(tool, Tool::Door | Tool::Hole) {
                     return;
+                }
+                if cutting && tool == Tool::Block {
+                    depth_opt(ui, t, p);
                 }
                 opt(ui, t, tr!("Level Y", "Nível Y"), &mut p.base_y, -1000.0..=1000.0, 0.5).on_hover_text(tr!(
                     "Height at which the floor plan is drawn. In the 3D view, drawing on top of a part uses its height.",
                     "Altura em que a planta é desenhada. Na vista 3D, desenhar sobre o topo de uma peça usa a altura dela."
                 ));
-                if tool != Tool::Stamp {
+                if !matches!(tool, Tool::Stamp | Tool::Brush) {
                     sep(ui, t);
                     piece_color(ui, t, &mut p.color);
                 }
@@ -542,6 +585,14 @@ impl App {
         });
         self.shell.stack_top = rect.top();
         self.shell.options = rect;
+        if brush != self.cfg.brush {
+            self.cfg.brush = brush;
+            self.cfg.save();
+        }
+        if tool == Tool::Wall {
+            // The run being drawn follows what is chosen here.
+            self.restyle_laid();
+        }
         if flip_cut {
             self.acts.push(Act::Flip(Opt::Cut));
         }
@@ -606,9 +657,13 @@ impl App {
                         for &i in row {
                             let resp = self.preset_tile(ui, i, vec2(w, 88.0));
                             if resp.clicked() {
-                                self.acts.push(Act::Stamp(i));
-                                // Picked: out of the way of the scene.
-                                close = true;
+                                if self.tool == Tool::Brush {
+                                    self.toggle_brush_preset(i);
+                                } else {
+                                    self.acts.push(Act::Stamp(i));
+                                    // Picked: out of the way of the scene.
+                                    close = true;
+                                }
                             }
                             let id = format!("preset:{}", self.presets[i].name);
                             resp.context_menu(|ui| {
@@ -676,7 +731,8 @@ impl App {
         let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
         let hov = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), 0.12);
         let chosen = self.preset_sel == Some(i);
-        let active = chosen && self.tool == Tool::Stamp;
+        let brushing = self.tool == Tool::Brush;
+        let active = if brushing { self.cfg.brush.palette.iter().any(|b| b.0 == preset.name) } else { chosen && self.tool == Tool::Stamp };
         let p = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
         p.rect_filled(rect, 9.0, if active { mix(t.card(), t.accent, 0.3) } else { mix(t.card(), t.hover, hov) });
         if active || chosen || hov > 0.0 {
@@ -699,7 +755,11 @@ impl App {
         if preset.rand != Rand::default() {
             info += tr!(" · varies", " · varia");
         }
-        resp.on_hover_text(format!("{}\n{info}\n\n{}", preset.name, tr!("Click to pick it, then click in the scene to place it", "Clique para escolher e depois clique na cena para colocar")))
+        resp.on_hover_text(format!("{}\n{info}\n\n{}", preset.name, if brushing {
+            tr!("Click to put it in the brush or take it out", "Clique para pôr no pincel ou tirar")
+        } else {
+            tr!("Click to pick it, then click in the scene to place it", "Clique para escolher e depois clique na cena para colocar")
+        }))
     }
 
     // ---- sides -------------------------------------------------------------
@@ -750,16 +810,21 @@ impl App {
         let most = self.side_room(screen.right() - EDGE - PROPS_W, screen.right(), screen.bottom() - hint).max(160.0);
         let at = pos2(screen.right() - EDGE - PROPS_W, self.shell.top);
         let preset = self.preset_open();
-        let id = if preset.is_some() { "island_preset" } else { "island_props" };
+        let brush = self.tool == Tool::Brush;
+        let id = if brush { "island_brush" } else if preset.is_some() { "island_preset" } else { "island_props" };
         float(ctx, t, id, at, Align2::LEFT_TOP, 9, |ui| {
             ui.set_width(PROPS_W - 18.0);
             // Without this the area keeps the height it had with another selection.
             ui.set_max_height(most);
-            let title = if preset.is_some() { tr!("Preset", "Preset") } else { tr!("Properties", "Propriedades") };
+            let title = if brush { tr!("Brush", "Pincel") } else if preset.is_some() { tr!("Preset", "Preset") } else { tr!("Properties", "Propriedades") };
             panels::panel_title(ui, t, title, |_| {});
             egui::ScrollArea::vertical().id_salt(id).max_height(most - 50.0).auto_shrink([false, true]).show(ui, |ui| {
                 panels::scroll_body(ui, |ui| match preset {
-                    Some(i) => self.preset_props(ui, i),
+                    _ if brush => self.brush_props(ui),
+                    Some(i) => {
+                        self.preset_props(ui, i);
+                        self.brush_props(ui);
+                    }
                     None => self.properties(ui),
                 })
             });
@@ -876,7 +941,7 @@ impl App {
             let k = self.keys.text(c);
             if k.is_empty() { tr!("no key", "sem tecla").to_string() } else { k }
         };
-        let carrying = matches!(self.tool, Tool::Select | Tool::Door | Tool::Window | Tool::Hole) && (self.hover_open.is_some() || self.selected_opening().is_some());
+        let carrying = matches!(self.tool, Tool::Select | Tool::Door | Tool::Hole) && (self.hover_open.is_some() || self.selected_opening().is_some());
         if self.edit.is_some() {
             use crate::editmesh::{Elem::*, MeshOp};
             use crate::modal::Op;
@@ -896,12 +961,6 @@ impl App {
                 "{modes}: vertices, edges, faces · click picks, Shift adds, Alt + click picks the loop · drag moves · {g}, {r}, {s}: move, rotate, scale · {ext} extrude · {ins} inset · {bev} bevel · {cut} loop cut · {knife} knife · {fill} fill · {menu} delete · {tab} finishes",
                 "{modes}: vértices, arestas, faces · clique escolhe, Shift soma, Alt + clique pega o laço · arrastar move · {g}, {r}, {s}: mover, girar, escalar · {ext} extrudar · {ins} inset · {bev} chanfro · {cut} corte em anel · {knife} faca · {fill} preencher · {menu} excluir · {tab} conclui"
             )
-        } else if matches!(self.drag, Drag::Pull { .. }) {
-            tr!(
-                "Move the mouse to pull the height · mouse wheel: one step at a time · click or Enter confirms · right-click or Esc starts over",
-                "Mova o mouse para puxar a altura · roda do mouse: um passo por vez · clique ou Enter confirma · botão direito ou Esc recomeça"
-            )
-            .to_string()
         } else if carrying {
             tr!(
                 "Drag the hole to move it along the wall or onto another wall · the balls change its size · click selects it · Del closes it · Alt ignores it",
@@ -911,7 +970,7 @@ impl App {
         } else {
             use crate::modal::Op;
             let mut s = self.tool.hint().replace("{key}", &self.cfg.lift_key).replace("{align}", &key(Cmd::Align));
-            for (name, c) in [("{move}", Cmd::Do(Op::Move)), ("{turn}", Cmd::Do(Op::Rotate)), ("{scale}", Cmd::Do(Op::Scale)), ("{mesh}", Cmd::EditMesh)] {
+            for (name, c) in [("{move}", Cmd::Do(Op::Move)), ("{turn}", Cmd::Do(Op::Rotate)), ("{scale}", Cmd::Do(Op::Scale)), ("{mesh}", Cmd::EditMesh), ("{wall}", Cmd::ToolWall), ("{less}", Cmd::GridDown), ("{more}", Cmd::GridUp)] {
                 s = s.replace(name, &key(c));
             }
             let wheel = self.keys.text(Cmd::BuildWheel);

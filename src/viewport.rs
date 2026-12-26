@@ -88,23 +88,24 @@ pub enum Drag {
     /// With a `frame`, everything is drawn in that frame's own space.
     /// `on`: the part it was started over.
     Draw { start: Vec3, y: f32, plane: Option<Plane>, frame: Option<Align>, on: Option<Id> },
-    /// The base is drawn and the mouse, button up, pulls the height from `h0`.
-    /// `thick`: how thick the part it was drawn on is.
-    Pull { start: Vec3, end: Vec3, y: f32, plane: Option<Plane>, frame: Option<Align>, thick: Option<f32>, h0: f32, t0: Option<f32>, wheel: f32 },
     /// Pressed on an element of a mesh; `was`: it was already picked.
     EditPress { start: Pos2, el: Option<(usize, El)>, was: bool },
     /// Pulling the corner where these walls meet: each as it was, and whether
     /// it is its second point that moves.
     WallEnd { before: Scene, at: Vec3, to: Vec3, walls: Vec<(Id, Part, bool)>, targets: Rc<Targets>, pushed: bool },
+    /// Pulling a point of a wall or fence.
+    RunPoint(Box<crate::drawing::RunDrag>),
+    /// Sweeping with the preset brush.
+    Brush(Box<crate::brush::Stroke>),
     /// Pressed on a door or window: a click selects it, moving the mouse starts carrying it.
     OpenPress { start: Pos2, id: Id, idx: usize },
     /// Carrying a door or window to another spot. `before` is the scene with
     /// the opening still in place and `off` keeps it from jumping under the mouse.
     /// `tilted`: it follows a turned part, and keeps doing so wherever it goes.
-    /// `from`: the part it was in.
-    Opening { before: Scene, from: Id, name: String, neg: Part, door: bool, off: Vec2, tilted: bool },
+    /// `from`: the part it was in. `solid`: it is a solid door, and which.
+    Opening { before: Scene, from: Id, name: String, neg: Part, door: bool, off: Vec2, tilted: bool, solid: Option<Tree> },
     /// Pulling one side of a cut, from `at` along that axis of it.
-    OpenSize { before: Scene, id: Id, name: String, neg: Part, axis: usize, side: f32, at: Vec3, t0: f32 },
+    OpenSize { before: Scene, id: Id, name: String, neg: Part, axis: usize, side: f32, at: Vec3, t0: f32, solid: Option<Tree> },
 }
 
 impl Drag {
@@ -113,6 +114,7 @@ impl Drag {
         match self {
             Drag::Free { pushed, .. } | Drag::WallEnd { pushed, .. } => *pushed,
             Drag::Axis(d) => d.pushed,
+            Drag::RunPoint(d) => d.pushed,
             _ => false,
         }
     }
@@ -440,6 +442,10 @@ impl App {
         }
         let [id] = self.sel[..] else { return Vec::new() };
         let Some(p) = self.scene.part(id) else { return Vec::new() };
+        // The points of a run say where it goes; a stretch of it has no sides to pull.
+        if self.run_selected().is_some() {
+            return Vec::new();
+        }
         let wall = self.wall_selected().is_some();
         let center = self.fx.gliding(id).map_or(p.pos, |m| m.transform_point3(p.pos));
         let px = self.cam.world_per_px(center, v.rect.height());
@@ -462,6 +468,16 @@ impl App {
         (0..balls.len())
             .filter(|i| v.project(balls[*i].2).map_or(false, |s| s.distance(mouse) < 10.0))
             .min_by(|a, b| balls[*a].2.distance(eye).total_cmp(&balls[*b].2.distance(eye)))
+    }
+
+    /// The point of the selected run under the mouse; after its points come the
+    /// middles of its stretches.
+    fn run_ball_at(&self, v: &Vp, mouse: Pos2) -> Option<usize> {
+        if self.tool != Tool::Select || self.modal.is_some() {
+            return None;
+        }
+        let (pts, mids) = self.run_balls();
+        pts.iter().chain(&mids).position(|p| v.project(*p).map_or(false, |s| s.distance(mouse) < 11.0))
     }
 
     /// The end of the selected wall under the mouse.
@@ -869,13 +885,14 @@ impl App {
         }
         match &self.drag {
             Drag::Free { pushed: true, .. } | Drag::Opening { .. } | Drag::WallEnd { pushed: true, .. } => Handling::Move,
+            Drag::RunPoint(d) if d.pushed => Handling::Move,
             Drag::Axis(d) if d.pushed => match d.kind {
                 AxisKind::Move => Handling::Move,
                 AxisKind::Scale => Handling::Stretch,
                 AxisKind::Rotate => Handling::Turn,
             },
-            Drag::Draw { .. } | Drag::Pull { .. } | Drag::OpenSize { .. } => Handling::Stretch,
-            _ if self.wall_from.is_some() && !self.preview.is_empty() => Handling::Stretch,
+            Drag::Draw { .. } | Drag::OpenSize { .. } => Handling::Stretch,
+            _ if self.laying.is_some() && !self.preview.is_empty() => Handling::Stretch,
             _ => Handling::None,
         }
     }
@@ -942,7 +959,7 @@ impl App {
                 self.speed_scroll_t = now;
                 self.say(trf!("Camera speed: {speed:.0}", "Velocidade da câmera: {speed:.0}"), false, now);
             }
-        } else if self.modal.as_ref().map_or(false, |m| m.takes_wheel()) || matches!(self.drag, Drag::Pull { .. }) {
+        } else if self.modal.as_ref().map_or(false, |m| m.takes_wheel()) || (self.tool == Tool::Brush && inp.mods.shift) {
             // The wheel changes a number of what is being done.
         } else if over && inp.scroll != 0.0 && now - self.speed_scroll_t > 0.5 {
             if let (Some(p), Some((o, d))) = (inp.pos, ray) {
@@ -1017,11 +1034,15 @@ impl App {
         let multi = inp.mods.shift || inp.mods.command;
         if matches!(self.drag, Drag::None) {
             let end = if over { self.wall_ball_at(v, mouse) } else { None };
-            let ball = if over && end.is_none() { self.ball_at(v, mouse) } else { None };
-            let busy = end.is_some() || ball.is_some();
+            let point = if over { self.run_ball_at(v, mouse) } else { None };
+            let ball = if over && end.is_none() && point.is_none() { self.ball_at(v, mouse) } else { None };
+            let busy = end.is_some() || point.is_some() || ball.is_some();
             self.hover = if over && !busy { self.pick(ro, rd, false).map(|h| self.click_target(h.id, inp.mods.alt)) } else { None };
             if over && inp.p_pressed {
-                if let Some(d) = end.and_then(|i| self.grab_wall_end(i)) {
+                if point.is_none() {
+                    self.run_pt = None;
+                }
+                if let Some(d) = end.and_then(|i| self.grab_wall_end(i)).or_else(|| point.and_then(|i| self.grab_run(i, mouse))) {
                     self.drag = d;
                 } else if let Some(d) = ball.and_then(|i| self.grab_ball(v, i, ro, rd, inp.mods.shift)) {
                     self.drag = d;
@@ -1047,6 +1068,9 @@ impl App {
                         self.dirty = true;
                     } else if multi {
                         toggle_off = Some(target);
+                    } else {
+                        // Off its door or window, the wall itself is what counts.
+                        self.open_sel = None;
                     }
                     self.drag = Drag::Press { start: mouse, hit: Some((h.point, h.id)), toggle_off, was };
                 } else {
@@ -1087,6 +1111,15 @@ impl App {
                                 self.push_undo();
                                 self.copy_in_place()
                             };
+                            // A door or window slides along its wall; Alt lifts it off.
+                            let slide = if copied || multi || inp.mods.alt { None } else {
+                                let (ro, rd) = self.cam.ray(v.ndc(start), v.aspect);
+                                self.carry_door(ro, rd)
+                            };
+                            if let Some(d) = slide {
+                                self.drag = d;
+                                return;
+                            }
                             match self.begin_free(grab, part) {
                                 Drag::Free { starts, grab, center0, half, lead, targets, .. } => Drag::Free { starts, grab, center0, half, lead, pushed: copied, targets },
                                 d => d,
@@ -1168,13 +1201,19 @@ impl App {
         if matches!(self.drag, Drag::WallEnd { .. }) {
             self.wall_end_input(inp, v, ro, rd, now);
         }
+        if matches!(self.drag, Drag::RunPoint(_)) {
+            self.run_point_input(inp, v, ro, rd, now);
+            return;
+        }
 
         // A third quick click still counts (a click just before makes it "triple").
         if resp.double_clicked() || resp.triple_clicked() {
             match self.pick(ro, rd, false) {
                 Some(h) => {
                     let target = self.select_target(h.id, false);
-                    if matches!(self.scene.node(target).kind, Kind::Model) {
+                    if self.in_run(h.id) && self.scene.node(h.id).parent == target && self.run_ball_at(v, mouse).is_none() && self.split_run(target, h.point, now) {
+                        // A wall or a fence gets a new point there; Enter goes inside it.
+                    } else if matches!(self.scene.node(target).kind, Kind::Model) {
                         self.edit_root = target;
                         self.expanded.insert(target);
                         self.reveal(target);
@@ -1416,7 +1455,15 @@ impl App {
             push_box(&mut out, p.pos, p.axes(), p.size * 0.5, col(HOT, 255), 2.0);
         }
         if let Some((_, _, p)) = self.selected_opening() {
-            push_box(&mut out, p.pos, p.axes(), p.size * 0.5, col(HOT, 255), 2.6);
+            if matches!(p.shape, Shape::Block) {
+                push_box(&mut out, p.pos, p.axes(), p.size * 0.5, col(HOT, 255), 2.6);
+            } else {
+                push_outline(&mut out, &p, col(HOT, 255), 2.2);
+            }
+        }
+        if let Some((ring, erase)) = self.brush_circle() {
+            let c = if erase { [255, 84, 84, 255] } else { accent };
+            ring.windows(2).for_each(|w| push_seg(&mut out, w[0], w[1], c, 2.2));
         }
         // The cursor cross and the wall corner turn with the frame being followed.
         let axes = |f: &Option<Align>| f.map_or([Vec3::X, Vec3::Y, Vec3::Z], |f| [f.rot * Vec3::X, f.rot * Vec3::Y, f.rot * Vec3::Z]);
@@ -1426,12 +1473,11 @@ impl App {
             push_seg(&mut out, c - x * s, c + x * s, accent, 2.0);
             push_seg(&mut out, c - z * s, c + z * s, accent, 2.0);
         }
-        if let Some((a, _, f)) = self.wall_from {
+        if self.laying.is_some() {
             // Every corner of the run, the first one larger: clicking it closes the walls.
-            for (i, a) in self.wall_run.iter().copied().chain([a]).enumerate() {
-                let a = f.map_or(a, |f| f.world(a));
+            for (i, a) in self.laid_points().into_iter().enumerate() {
                 let s = (self.cam.world_per_px(a, v.rect.height()) * if i == 0 { 7.0 } else { 4.5 }).max(0.03);
-                push_box(&mut out, a, axes(&f), Vec3::new(s, 0.0, s), accent, 2.0);
+                push_box(&mut out, a, axes(&self.laying.and_then(|l| l.frame)), Vec3::new(s, 0.0, s), accent, 2.0);
             }
         }
         // What the gesture was lined up with, and what caught it.
@@ -1493,7 +1539,8 @@ impl App {
                     m_pressed: p.button_pressed(Middle),
                     m_down: p.button_down(Middle),
                     scroll: i.smooth_scroll_delta.y,
-                    raw_scroll: i.raw_scroll_delta.y,
+                    // With Shift the wheel goes sideways.
+                    raw_scroll: i.raw_scroll_delta.y + if i.modifiers.shift { i.raw_scroll_delta.x } else { 0.0 },
                     mods: i.modifiers,
                     // Holding the key does the opposite of what is on.
                     align: (!typing && self.modal.is_none() && self.keys.held(i, Cmd::Align, &self.eaten)) != self.cfg.follow_surface,
@@ -1506,7 +1553,20 @@ impl App {
 
         let aspect = rect.width() / rect.height();
         let pre = Vp { rect, aspect, m: self.cam.view_proj(aspect) };
+        self.aspect = aspect;
+        if let Some(f) = self.fly {
+            let going = f.step(&mut self.cam, now);
+            if !going {
+                self.fly = None;
+            }
+            ui.ctx().request_repaint();
+        }
+        let was = (self.cam.pos, self.cam.yaw, self.cam.pitch, self.cam.center, self.cam.ortho_h);
         self.camera_input(ui.ctx(), &inp, over, &pre);
+        if was != (self.cam.pos, self.cam.yaw, self.cam.pitch, self.cam.center, self.cam.ortho_h) {
+            // Whoever moves the camera takes it from there.
+            self.fly = None;
+        }
         let v = Vp { rect, aspect, m: self.cam.view_proj(aspect) };
 
         self.cursor_pt = None;
@@ -1516,7 +1576,8 @@ impl App {
         self.guides.clear();
         self.mark = None;
         self.live_only = None;
-        self.want_frame = false;
+        self.brush_ring = None;
+        self.want_frame = self.fly.is_some();
         self.now = now;
         self.fx.slow = self.cfg.anim_len();
         inp.s_click = resp.secondary_clicked() && !self.speed_scrolled;
@@ -1535,10 +1596,10 @@ impl App {
                 self.modal_input(&inp, &v, mouse, now);
             } else if self.edit.is_some() {
                 self.edit_input(&inp, over, &v, mouse, ro, rd, now);
-            } else if (matches!(self.tool, Tool::Select | Tool::Door | Tool::Window) || self.tool == Tool::Hole && !matches!(self.drag, Drag::Draw { .. })) && self.opening_input(&inp, over, &v, mouse, ro, rd, now) {
+            } else if (matches!(self.tool, Tool::Select | Tool::Door) || self.tool == Tool::Hole && !matches!(self.drag, Drag::Draw { .. })) && self.opening_input(&inp, over, &v, mouse, ro, rd, now) {
                 // The mouse is busy with a hole that already exists.
             } else if self.tool.is_layout() {
-                self.layout_input(&inp, over, &v, mouse, ro, rd, now);
+                self.layout_input(&inp, over, &v, ro, rd, now);
             } else {
                 self.transform_input(&resp, &inp, over, &v, mouse, ro, rd, now);
             }
@@ -1766,6 +1827,13 @@ impl App {
             }
             return;
         }
+        if let Drag::RunPoint(d) = &self.drag {
+            let at = d.made.at.world(Vec3::new(d.to.x, d.run.h * 0.5, d.to.y));
+            if let Some(s) = v.project(at) {
+                ball(p, s, 8.0, HOT);
+            }
+            return;
+        }
         if let Drag::Axis(d) = &self.drag {
             // The one being pulled stays on its face.
             if let (Tool::Select, Some(q)) = (self.tool, self.sel.first().and_then(|id| self.scene.part(*id))) {
@@ -1776,7 +1844,7 @@ impl App {
             }
             return;
         }
-        if !matches!(self.drag, Drag::None) || !matches!(self.tool, Tool::Select | Tool::Door | Tool::Window | Tool::Hole) {
+        if !matches!(self.drag, Drag::None) || !matches!(self.tool, Tool::Select | Tool::Door | Tool::Hole) {
             return;
         }
         let (holes, hot_hole) = self.opening_balls(v, mouse);
@@ -1794,6 +1862,22 @@ impl App {
             if let Some(s) = v.project(at) {
                 let k = grow(ui, ("wall_end", i), end == Some(i));
                 ball(p, s, 7.0 * (1.0 + 0.35 * k), crate::theme::mix(Color32::WHITE, HOT, k));
+            }
+        }
+        // The points of a run, and between them the diamonds that become points.
+        let hot_pt = if over { self.run_ball_at(v, mouse) } else { None };
+        let (pts, mids) = self.run_balls();
+        let picked = self.picked_point().map(|p| p.1);
+        for (i, at) in mids.iter().enumerate() {
+            if let Some(s) = v.project(*at) {
+                let k = grow(ui, ("run_mid", i), hot_pt == Some(pts.len() + i));
+                diamond(p, s, 6.0 * (1.0 + 0.35 * k), crate::theme::mix(Color32::from_rgb(120, 180, 255), HOT, k));
+            }
+        }
+        for (i, at) in pts.iter().enumerate() {
+            if let Some(s) = v.project(*at) {
+                let k = grow(ui, ("run_pt", i), hot_pt == Some(i));
+                ball(p, s, 7.0 * (1.0 + 0.35 * k), crate::theme::mix(if picked == Some(i) { HOT } else { Color32::WHITE }, HOT, k));
             }
         }
         let hot = if over && end.is_none() { self.ball_at(v, mouse) } else { None };
@@ -1873,7 +1957,7 @@ impl App {
                 Color32::from_rgb(235, 110, 110),
             );
         }
-        if self.tool.is_layout() && !matches!(self.tool, Tool::Door | Tool::Window | Tool::Hole | Tool::Stamp) && matches!(self.cam.view, View::Front | View::Side) {
+        if self.tool.is_layout() && !matches!(self.tool, Tool::Door | Tool::Hole | Tool::Stamp | Tool::Brush) && matches!(self.cam.view, View::Front | View::Side) {
             let p = ui.painter_at(rect);
             let galley = p.layout_no_wrap(tr!("Draw in the 3D view or the Plan view", "Desenhe na vista 3D ou na Planta").to_string(), FontId::proportional(12.5), t.text);
             let r = Rect::from_center_size(pos2(rect.center().x, self.shell.stack_top - 28.0), galley.size() + vec2(24.0, 12.0));
@@ -1940,6 +2024,12 @@ fn ball(p: &egui::Painter, at: Pos2, r: f32, c: Color32) {
     p.circle_filled(at, r + 1.4, Color32::from_black_alpha((c.a() as f32 * 0.6) as u8));
     p.circle_filled(at, r, c);
     p.circle_filled(at - vec2(r, r) * 0.3, r * 0.28, Color32::from_white_alpha((c.a() as f32 * 0.45) as u8));
+}
+
+fn diamond(p: &egui::Painter, at: Pos2, r: f32, c: Color32) {
+    let shape = |r: f32| vec![at + vec2(0.0, -r), at + vec2(r, 0.0), at + vec2(0.0, r), at + vec2(-r, 0.0)];
+    p.add(egui::Shape::convex_polygon(shape(r + 1.8), Color32::from_black_alpha(150), Stroke::NONE));
+    p.add(egui::Shape::convex_polygon(shape(r), c, Stroke::NONE));
 }
 
 /// A floating bar centered at the top of the viewport. Its width is only

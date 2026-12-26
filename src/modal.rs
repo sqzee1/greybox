@@ -1075,12 +1075,16 @@ impl App {
                 }
             }
             Body::Parts(starts) => {
+                let ids: Vec<Id> = starts.iter().map(|s| s.id).collect();
+                let made = self.made_among(&ids);
                 for s in starts {
                     if let Some(p) = self.scene.part_mut(s.id) {
                         p.mirror(m.mid, axis);
                     }
                 }
-                let ids: Vec<Id> = starts.iter().map(|s| s.id).collect();
+                for (id, old) in &made {
+                    self.mirror_made(*id, old, m.mid, axis);
+                }
                 self.landed(&ids, now);
             }
         }

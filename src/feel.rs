@@ -71,7 +71,9 @@ impl App {
         match a {
             Act::EditMesh => return self.sound(Sfx::Extrude, 1.0),
             Act::Theme(_) | Act::Shade(_) | Act::Weather(_) | Act::Save => return self.sound(Sfx::Confirm, 1.0),
-            Act::New | Act::Open | Act::Demo => return,
+            Act::New | Act::Open | Act::Demo | Act::Flip(_) => return,
+            // Those say and show what they did themselves.
+            Act::Do(_) => return,
             _ if self.scene.same_as(before) => return,
             _ => {}
         }
@@ -84,8 +86,12 @@ impl App {
         match a {
             Act::Undo | Act::Redo => {
                 self.fx.removed(gone, now);
-                self.fx.settled(&came, now);
-                self.fx.settled(&changed, now);
+                self.fx.popped(&came, now);
+                // What only moved goes back the way it came; the rest settles.
+                let ids: Vec<Id> = changed.iter().map(|c| c.0).collect();
+                self.glide_from(before, &ids);
+                let still: Vec<(Id, Part)> = changed.into_iter().filter(|(id, p)| before.part(*id).map_or(true, |b| (b.pos, b.rot, b.size) == (p.pos, p.rot, p.size))).collect();
+                self.fx.settled(&still, now);
                 self.sound(if a == Act::Undo { Sfx::Undo } else { Sfx::Redo }, 1.0);
             }
             Act::Delete | Act::Cut => {
@@ -101,12 +107,9 @@ impl App {
                 self.fx.settled(&came, now);
                 self.sound(Sfx::Fuse, 1.0);
             }
-            Act::Subtract => {
-                self.fx.removed(gone, now);
-                self.fx.settled(&changed, now);
-                self.sound(Sfx::Cut, 1.0);
-            }
-            Act::Separate | Act::EnterModel(_) | Act::Negate => {
+            // The cuts themselves already showed what they did.
+            Act::Subtract | Act::Negate => {}
+            Act::Separate | Act::EnterModel(_) => {
                 self.fx.settled(&came, now);
                 self.sound(Sfx::Swap, 1.0);
             }
@@ -114,10 +117,7 @@ impl App {
                 self.fx.settled(&changed, now);
                 self.sound(Sfx::Group, 1.0);
             }
-            Act::RotateY | Act::Tilt => {
-                self.fx.settled(&changed, now);
-                self.sound(Sfx::Turn, 1.0);
-            }
+            Act::RotateY | Act::Tilt => self.sound(Sfx::Turn, 1.0),
             _ => {}
         }
     }
@@ -129,7 +129,7 @@ impl App {
             return Some(((lo + hi) * 0.5, hi - lo));
         }
         let part = match &self.edit {
-            Some(e) => self.scene.part(e.part)?,
+            Some(e) => self.scene.part(e.items.first()?.part)?,
             None => {
                 let mut ids = Vec::new();
                 self.scene.parts_under(*self.sel.first()?, &mut ids);
@@ -140,7 +140,7 @@ impl App {
     }
 
     /// Once per frame: selecting, picking tools, grabbing, dragging, letting go.
-    pub fn feedback(&mut self, now: f64, mouse_down: bool) {
+    pub fn feedback(&mut self, mouse_down: bool) {
         let said = std::mem::take(&mut self.feel.said);
         let skip = std::mem::take(&mut self.feel.skip);
         let windows = [self.settings.is_some(), self.show_help, self.export_dlg.is_some(), self.ambience.is_some(), self.library, self.confirm.is_some()];
@@ -197,14 +197,6 @@ impl App {
             return;
         }
         if was != Handling::None && !self.sel.is_empty() && !self.tool.is_layout() {
-            // Let go: what was carried settles where it is.
-            if self.edit.is_none() {
-                let ids = self.selected_parts();
-                if ids.len() <= 400 {
-                    let parts = Self::parts_of(&self.scene, &ids);
-                    self.fx.settled(&parts, now);
-                }
-            }
             self.audio.play(Sfx::Drop);
         } else if painted {
             self.audio.play(Sfx::Paint);

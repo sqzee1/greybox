@@ -4,12 +4,14 @@
 //! left picks, the center goes back, right on a piece keeps it among the
 //! favorites. Shape, sizes and timings come from Pentagon Builder by Deimox.
 
-use crate::app::{Act, App, Tool};
+use crate::app::{Act, App, Opt, Tool};
 use crate::art;
 use crate::audio::Sfx;
 use crate::camera::View;
+use crate::editmesh::MeshOp;
 use crate::icons::{self, Icon};
 use crate::keys::Cmd;
+use crate::meshops::MergeAt;
 use crate::theme::mix;
 use crate::viewport::Handling;
 use crate::weather::{Shade, WEATHERS};
@@ -38,6 +40,10 @@ pub enum Menu {
     Favorites,
     View,
     Weather,
+    Tools,
+    Snap,
+    MeshDelete,
+    MeshMerge,
 }
 
 #[derive(Clone)]
@@ -158,7 +164,7 @@ fn fit(at: Pos2, screen: Rect, ring: f32) -> Pos2 {
 
 impl Tool {
     /// The pieces that can be drawn, and the id they are saved under.
-    pub const PIECES: [(Tool, &'static str); 8] = [
+    pub const PIECES: [(Tool, &'static str); 9] = [
         (Tool::Block, "block"),
         (Tool::Ramp, "ramp"),
         (Tool::Wall, "wall"),
@@ -167,6 +173,7 @@ impl Tool {
         (Tool::Stairs, "stairs"),
         (Tool::Door, "door"),
         (Tool::Window, "window"),
+        (Tool::Hole, "hole"),
     ];
 }
 
@@ -233,14 +240,53 @@ impl App {
             Menu::Weather => {
                 let mut out: Vec<Slice> = WEATHERS
                     .iter()
-                    .zip([Icon::Sun, Icon::Dusk, Icon::Moon])
                     .enumerate()
-                    .map(|(i, (w, icon))| Slice { marked: self.cfg.weather_on && self.cfg.weather == w.id, ..sl(w.name(), icon, Pick::Act(Act::Weather(Some(i)))) })
+                    .map(|(i, w)| Slice { marked: self.cfg.weather_on && self.cfg.weather == w.id, ..sl(w.name(), w.icon(), Pick::Act(Act::Weather(Some(i)))) })
                     .collect();
                 out.push(Slice { marked: !self.cfg.weather_on, ..sl(tr!("Off", "Desligado"), Icon::Off, Pick::Act(Act::Weather(None))) });
                 out.push(sl(tr!("Music…", "Música…"), Icon::Note, Pick::Act(Act::Ambience(1))));
                 out
             }
+            _ => self.more_slices(menu),
+        }
+    }
+
+    /// The slices of the wheels that open with a key and are used with clicks.
+    fn more_slices(&self, menu: Menu) -> Vec<Slice> {
+        let sl = |label: &str, icon: Icon, pick: Pick| Slice { label: label.to_string(), face: Face::Icon(icon), pick, marked: false, enabled: true };
+        let mesh = |op: MeshOp| Pick::Cmd(Cmd::Mesh(op));
+        match menu {
+            Menu::Tools => [(Tool::Select, Cmd::ToolSelect), (Tool::Move, Cmd::ToolMove), (Tool::Scale, Cmd::ToolScale), (Tool::Rotate, Cmd::ToolRotate)]
+                .into_iter()
+                .map(|(t, c)| Slice { marked: self.tool == t, ..sl(Self::face_of(t).1, Self::face_of(t).0, Pick::Cmd(c)) })
+                .collect(),
+            Menu::Snap => {
+                let c = &self.cfg;
+                [
+                    (Opt::Grid, tr!("Grid", "Grade"), Icon::Grid, c.move_snap_on),
+                    (Opt::Guides, tr!("Guides", "Guias"), Icon::Focus, c.guides),
+                    (Opt::Vertex, tr!("Corners", "Cantos"), Icon::Vertex, c.snap_vertex),
+                    (Opt::Collide, tr!("Neighbours", "Vizinhas"), Icon::Collide, c.collide),
+                    (Opt::Surface, tr!("Surface", "Superfície"), Icon::Ramp, c.follow_surface),
+                    (Opt::Merge, tr!("Merge vertices", "Fundir vértices"), Icon::Union, c.auto_merge),
+                ]
+                .into_iter()
+                .map(|(o, name, icon, on)| Slice { marked: on, ..sl(name, icon, Pick::Act(Act::Flip(o))) })
+                .collect()
+            }
+            Menu::MeshDelete => vec![
+                sl(tr!("Vertices", "Vértices"), Icon::Vertex, mesh(MeshOp::DeleteVerts)),
+                sl(tr!("Edges", "Arestas"), Icon::Edge, mesh(MeshOp::DeleteEdges)),
+                sl("Faces", Icon::Face, mesh(MeshOp::DeleteFaces)),
+                sl(tr!("Dissolve", "Dissolver"), Icon::Union, mesh(MeshOp::Dissolve)),
+            ],
+            _ => vec![
+                sl(tr!("At the center", "No centro"), Icon::Focus, mesh(MeshOp::Merge(MergeAt::Center))),
+                sl(tr!("At the first", "No primeiro"), Icon::Prev, mesh(MeshOp::Merge(MergeAt::First))),
+                sl(tr!("At the last", "No último"), Icon::Next, mesh(MeshOp::Merge(MergeAt::Last))),
+                sl(tr!("Each group", "Cada grupo"), Icon::Model, mesh(MeshOp::Merge(MergeAt::Collapse))),
+                sl(tr!("Close ones", "Os próximos"), Icon::Union, mesh(MeshOp::Weld)),
+            ],
         }
     }
 
@@ -286,7 +332,8 @@ impl App {
             let pressed = ctx.input(|i| {
                 i.events.iter().find_map(|e| match e {
                     egui::Event::Key { key, pressed: true, repeat: false, modifiers, .. } if modifiers.is_none() => {
-                        [Cmd::BuildWheel, Cmd::Wireframe].into_iter().find(|c| self.keys.find(crate::keys::Combo::plain(*key)) == Some(*c)).map(|c| (c, *key))
+                        let mesh = self.edit.is_some();
+                        [Cmd::BuildWheel, Cmd::Wireframe].into_iter().find(|c| self.keys.find(crate::keys::Combo::plain(*key), mesh) == Some(*c)).map(|c| (c, *key))
                     }
                     _ => None,
                 })
@@ -565,6 +612,10 @@ impl App {
             Menu::Favorites => tr!("Favorites", "Favoritos"),
             Menu::View => tr!("View", "Vista"),
             Menu::Weather => tr!("Weather", "Clima"),
+            Menu::Tools => tr!("Tools", "Ferramentas"),
+            Menu::Snap => tr!("Snap to", "Encaixar"),
+            Menu::MeshDelete => tr!("Delete", "Excluir"),
+            Menu::MeshMerge => tr!("Merge", "Fundir"),
         };
         p.text(c - vec2(0.0, 24.0), Align2::CENTER_CENTER, title, FontId::new(12.5, crate::theme::semibold()), a(t.text, 1.0));
         if l.held.is_none() && closing.is_none() {
@@ -626,7 +677,7 @@ mod tests {
 
     #[test]
     fn slices_never_touch_and_the_wheel_fits_the_screen() {
-        for n in 2..=12 {
+        for n in 2..=14 {
             for item in [ITEM, ITEM_THUMB] {
                 let r = radius(n, item);
                 let apart = ((dir(0, n) - dir(1, n)) * r).length();

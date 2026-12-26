@@ -1,13 +1,14 @@
 //! Little animations that answer what the user does: a piece drops in and
 //! settles, a ring and some dust spread where it lands, a removed one shrinks
-//! away. They are drawn over the real scene and never change it.
+//! away, and whatever is moved, turned or stretched glides from one grid step
+//! to the next. They are drawn over the real scene and never change it.
 //!
 //! Timings and curves come from Pentagon Builder by Deimox.
 
 use crate::render::FxVtx;
 use crate::scene::{Id, Part};
 use eframe::egui::Color32;
-use glam::{Affine3A, Mat3, Vec3};
+use glam::{Affine3A, Mat3, Quat, Vec3};
 use std::collections::HashMap;
 use std::f32::consts::TAU;
 
@@ -27,7 +28,7 @@ enum Kind {
 }
 
 impl Kind {
-    fn length(self) -> f32 {
+    fn length(self) -> f64 {
         match self {
             Kind::Drop => 0.2,
             Kind::Cascade => 0.22,
@@ -40,15 +41,63 @@ impl Kind {
 #[derive(Clone, Copy)]
 struct Anim {
     t0: f64,
+    /// How much slower than usual it plays.
+    slow: f32,
     kind: Kind,
     /// Point that stays put, and the direction the piece grows in.
     base: Vec3,
     up: Vec3,
 }
 
+/// Where a part is, how it is turned and how large it is.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Pose {
+    pub pos: Vec3,
+    pub rot: Quat,
+    pub size: Vec3,
+}
+
+impl Pose {
+    pub fn of(p: &Part) -> Pose {
+        Pose { pos: p.pos, rot: p.rot, size: p.size }
+    }
+
+    /// Takes something that is in this pose to where `at` is.
+    fn to(&self, at: &Pose) -> Affine3A {
+        let grow = Affine3A::from_scale(at.size / self.size.max(Vec3::splat(1e-4)));
+        Affine3A::from_rotation_translation(at.rot, at.pos) * grow * Affine3A::from_rotation_translation(self.rot, self.pos).inverse()
+    }
+
+    /// Comes closer to `to`; the farther it is, the faster it goes. Returns
+    /// true when it arrives.
+    fn chase(&mut self, to: &Pose, dt: f32, tau: f32) -> bool {
+        // Turning and stretching count as the distance the corners travel.
+        let far = self.pos.distance(to.pos).max(self.size.distance(to.size)).max(self.rot.angle_between(to.rot) * to.size.max_element() * 0.5);
+        if far < 0.004 {
+            *self = *to;
+            return true;
+        }
+        let k = 1.0 - (-dt / (tau / (1.0 + far / 12.0))).exp();
+        self.pos = self.pos.lerp(to.pos, k);
+        self.size = self.size.lerp(to.size, k);
+        self.rot = self.rot.slerp(to.rot, k).normalize();
+        false
+    }
+}
+
+struct Glide {
+    at: Pose,
+    xf: Affine3A,
+    tau: f32,
+    /// Kept while the gesture that moves it goes on, even when it stands still.
+    held: bool,
+    still: bool,
+}
+
 /// A removed piece on its way out.
 struct Ghost {
     t0: f64,
+    slow: f32,
     parts: Vec<Part>,
     center: Vec3,
 }
@@ -69,6 +118,11 @@ struct Bit {
 
 pub struct Fx {
     anims: HashMap<Id, Anim>,
+    glides: HashMap<Id, Glide>,
+    /// The pieces about to be placed, as they are shown.
+    pre: Vec<(Pose, Affine3A)>,
+    /// Length of the animations: 1 is the usual, 2 is twice as slow.
+    pub slow: f32,
     ghosts: Vec<Ghost>,
     rings: Vec<Ring>,
     bits: Vec<Bit>,
@@ -99,8 +153,8 @@ fn squash(up: Vec3, side: f32, along: f32) -> Mat3 {
 
 impl Anim {
     fn at(&self, now: f64) -> Affine3A {
-        let s = (now - self.t0) as f32;
-        let t = (s / self.kind.length()).clamp(0.0, 1.0);
+        let s = (now - self.t0) as f32 / self.slow;
+        let t = (s / self.kind.length() as f32).clamp(0.0, 1.0);
         let (side, along, lift) = match self.kind {
             Kind::Drop => {
                 let e = back_out(t);
@@ -132,7 +186,7 @@ fn bounds(parts: &[(Id, Part)]) -> Option<(Vec3, Vec3)> {
 
 impl Fx {
     pub fn new(on: bool) -> Fx {
-        Fx { anims: HashMap::new(), ghosts: Vec::new(), rings: Vec::new(), bits: Vec::new(), rng: crate::presets::Rng::new(4242), on, started: false }
+        Fx { anims: HashMap::new(), glides: HashMap::new(), pre: Vec::new(), slow: 1.0, ghosts: Vec::new(), rings: Vec::new(), bits: Vec::new(), rng: crate::presets::Rng::new(4242), on, started: false }
     }
 
     /// The face of the box `lo..hi` a piece growing towards `up` stands on:
@@ -144,14 +198,85 @@ impl Fx {
 
     pub fn clear(&mut self) {
         self.anims.clear();
+        self.glides.clear();
+        self.pre.clear();
         self.ghosts.clear();
         self.rings.clear();
         self.bits.clear();
     }
 
     fn animate(&mut self, id: Id, a: Anim) {
-        self.anims.insert(id, a);
+        self.anims.insert(id, Anim { slow: self.slow, ..a });
         self.started = true;
+    }
+
+    /// The part was in this pose and will be drawn going from it to wherever
+    /// it is now. One that is already on its way just goes on.
+    pub fn glide(&mut self, id: Id, from: Pose, held: bool) {
+        if !self.on {
+            return;
+        }
+        let tau = if held { 0.035 } else { 0.07 };
+        if let Some(g) = self.glides.get_mut(&id) {
+            g.held |= held;
+            g.tau = tau;
+            return;
+        }
+        self.glides.insert(id, Glide { at: from, xf: Affine3A::IDENTITY, tau, held, still: false });
+        self.started = true;
+    }
+
+    /// The gesture ended: what it moved comes to rest.
+    pub fn let_go(&mut self) {
+        self.glides.values_mut().for_each(|g| g.held = false);
+    }
+
+    /// Moves everything that glides a little closer to where it belongs.
+    /// Returns true when some part has just come to rest.
+    pub fn follow(&mut self, dt: f32, pose: impl Fn(Id) -> Option<Pose>) -> bool {
+        let n = self.glides.len();
+        let slow = self.slow;
+        self.glides.retain(|id, g| {
+            let Some(to) = pose(*id) else { return false };
+            g.still = g.at.chase(&to, dt, g.tau * slow);
+            g.xf = to.to(&g.at);
+            g.held || !g.still
+        });
+        self.glides.len() < n
+    }
+
+    /// The same for the pieces about to be placed. Returns true while they move.
+    pub fn follow_preview(&mut self, to: &[Pose], dt: f32) -> bool {
+        if !self.on {
+            self.pre.clear();
+            return false;
+        }
+        let tau = 0.024 * self.slow;
+        self.pre.truncate(to.len());
+        let mut busy = false;
+        for (i, p) in to.iter().enumerate() {
+            if i >= self.pre.len() {
+                self.pre.push((*p, Affine3A::IDENTITY));
+                continue;
+            }
+            let (at, xf) = &mut self.pre[i];
+            // Jumping to another wall is not a move to follow.
+            if at.rot.angle_between(p.rot) > 0.9 || at.pos.distance(p.pos) > 60.0 {
+                *at = *p;
+            }
+            busy |= !at.chase(p, dt, tau);
+            *xf = p.to(at);
+        }
+        busy
+    }
+
+    /// Only the way a part is still going, without the other animations.
+    pub fn gliding(&self, id: Id) -> Option<Affine3A> {
+        self.glides.get(&id).map(|g| g.xf)
+    }
+
+    pub fn preview_xf(&self, i: usize) -> Option<Affine3A> {
+        self.pre.get(i).map(|p| p.1)
     }
 
     /// A new piece landed. `up` is the direction it came from: away from the
@@ -161,16 +286,16 @@ impl Fx {
         let (foot, spread) = Fx::foot(lo, hi, up);
         if parts.len() == 1 || parts.len() > 160 {
             for (id, _) in parts {
-                self.animate(*id, Anim { t0: now, kind: Kind::Drop, base: foot, up });
+                self.animate(*id, Anim { t0: now, slow: 1.0, kind: Kind::Drop, base: foot, up });
             }
-            self.land(foot, spread, up, now + 0.16);
+            self.land(foot, spread, up, now + 0.16 * self.slow as f64);
         } else {
             // A room, stairs or a preset puts itself together piece by piece.
-            let step = (0.32 / parts.len() as f64).min(0.045);
+            let step = (0.32 / parts.len() as f64).min(0.045) * self.slow as f64;
             for (i, (id, p)) in parts.iter().enumerate() {
                 let (lo, hi) = p.aabb();
                 let (base, _) = Fx::foot(lo, hi, up);
-                self.animate(*id, Anim { t0: now + i as f64 * step, kind: Kind::Cascade, base, up });
+                self.animate(*id, Anim { t0: now + i as f64 * step, slow: 1.0, kind: Kind::Cascade, base, up });
             }
             self.land(foot, spread, up, now + parts.len() as f64 * step * 0.6 + 0.14);
         }
@@ -181,7 +306,7 @@ impl Fx {
         let Some((lo, hi)) = bounds(parts).filter(|_| self.on) else { return };
         let (foot, spread) = Fx::foot(lo, hi, Vec3::Y);
         for (id, _) in parts {
-            self.animate(*id, Anim { t0: now, kind: Kind::Pop, base: foot, up: Vec3::Y });
+            self.animate(*id, Anim { t0: now, slow: 1.0, kind: Kind::Pop, base: foot, up: Vec3::Y });
         }
         self.ring(foot, spread, Vec3::Y, now);
     }
@@ -191,7 +316,7 @@ impl Fx {
         let Some((lo, hi)) = bounds(parts).filter(|_| self.on) else { return };
         let (base, _) = Fx::foot(lo, hi, Vec3::Y);
         for (id, _) in parts {
-            self.animate(*id, Anim { t0: now, kind: Kind::Settle, base, up: Vec3::Y });
+            self.animate(*id, Anim { t0: now, slow: 1.0, kind: Kind::Settle, base, up: Vec3::Y });
         }
     }
 
@@ -201,7 +326,7 @@ impl Fx {
             return;
         }
         let (lo, hi) = parts.iter().map(Part::aabb).reduce(|a, b| (a.0.min(b.0), a.1.max(b.1))).unwrap();
-        self.ghosts.push(Ghost { t0: now, parts, center: (lo + hi) * 0.5 });
+        self.ghosts.push(Ghost { t0: now, slow: self.slow, parts, center: (lo + hi) * 0.5 });
     }
 
     /// Ring and dust of an opening being cut.
@@ -247,30 +372,36 @@ impl Fx {
 
     /// Transform of a part this frame, if it is moving.
     pub fn xf(&self, id: Id, now: f64) -> Option<Affine3A> {
-        self.anims.get(&id).map(|a| a.at(now))
+        let anim = self.anims.get(&id).map(|a| a.at(now));
+        match (anim, self.glides.get(&id)) {
+            (Some(a), Some(g)) => Some(a * g.xf),
+            (a, g) => a.or(g.map(|g| g.xf)),
+        }
     }
 
     /// Drops what has ended. Returns (something is still moving, some part has
     /// just come to rest).
     pub fn tick(&mut self, now: f64) -> (bool, bool) {
         let before = self.anims.len() + self.ghosts.len();
-        self.anims.retain(|_, a| now - a.t0 < a.kind.length() as f64);
-        self.ghosts.retain(|g| now - g.t0 < GHOST as f64);
-        self.rings.retain(|r| now - r.t0 < RING as f64);
-        self.bits.retain(|b| now - b.t0 < BIT as f64);
+        self.anims.retain(|_, a| now - a.t0 < a.kind.length() * a.slow as f64);
+        self.ghosts.retain(|g| now - g.t0 < (GHOST * g.slow) as f64);
+        let slow = self.slow;
+        self.rings.retain(|r| now - r.t0 < (RING * slow) as f64);
+        self.bits.retain(|b| now - b.t0 < (BIT * slow) as f64);
         let left = self.anims.len() + self.ghosts.len();
-        (left + self.rings.len() + self.bits.len() > 0, left < before)
+        let gliding = self.glides.values().any(|g| !g.still);
+        (gliding || left + self.rings.len() + self.bits.len() > 0, left < before)
     }
 
     /// Parts are being drawn somewhere other than where they are.
     pub fn moving(&self) -> bool {
-        !self.anims.is_empty() || !self.ghosts.is_empty()
+        !self.anims.is_empty() || !self.ghosts.is_empty() || !self.glides.is_empty()
     }
 
     /// The removed pieces and where to draw them.
     pub fn ghosts(&self, now: f64) -> impl Iterator<Item = (&Part, Affine3A)> {
         self.ghosts.iter().flat_map(move |g| {
-            let t = ((now - g.t0) as f32 / GHOST).clamp(0.0, 1.0);
+            let t = ((now - g.t0) as f32 / (GHOST * g.slow)).clamp(0.0, 1.0);
             let k = (1.0 - 0.99 * back_in(t)).max(0.01);
             let m = Affine3A::from_mat3_translation(Mat3::from_diagonal(Vec3::splat(k)), g.center * (1.0 - k));
             g.parts.iter().map(move |p| (p, m))
@@ -280,7 +411,7 @@ impl Fx {
     /// Rings and bits of dust.
     pub fn draw(&self, now: f64, accent: Color32, out: &mut Vec<FxVtx>) {
         for r in &self.rings {
-            let t = (now - r.t0) as f32 / RING;
+            let t = (now - r.t0) as f32 / (RING * self.slow);
             if t < 0.0 {
                 continue;
             }
@@ -300,7 +431,7 @@ impl Fx {
             }
         }
         for b in &self.bits {
-            let s = (now - b.t0) as f32;
+            let s = (now - b.t0) as f32 / self.slow;
             if s < 0.0 {
                 continue;
             }
@@ -359,6 +490,36 @@ mod tests {
         assert!((p.x - 1.0).abs() < 1e-3);
         let mid = fx.xf(id, 0.0).unwrap().transform_point3(Vec3::new(1.0, 2.0, 0.0));
         assert!(mid.x > 1.5 && (mid.y - 2.0).abs() < 1e-3, "{mid}");
+    }
+
+    #[test]
+    fn a_moved_part_glides_there_and_stops_exactly() {
+        let mut fx = Fx::new(true);
+        let (from, to) = (block(0.0), block(5.0));
+        fx.glide(7, Pose::of(&from), true);
+        let mut last = 0.0;
+        for _ in 0..60 {
+            fx.follow(1.0 / 60.0, |_| Some(Pose::of(&to)));
+            let x = fx.xf(7, 0.0).unwrap().transform_point3(to.pos).x;
+            assert!(x >= last - 1e-4 && x <= 5.001, "{x} after {last}");
+            last = x;
+        }
+        assert!((last - 5.0).abs() < 1e-5);
+        // Held: still followed, but it no longer asks for frames.
+        assert!(fx.moving() && !fx.tick(0.0).0);
+        fx.let_go();
+        assert!(fx.follow(0.016, |_| Some(Pose::of(&to))) && !fx.moving());
+    }
+
+    #[test]
+    fn slower_effects_take_longer() {
+        let mut fx = Fx::new(true);
+        fx.slow = 2.0;
+        fx.placed(&[(1, block(0.0))], Vec3::Y, 0.0);
+        fx.tick(0.3);
+        assert!(fx.xf(1, 0.3).is_some());
+        fx.tick(0.41);
+        assert!(fx.xf(1, 0.41).is_none());
     }
 
     #[test]

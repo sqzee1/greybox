@@ -164,18 +164,21 @@ impl App {
                 }
             });
         });
-        ui.label(egui::RichText::new(tr!("Sky, light, fog and dust in the air. It is only for the editor: exported files do not change.", "Céu, luz, neblina e poeira no ar. É só no editor: os arquivos exportados não mudam.")).size(12.0).color(t.text_dim));
+        ui.label(egui::RichText::new(tr!("Sky, light, fog and what is in the air. It is only for the editor: exported files do not change.", "Céu, luz, neblina e o que está no ar. É só no editor: os arquivos exportados não mudam.")).size(12.0).color(t.text_dim));
         ui.add_space(6.0);
-        let w = ((ui.available_width() - 20.0) / 3.0).floor();
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 10.0;
-            for (i, weather) in WEATHERS.iter().enumerate() {
-                let current = self.cfg.weather_on && self.cfg.weather == weather.id;
-                if card(ui, t, vec2(w, (w * 0.667).round()), weather.name(), current, |p, r| art::weather(p, r, weather)) {
-                    self.acts.push(Act::Weather(Some(i)));
+        const COLS: usize = 4;
+        let w = ((ui.available_width() - 8.0 * (COLS - 1) as f32) / COLS as f32).floor();
+        for (row, list) in WEATHERS.chunks(COLS).enumerate() {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                for (i, weather) in list.iter().enumerate() {
+                    let current = self.cfg.weather_on && self.cfg.weather == weather.id;
+                    if card(ui, t, vec2(w, (w * 0.62).round()), weather.name(), current, |p, r| art::weather(p, r, weather)) {
+                        self.acts.push(Act::Weather(Some(row * COLS + i)));
+                    }
                 }
-            }
-        });
+            });
+        }
         let mut changed = false;
         panels::section(ui, t, tr!("SHADING", "SOMBREAMENTO"));
         let modes: Vec<(Shade, &str)> = Shade::ALL.iter().map(|s| (*s, s.name())).collect();
@@ -188,18 +191,32 @@ impl App {
             .checkbox(&mut self.cfg.shadows, tr!("Shadows and soft shading", "Sombras e sombreado suave"))
             .on_hover_text(tr!("Sun shadows and soft shade where parts meet. Turn off on slow computers.", "Sombras do sol e sombreado suave onde as peças se encontram. Desligue em computadores lentos."))
             .changed();
-        changed |= ui.checkbox(&mut self.cfg.particles, tr!("Dust floating in the air", "Partículas de poeira no ar")).changed();
-        if ui
-            .checkbox(&mut self.cfg.effects, tr!("Animations when placing and removing pieces", "Animações ao colocar e remover peças"))
-            .changed()
-        {
-            self.fx.on = self.cfg.effects;
-            changed = true;
-        }
+        changed |= self.effect_options(ui);
         if changed {
             self.cfg.save();
         }
         ui.add_space(4.0);
+    }
+
+    /// Particles and the speed of the animations; also in the settings.
+    pub fn effect_options(&mut self, ui: &mut egui::Ui) -> bool {
+        let t = self.theme();
+        let mut changed = ui.checkbox(&mut self.cfg.particles, tr!("Dust, snow, rain and leaves in the air", "Poeira, neve, chuva e folhas no ar")).changed();
+        if ui.checkbox(&mut self.cfg.effects, tr!("Animations when placing, moving and removing", "Animações ao colocar, mover e remover")).changed() {
+            self.fx.on = self.cfg.effects;
+            changed = true;
+        }
+        ui.add_enabled_ui(self.cfg.effects, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(tr!("Speed of the animations", "Velocidade das animações"));
+                let speeds = [(0.35, tr!("Very slow", "Bem lenta")), (0.6, tr!("Slow", "Lenta")), (1.0, "Normal"), (1.6, tr!("Fast", "Rápida"))];
+                if let Some(s) = panels::segmented(ui, t, "anim_speed", &speeds, self.cfg.anim_speed, false, t.field) {
+                    self.cfg.anim_speed = s;
+                    changed = true;
+                }
+            });
+        });
+        changed
     }
 
     fn volume_row(ui: &mut egui::Ui, t: &Theme, icon: Icon, label: &str, v: &mut f32) -> egui::Response {

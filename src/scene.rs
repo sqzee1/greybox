@@ -82,11 +82,15 @@ pub struct Part {
     pub negative: bool,
     #[serde(default)]
     pub merged: Option<Rc<Merged>>,
+    /// A wall (along X): how far it goes past each of the points it was drawn
+    /// between. See `walls`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wall: Option<[f32; 2]>,
 }
 
 impl Part {
     pub fn block(pos: Vec3, size: Vec3, color: [u8; 3]) -> Part {
-        Part { pos, rot: Quat::IDENTITY, size, color, shape: Shape::Block, negative: false, merged: None }
+        Part { pos, rot: Quat::IDENTITY, size, color, shape: Shape::Block, negative: false, merged: None, wall: None }
     }
 
     pub fn world_verts(&self) -> Vec<Vec3> {
@@ -154,50 +158,67 @@ impl Part {
             }
             return Some((tmin, self.rot * n));
         }
-        let m = self.shape.mesh();
-        let mut best: Option<(f32, Vec3)> = None;
-        for (fi, f) in m.faces.iter().enumerate() {
-            let a = m.verts[f[0] as usize] * self.size;
-            for i in 1..f.len().saturating_sub(1) {
-                let b = m.verts[f[i] as usize] * self.size;
-                let c = m.verts[f[i + 1] as usize] * self.size;
-                if let Some(t) = mesh::ray_tri(lo, ld, a, b, c) {
-                    if best.map_or(true, |(bt, _)| t < bt) {
-                        best = Some((t, self.rot * m.face_normal(fi, self.size)));
-                    }
-                }
-            }
-        }
-        best
+        let (t, face) = self.ray_face(o, d)?;
+        Some((t, self.rot * self.shape.mesh().face_normal(face, self.size)))
     }
 
-    /// Index of the face hit by the ray (for mesh edit mode).
-    pub fn ray_face(&self, o: Vec3, d: Vec3) -> Option<usize> {
+    /// The face of the mesh hit by the ray: (t, index).
+    pub fn ray_face(&self, o: Vec3, d: Vec3) -> Option<(f32, usize)> {
         let inv = self.rot.inverse();
         let lo = inv * (o - self.pos);
         let ld = inv * d;
         let m = self.shape.mesh();
+        let at = |i: u32| m.verts[i as usize] * self.size;
         let mut best: Option<(f32, usize)> = None;
         for (fi, f) in m.faces.iter().enumerate() {
-            let a = m.verts[f[0] as usize] * self.size;
-            for i in 1..f.len().saturating_sub(1) {
-                let b = m.verts[f[i] as usize] * self.size;
-                let c = m.verts[f[i + 1] as usize] * self.size;
-                if let Some(t) = mesh::ray_tri(lo, ld, a, b, c) {
+            mesh::split_face(f, at, |a, b, c| {
+                if let Some(t) = mesh::ray_tri(lo, ld, at(a), at(b), at(c)) {
                     if best.map_or(true, |(bt, _)| t < bt) {
                         best = Some((t, fi));
                     }
                 }
-            }
+            });
         }
-        best.map(|b| b.1)
+        best
     }
 
-    /// Recomputes pos/size/mesh from world-space vertices
-    /// (keeping the current topology).
-    pub fn set_world_verts(&mut self, world: &[Vec3]) {
+    /// Mirrors the part, sources and all, across the plane through `p`
+    /// perpendicular to a world axis.
+    pub fn mirror(&mut self, p: Vec3, axis: usize) {
+        let mut s = Vec3::ONE;
+        s[axis] = -1.0;
+        self.pos = p + (self.pos - p) * s;
+        // A mirrored rotation is one again once X is flipped as well, which the shape makes up for.
+        let m = Mat3::from_diagonal(s) * Mat3::from_quat(self.rot) * Mat3::from_diagonal(Vec3::new(-1.0, 1.0, 1.0));
+        self.rot = Quat::from_mat3(&m).normalize();
+        self.shape = match &self.shape {
+            Shape::Mesh(m) => Shape::Mesh(Rc::new(PolyMesh {
+                verts: m.verts.iter().map(|v| Vec3::new(-v.x, v.y, v.z)).collect(),
+                faces: m.faces.iter().map(|f| f.iter().rev().copied().collect()).collect(),
+            })),
+            // Blocks and ramps are the same from both sides.
+            s => s.clone(),
+        };
+        self.wall = self.wall.map(|[a, b]| [b, a]);
+        if let Some(m) = &self.merged {
+            let mut m = (**m).clone();
+            for t in &mut m.sources {
+                t.each_part_mut(&mut |q| q.mirror(Vec3::ZERO, 0));
+            }
+            self.merged = Some(Rc::new(m));
+        }
+    }
+
+    /// The mesh in world space, for editing.
+    pub fn to_mesh(&self) -> crate::meshops::M {
+        crate::meshops::M { v: self.world_verts(), f: self.shape.mesh().faces.clone() }
+    }
+
+    /// Takes an edited mesh (in world space) as the new shape, working out
+    /// the position and the size again. The rotation stays.
+    pub fn set_mesh(&mut self, m: &crate::meshops::M) {
         let inv = self.rot.inverse();
-        let local: Vec<Vec3> = world.iter().map(|w| inv * *w).collect();
+        let local: Vec<Vec3> = m.v.iter().map(|w| inv * *w).collect();
         let mut lo = Vec3::splat(f32::INFINITY);
         let mut hi = Vec3::splat(f32::NEG_INFINITY);
         for v in &local {
@@ -206,10 +227,9 @@ impl Part {
         }
         let c = (lo + hi) * 0.5;
         let s = (hi - lo).max(Vec3::splat(1e-3));
-        let faces = self.shape.mesh().faces.clone();
         self.pos = self.rot * c;
         self.size = s;
-        self.shape = Shape::Mesh(Rc::new(PolyMesh { verts: local.iter().map(|v| (*v - c) / s).collect(), faces }));
+        self.shape = Shape::Mesh(Rc::new(PolyMesh { verts: local.iter().map(|v| (*v - c) / s).collect(), faces: m.f.clone() }));
     }
 
     /// If the edited mesh is a perfect block or wedge again, switch back to the
@@ -544,11 +564,37 @@ impl Scene {
         }
     }
 
+    /// Everything that is hidden by itself.
+    pub fn hidden(&self) -> Vec<Id> {
+        self.nodes.iter().enumerate().filter(|(_, n)| n.as_ref().map_or(false, |n| !n.visible)).map(|(i, _)| i as Id).collect()
+    }
+
+    /// Removes the models and folders left empty from here up. `id` may be gone already.
+    pub fn prune_empty(&mut self, mut id: Id) {
+        while id != ROOT && self.get(id).map_or(false, |n| n.is_container() && n.children.is_empty()) {
+            let up = self.node(id).parent;
+            self.remove(id);
+            id = up;
+        }
+    }
+
     pub fn count_parts(&self) -> usize {
         self.nodes.iter().flatten().filter(|n| matches!(n.kind, Kind::Part(_))).count()
     }
 
     /// True if both snapshots share exactly the same nodes.
+    /// What is here and was not in `other`, without what is inside of it.
+    pub fn new_since(&self, other: &Scene) -> Vec<Id> {
+        let has = |s: &Scene, id: Id| s.nodes.get(id as usize).map_or(false, Option::is_some);
+        (1..self.nodes.len() as Id)
+            .filter(|id| has(self, *id) && !has(other, *id))
+            .filter(|id| {
+                let p = self.node(*id).parent;
+                p == ROOT || has(other, p)
+            })
+            .collect()
+    }
+
     pub fn same_as(&self, other: &Scene) -> bool {
         self.nodes.len() == other.nodes.len()
             && self.nodes.iter().zip(&other.nodes).all(|(a, b)| match (a, b) {
@@ -590,6 +636,21 @@ impl Scene {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_came_back_is_found_without_what_is_inside_of_it() {
+        let mut s = Scene::new();
+        let block = |n: &str| Tree::part(n, Part::block(Vec3::ZERO, Vec3::ONE, DEFAULT_COLOR));
+        let a = s.insert_tree(ROOT, None, &block("A"));
+        let m = s.insert_tree(ROOT, None, &Tree::group("M", Kind::Model, vec![block("B"), block("C")]));
+        let full = s.clone();
+        assert!(full.new_since(&s).is_empty());
+        s.remove(m);
+        assert_eq!(full.new_since(&s), vec![m]);
+        assert!(s.new_since(&full).is_empty());
+        s.remove(a);
+        assert_eq!(full.new_since(&s), vec![a, m]);
+    }
 
     #[test]
     fn boxes_overlap_only_when_they_run_into_each_other() {

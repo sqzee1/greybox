@@ -6,6 +6,8 @@ use glam::{Mat3, Quat, Vec3};
 #[derive(Clone)]
 pub struct Params {
     pub height: f32,
+    /// Blocks have a height of their own, the last one pulled with the mouse.
+    pub block_h: f32,
     pub thickness: f32,
     pub floor: f32,
     pub step: f32,
@@ -18,7 +20,9 @@ pub struct Params {
     pub win_fixed: bool,
     pub room_floor: bool,
     pub room_ceiling: bool,
+    /// Walls go a little past their loose ends, so the next one closes the corner.
     pub extend: bool,
+    pub wall_style: crate::walls::WallStyle,
     /// Level (Y height) at which the floor plan is drawn.
     pub base_y: f32,
     pub color: [u8; 3],
@@ -28,6 +32,7 @@ impl Default for Params {
     fn default() -> Self {
         Params {
             height: 12.0,
+            block_h: 4.0,
             thickness: 1.0,
             floor: 1.0,
             step: 1.0,
@@ -40,6 +45,7 @@ impl Default for Params {
             room_floor: true,
             room_ceiling: false,
             extend: true,
+            wall_style: crate::walls::WallStyle::Plain,
             base_y: 0.0,
             color: DEFAULT_COLOR,
         }
@@ -68,22 +74,6 @@ pub fn floor(a: Vec3, b: Vec3, y: f32, p: &Params) -> Option<Tree> {
     Some(boxed(tr!("Floor", "Piso"), Vec3::new(c.x, y + p.floor * 0.5, c.z), Vec3::new(hi.x - lo.x, p.floor, hi.z - lo.z), p.color))
 }
 
-pub fn wall(a: Vec3, b: Vec3, y: f32, p: &Params) -> Option<Tree> {
-    let d = Vec3::new(b.x - a.x, 0.0, b.z - a.z);
-    let len = d.length();
-    if len < 0.01 {
-        return None;
-    }
-    let mid = (a + b) * 0.5;
-    let mut part = Part::block(
-        Vec3::new(mid.x, y + p.height * 0.5, mid.z),
-        Vec3::new(len + if p.extend { p.thickness } else { 0.0 }, p.height, p.thickness),
-        p.color,
-    );
-    part.rot = Quat::from_rotation_y((-d.z).atan2(d.x));
-    Some(Tree::part(tr!("Wall", "Parede"), part))
-}
-
 pub fn room(a: Vec3, b: Vec3, y: f32, p: &Params) -> Option<Tree> {
     let (lo, hi) = rect(a, b)?;
     let (w, d, t, h) = (hi.x - lo.x, hi.z - lo.z, p.thickness, p.height);
@@ -91,12 +81,17 @@ pub fn room(a: Vec3, b: Vec3, y: f32, p: &Params) -> Option<Tree> {
         return None;
     }
     let c = (lo + hi) * 0.5;
-    let cy = y + h * 0.5;
+    // Walls between the four corners, so any of them can be pulled later.
+    // Two go around the corner and the other two stop against them.
+    let r = t * 0.5;
+    let at = |x: f32, z: f32| Vec3::new(x, y, z);
+    let (nw, ne, sw, se) = (at(lo.x + r, lo.z + r), at(hi.x - r, lo.z + r), at(lo.x + r, hi.z - r), at(hi.x - r, hi.z - r));
+    let wall = |name: &str, a: Vec3, b: Vec3, e: f32| crate::walls::segment(a, b, y, h, t, [e; 2], p.color).map(|w| Tree::part(name, w));
     let mut ch = vec![
-        boxed(tr!("North wall", "Parede norte"), Vec3::new(c.x, cy, lo.z + t * 0.5), Vec3::new(w, h, t), p.color),
-        boxed(tr!("South wall", "Parede sul"), Vec3::new(c.x, cy, hi.z - t * 0.5), Vec3::new(w, h, t), p.color),
-        boxed(tr!("West wall", "Parede oeste"), Vec3::new(lo.x + t * 0.5, cy, c.z), Vec3::new(t, h, d - 2.0 * t), p.color),
-        boxed(tr!("East wall", "Parede leste"), Vec3::new(hi.x - t * 0.5, cy, c.z), Vec3::new(t, h, d - 2.0 * t), p.color),
+        wall(tr!("North wall", "Parede norte"), nw, ne, r)?,
+        wall(tr!("South wall", "Parede sul"), sw, se, r)?,
+        wall(tr!("West wall", "Parede oeste"), nw, sw, -r)?,
+        wall(tr!("East wall", "Parede leste"), ne, se, -r)?,
     ];
     let inner = Vec3::new(w - 2.0 * t, p.floor, d - 2.0 * t);
     if p.room_floor {
@@ -153,6 +148,7 @@ pub fn ramp(a: Vec3, b: Vec3, y: f32, p: &Params) -> Option<Tree> {
         shape: Shape::Wedge,
         negative: false,
         merged: None,
+        wall: None,
     };
     Some(Tree::part(tr!("Ramp", "Rampa"), part))
 }
@@ -394,7 +390,8 @@ pub fn opening_tilted(neg: &Part) -> bool {
     !(v.y > 0.9999 || (n.y.abs() > 0.9999 && u.x.abs() > 0.9999))
 }
 
-/// Negative part that cuts a door or window into the clicked face.
+/// Negative part that cuts a door or window into the clicked face, all of it
+/// inside the face when it fits.
 /// `sill`: None = door (resting on the bottom of the wall); Some(None) = free
 /// window, centered on the cursor; Some(Some(h)) = window with a fixed sill.
 /// `aligned`: follow the rotation of the part (see `opening_axes`); the grid
@@ -409,12 +406,17 @@ pub fn opening(target: &Part, point: Vec3, normal: Vec3, w: f32, h: f32, sill: O
     let edge = |x: f32| if snap > 0.0 { (x / snap).round() * snap } else { x };
     let (ou, ov) = if aligned { (target.pos.dot(u) - reach(target, u), target.pos.dot(v) - reach(target, v)) } else { (0.0, 0.0) };
     // Horizontally and vertically, the edge of the opening lands on the grid.
-    let cu = ou + edge(point.dot(u) - ou - w * 0.5) + w * 0.5;
+    // Near an end it stops there instead of coming out of the part.
+    let inside = |c: f32, axis: Vec3, size: f32| {
+        let (mid, room) = (target.pos.dot(axis), reach(target, axis) - size * 0.5);
+        if room > 0.0 { c.clamp(mid - room, mid + room) } else { c }
+    };
+    let cu = inside(ou + edge(point.dot(u) - ou - w * 0.5) + w * 0.5, u, w);
     let bottom = target.pos.dot(v) - reach(target, v);
     let (cv, height) = match sill {
         None => (bottom - 0.1 + (h + 0.1) * 0.5, h + 0.1),
         Some(Some(sill)) => (bottom + sill + h * 0.5, h),
-        Some(None) => (ov + edge(point.dot(v) - ov - h * 0.5) + h * 0.5, h),
+        Some(None) => (inside(ov + edge(point.dot(v) - ov - h * 0.5) + h * 0.5, v, h), h),
     };
     let center = u * cu + v * cv + n * target.pos.dot(n);
     Some(Part {
@@ -425,6 +427,7 @@ pub fn opening(target: &Part, point: Vec3, normal: Vec3, w: f32, h: f32, sill: O
         shape: Shape::Block,
         negative: true,
         merged: None,
+        wall: None,
     })
 }
 
@@ -475,6 +478,20 @@ mod tests {
 
     fn parallel(a: Vec3, b: Vec3) -> bool {
         a.dot(b).abs() > 0.9999
+    }
+
+    #[test]
+    fn a_door_near_the_end_stays_inside_the_wall() {
+        let wall = Part::block(Vec3::new(0.0, 6.0, 0.0), Vec3::new(20.0, 12.0, 1.0), [100; 3]);
+        for x in [-30.0, -9.7, 9.7, 30.0] {
+            let door = opening(&wall, Vec3::new(x, 3.0, 0.5), Vec3::Z, 5.0, 8.0, None, 1.0, false).unwrap();
+            assert!((door.pos.x.abs() - 7.5).abs() < 1e-4, "{}", door.pos.x);
+            let window = opening(&wall, Vec3::new(x, 40.0, 0.5), Vec3::Z, 5.0, 4.0, Some(None), 1.0, false).unwrap();
+            assert!((window.pos.y - 10.0).abs() < 1e-4, "{}", window.pos.y);
+        }
+        // One that does not fit goes where it was asked.
+        let wide = opening(&wall, Vec3::new(4.0, 3.0, 0.5), Vec3::Z, 30.0, 8.0, None, 1.0, false).unwrap();
+        assert!((wide.pos.x - 4.0).abs() < 1e-4);
     }
 
     #[test]

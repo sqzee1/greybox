@@ -21,6 +21,25 @@ pub struct Config {
     /// Sun shadows and soft shade where parts meet.
     pub shadows: bool,
     pub cam_speed: f32,
+    /// Speed of the animations: 1 is the usual, 0.5 is half as fast.
+    pub anim_speed: f32,
+    /// Locked axes and arrows follow the part instead of the world.
+    pub axis_local: bool,
+    /// Lines up what is moved or drawn with the parts around it.
+    pub guides: bool,
+    /// Vertices jump to the corner under the mouse.
+    pub snap_vertex: bool,
+    /// Vertices left on top of each other become one.
+    pub auto_merge: bool,
+    /// After its base, a block asks for its height with the mouse.
+    pub pull_height: bool,
+    /// What is drawn follows the part under the mouse without holding the key.
+    pub follow_surface: bool,
+    /// What is drawn cuts instead of adding.
+    pub cut_mode: bool,
+    /// Counts and frame rate at the bottom, and the list of what the keys do.
+    pub show_stats: bool,
+    pub show_hints: bool,
     /// When dragging, parts rest against their neighbors instead of passing through them.
     pub collide: bool,
     /// A click on a model selects the part under the mouse, not the whole model.
@@ -36,7 +55,7 @@ pub struct Config {
     /// Sky, light and air over the scene; off keeps the plain colors of the theme.
     pub weather_on: bool,
     pub weather: String,
-    /// Dust floating in the air of the weather.
+    /// Dust, snow, rain or leaves in the air of the weather.
     pub particles: bool,
     /// How the parts are drawn (see `weather::Shade`).
     pub shade: String,
@@ -69,6 +88,16 @@ impl Default for Config {
             wireframe: false,
             shadows: true,
             cam_speed: 32.0,
+            anim_speed: 1.0,
+            axis_local: false,
+            guides: true,
+            snap_vertex: true,
+            auto_merge: false,
+            pull_height: true,
+            follow_surface: false,
+            cut_mode: false,
+            show_stats: false,
+            show_hints: false,
             collide: true,
             pick_parts: false,
             lift_key: "Ctrl".into(),
@@ -116,6 +145,11 @@ fn path() -> Option<PathBuf> {
 }
 
 impl Config {
+    /// How many times longer than usual the animations take.
+    pub fn anim_len(&self) -> f32 {
+        1.0 / self.anim_speed.clamp(0.1, 4.0)
+    }
+
     pub fn load() -> Config {
         path()
             .and_then(|p| std::fs::read(p).ok())

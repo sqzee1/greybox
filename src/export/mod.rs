@@ -113,7 +113,7 @@ fn collect(trees: &[Tree], scale: f32, out: &mut Vec<ExNode>) {
                         rot: p.rot.normalize(),
                         color: p.color,
                         verts: m.verts.iter().map(|v| *v * p.size * scale).collect(),
-                        faces: m.faces.clone(),
+                        faces: m.convex_faces(p.size),
                         uv_k: 1.0 / scale,
                     }),
                 });
@@ -415,7 +415,7 @@ mod file_tests {
     fn rich_scene() -> Vec<Tree> {
         let p = layout::Params::default();
         let mut trees = layout::demo();
-        trees.push(layout::wall(Vec3::new(30.0, 0.0, -30.0), Vec3::new(38.0, 0.0, -22.0), 0.0, &p).unwrap());
+        trees.push(crate::walls::styled(Vec3::new(30.0, 0.0, -30.0), Vec3::new(38.0, 0.0, -22.0), 0.0, &p, p.wall_style, [0.5; 2], true, false).unwrap());
         let mut tilted = Part::block(Vec3::new(-36.0, 9.0, 28.0), Vec3::new(2.0, 6.0, 4.0), [196, 84, 84]);
         tilted.rot = Quat::from_rotation_y(0.7) * Quat::from_rotation_x(0.5) * Quat::from_rotation_z(-0.3);
         trees.push(Tree::part("Tilted", tilted));
@@ -437,6 +437,7 @@ mod file_tests {
             shape: Shape::Mesh(Rc::new(mesh)),
             negative: false,
             merged: Some(Rc::new(crate::scene::Merged { sources, size0: size })),
+            wall: None,
         };
         trees.push(Tree::group("Facade", Kind::Folder, vec![Tree::part("Wall with door", merged)]));
         trees

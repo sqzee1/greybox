@@ -1,11 +1,13 @@
 //! Interface: shared widgets, menus, the explorer, properties and windows.
 //! Where the panels go is decided in `shell.rs`.
 
-use crate::app::{Act, App, Tool};
+use crate::app::{Act, App, Opt, Tool};
 use crate::camera::View;
+use crate::editmesh::{Elem, MeshOp};
 use crate::export::Format;
 use crate::icons::{self, Icon};
 use crate::keys::{self, Cmd, Combo, CMDS};
+use crate::modal::Op;
 use crate::scene::*;
 use crate::theme::{self, mix, semibold, Theme};
 use eframe::egui::{self, pos2, vec2, Align2, Color32, FontId, Rect, Sense, Stroke, StrokeKind};
@@ -442,7 +444,7 @@ impl App {
         let is_model = single.as_ref().map_or(false, |(_, n)| matches!(n.kind, Kind::Model));
         let single_id = single.as_ref().map(|(id, _)| *id);
         if self.selected_opening().is_some() {
-            if item(ui, tr!("Remove Door / Window", "Remover porta / janela"), "Del", true) {
+            if item(ui, tr!("Close This Hole", "Fechar este buraco"), "Del", true) {
                 self.remove_selected_opening();
             }
             ui.separator();
@@ -477,8 +479,71 @@ impl App {
         self.mi(ui, tr!("Negative Part (cuts on Union)", "Peça negativa (corta ao Unir)"), Cmd::Negate, has_sel);
         ui.separator();
         self.mi(ui, tr!("Edit Mesh", "Editar malha"), Cmd::EditMesh, has_sel);
-        self.mi(ui, tr!("Rotate 90°", "Girar 90°"), Cmd::RotateY, has_sel);
-        self.mi(ui, tr!("Tilt 90°", "Inclinar 90°"), Cmd::Tilt, has_sel);
+        if let Some((id, at)) = self.menu_at.filter(|(id, _)| self.scene.part(*id).map_or(false, |p| crate::walls::wall_line(p).is_some())) {
+            if item(ui, tr!("Add a Point to the Wall Here", "Criar um ponto na parede aqui"), tr!("Double-click", "Duplo clique"), true) {
+                let now = self.now;
+                self.split_wall(id, at, now);
+            }
+        }
+        for (name, cmd) in [
+            (tr!("Move", "Mover"), Cmd::Do(Op::Move)),
+            (tr!("Rotate", "Girar"), Cmd::Do(Op::Rotate)),
+            (tr!("Scale", "Escala"), Cmd::Do(Op::Scale)),
+            (tr!("Mirror", "Espelhar"), Cmd::Do(Op::Mirror)),
+            (tr!("Rotate 90°", "Girar 90°"), Cmd::RotateY),
+            (tr!("Tilt 90°", "Inclinar 90°"), Cmd::Tilt),
+        ] {
+            self.mi(ui, name, cmd, has_sel);
+        }
+        ui.separator();
+        self.mi(ui, tr!("Hide", "Esconder"), Cmd::Hide, has_sel);
+        self.mi(ui, tr!("Hide Everything Else", "Esconder o resto"), Cmd::HideRest, has_sel);
+        self.mi(ui, tr!("Show What Is Hidden", "Mostrar o que está escondido"), Cmd::ShowAll, true);
+    }
+
+    /// What can be done with the picked elements of a mesh.
+    pub fn mesh_items(&mut self, ui: &mut egui::Ui) {
+        let some = self.edit.as_ref().map_or(false, |e| e.count() > 0);
+        let groups: [&[(&str, Cmd, bool)]; 4] = [
+            &[
+                (tr!("Extrude", "Extrudar"), Cmd::InMesh(Op::Extrude), some),
+                (tr!("Inset", "Inset (face para dentro)"), Cmd::InMesh(Op::Inset), some),
+                (tr!("Bevel", "Chanfrar"), Cmd::InMesh(Op::Bevel), some),
+                (tr!("Loop Cut", "Corte em anel"), Cmd::InMesh(Op::LoopCut), true),
+                (tr!("Knife", "Faca"), Cmd::InMesh(Op::Knife), true),
+                (tr!("Slide", "Deslizar"), Cmd::InMesh(Op::Slide), some),
+            ],
+            &[
+                (tr!("Fill", "Preencher"), Cmd::Mesh(MeshOp::Fill), some),
+                (tr!("Bridge", "Ponte"), Cmd::Mesh(MeshOp::Bridge), some),
+                (tr!("Connect", "Ligar"), Cmd::Mesh(MeshOp::Connect), some),
+                (tr!("Subdivide", "Subdividir"), Cmd::Mesh(MeshOp::Subdivide), some),
+                (tr!("Merge…", "Fundir…"), Cmd::MergeMenu, some),
+                (tr!("Merge Close Vertices", "Fundir vértices próximos"), Cmd::Mesh(MeshOp::Weld), true),
+            ],
+            &[
+                (tr!("Pick the Loop", "Escolher o laço"), Cmd::Mesh(MeshOp::Loop), some),
+                (tr!("Pick the Ring", "Escolher o anel"), Cmd::Mesh(MeshOp::Ring), some),
+                (tr!("Pick Everything Joined", "Escolher tudo que está ligado"), Cmd::Mesh(MeshOp::Linked), some),
+                (tr!("Pick All", "Escolher tudo"), Cmd::SelectAll, true),
+                (tr!("Invert", "Inverter"), Cmd::Invert, true),
+            ],
+            &[
+                (tr!("Flip Faces", "Virar faces"), Cmd::Mesh(MeshOp::Flip), some),
+                (tr!("Turn Outwards", "Virar para fora"), Cmd::Mesh(MeshOp::Outwards), true),
+                (tr!("Dissolve", "Dissolver"), Cmd::Mesh(MeshOp::Dissolve), some),
+                (tr!("Delete…", "Excluir…"), Cmd::DeleteMenu, some),
+                (tr!("Finish Editing", "Concluir edição"), Cmd::EditMesh, true),
+            ],
+        ];
+        for (i, g) in groups.iter().enumerate() {
+            if i > 0 {
+                ui.separator();
+            }
+            for (name, cmd, on) in g.iter() {
+                self.mi(ui, name, *cmd, *on);
+            }
+        }
     }
 
     /// Tooltip with the current shortcut in parentheses.
@@ -510,6 +575,7 @@ impl App {
             Tool::Ramp => (Icon::Ramp, tr!("Ramp", "Rampa")),
             Tool::Door => (Icon::Door, tr!("Door", "Porta")),
             Tool::Window => (Icon::Window, tr!("Window", "Janela")),
+            Tool::Hole => (Icon::Hole, tr!("Hole", "Vão")),
             Tool::Stamp => (Icon::Preset, "Preset"),
         }
     }
@@ -803,7 +869,7 @@ impl App {
         if self.edit_root != ROOT && ids.iter().any(|id| !self.scene.is_ancestor(self.edit_root, *id) || *id == self.edit_root) {
             self.edit_root = ROOT;
         }
-        if self.edit.as_ref().map_or(false, |e| ids != [e.part]) {
+        if self.edit.as_ref().map_or(false, |e| ids.len() != e.items.len() || !e.items.iter().all(|i| ids.contains(&i.part))) {
             self.exit_edit();
         }
         self.set_sel(ids);
@@ -1069,7 +1135,7 @@ impl App {
         // A door goes a little below the foot of the wall so no rim is left.
         let door = on_wall && sill0 < -0.05;
         let extra = if door { -sill0 } else { 0.0 };
-        section(ui, t, if door { tr!("DOOR", "PORTA") } else { tr!("WINDOW", "JANELA") });
+        section(ui, t, if door { tr!("DOOR", "PORTA") } else if on_wall { tr!("WINDOW", "JANELA") } else { tr!("HOLE", "BURACO") });
         let (mut w, mut h, mut sill) = (neg.size.x, neg.size.y - extra, sill0);
         let mut changed = opt_num(ui, t, tr!("Width", "Largura"), &mut w, 0.25..=500.0, 0.25).changed();
         changed |= opt_num(ui, t, tr!("Height", "Altura"), &mut h, 0.25..=500.0, 0.25).changed();
@@ -1095,7 +1161,7 @@ impl App {
             }
         });
         ui.label(
-            egui::RichText::new(tr!("Drag it in the scene to move it, even onto another wall.", "Arraste na cena para mover, até para outra parede."))
+            egui::RichText::new(tr!("Drag it in the scene to move it, even onto another wall. The balls pull its sides.", "Arraste na cena para mover, até para outra parede. As bolinhas puxam os lados."))
                 .size(11.5)
                 .color(t.text_dim),
         );
@@ -1221,6 +1287,9 @@ impl App {
                     }
                 };
                 let lift = self.cfg.lift_key.clone();
+                let mesh = |op: MeshOp| k(Cmd::Mesh(op));
+                let own = |op: Op| k(Cmd::InMesh(op));
+                let modes = [Elem::Vertex, Elem::Edge, Elem::Face].map(|m| k(Cmd::MeshMode(m))).join(" / ");
                 let rows: Vec<(&str, Vec<(String, &str)>)> = vec![
                     (
                         tr!("CAMERA", "CÂMERA"),
@@ -1228,53 +1297,95 @@ impl App {
                             (tr!("Right button + drag", "Botão direito + arrastar").into(), tr!("Look around", "Olhar em volta")),
                             (format!("{} {} {} {}", k(Cmd::CamForward), k(Cmd::CamLeft), k(Cmd::CamBack), k(Cmd::CamRight)), tr!("Walk", "Andar")),
                             (format!("{} / {}", k(Cmd::CamDown), k(Cmd::CamUp)), tr!("Down / up", "Descer / subir")),
-                            (tr!("Shift", "Shift").into(), tr!("Walk slowly", "Andar devagar")),
+                            ("Shift".into(), tr!("Walk slowly", "Andar devagar")),
                             (tr!("Mouse wheel", "Roda do mouse").into(), tr!("Zoom in / out", "Aproximar / afastar")),
                             (tr!("Right button + wheel", "Botão direito + roda").into(), tr!("Camera speed", "Velocidade da câmera")),
                             (tr!("Middle button + drag", "Botão do meio + arrastar").into(), tr!("Pan the view", "Deslocar a vista")),
                             (k(Cmd::Focus), tr!("Focus on selection", "Focar na seleção")),
                             (k(Cmd::ToggleView), tr!("Toggle 3D / floor plan", "Alternar 3D / planta")),
-                            (k(Cmd::Wireframe), tr!("Wireframe: the edges of every polygon", "Wireframe: as arestas de todos os polígonos")),
-                            (trf!("Hold {}", "Segurar {}", k(Cmd::Wireframe)), tr!("View wheel: shading, views and weather", "Roda de vista: sombreamento, vistas e clima")),
-                            (k(Cmd::Ambience), tr!("Weather and music", "Clima e música")),
                         ],
                     ),
                     (
-                        tr!("DRAWING", "DESENHO"),
+                        tr!("MOVE, ROTATE AND SCALE, AS IN BLENDER", "MOVER, GIRAR E ESCALAR, COMO NO BLENDER"),
+                        vec![
+                            (format!("{} / {} / {}", k(Cmd::Do(Op::Move)), k(Cmd::Do(Op::Rotate)), k(Cmd::Do(Op::Scale))), tr!("Move, rotate or scale with the mouse; click confirms, right-click cancels", "Mover, girar ou escalar com o mouse; clique confirma, botão direito cancela")),
+                            (tr!("X, Y, Z during it", "X, Y, Z durante o gesto").into(), tr!("Lock to an axis; Shift + axis locks the other two", "Travar num eixo; Shift + eixo trava os outros dois")),
+                            (tr!("Numbers during it", "Números durante o gesto").into(), tr!("Exact distance, angle or factor", "Distância, ângulo ou fator exato")),
+                            (tr!("Ctrl during it", "Ctrl durante o gesto").into(), tr!("Inverts the grid", "Inverte a grade")),
+                            (k(Cmd::CopyMove), tr!("Duplicate and move the copy", "Duplicar e mover a cópia")),
+                            (k(Cmd::Repeat), tr!("Repeat the last one", "Repetir o último")),
+                            (k(Cmd::Do(Op::Mirror)), tr!("Mirror, then X, Y or Z", "Espelhar, depois X, Y ou Z")),
+                            (format!("{} / {}", k(Cmd::RotateY), k(Cmd::Tilt)), tr!("Rotate / tilt 90°", "Girar / inclinar 90°")),
+                            (tr!("Arrows, PageUp / PageDown", "Setas, PageUp / PageDown").into(), tr!("Nudge one step of the grid", "Empurrar um passo da grade")),
+                            (tr!("Balls on the faces", "Bolinhas nas faces").into(), tr!("Pull a face; Shift before: a new block comes out of it", "Puxam uma face; Shift antes: sai um bloco novo dela")),
+                        ],
+                    ),
+                    (
+                        tr!("BUILDING", "CONSTRUÇÃO"),
                         vec![
                             (trf!("Hold {}", "Segurar {}", k(Cmd::BuildWheel)), tr!("Build wheel: point at a piece and let go. Right-click keeps it in the favorites", "Roda de construir: aponte para a peça e solte. Botão direito põe nos favoritos")),
                             (trf!("Tap {}", "Tocar {}", k(Cmd::BuildWheel)), tr!("Pick the last piece again", "Pegar de novo a última peça")),
-                            (k(Cmd::Library), tr!("Preset library", "Biblioteca de presets")),
-                            (tr!("Drag", "Arrastar").into(), tr!("Block, room, floor, stairs, ramp", "Bloco, sala, piso, escada, rampa")),
-                            (trf!("Hold {lift} while drawing", "Segurar {lift} ao desenhar"), tr!("Pull the height with the mouse", "Puxar a altura com o mouse")),
-                            (tr!("Block on a wall", "Bloco sobre uma parede").into(), tr!("The block grows out of it", "O bloco nasce saindo dela")),
-                            (tr!("Click with Door / Window", "Clique com Porta / Janela").into(), tr!("Cuts the opening at the clicked point", "Abre o vão no ponto clicado")),
-                            (tr!("Drag a door / window", "Arrastar uma porta / janela").into(), tr!("Moves it along the wall or onto another wall", "Move pela parede ou para outra parede")),
-                            (tr!("Click a door / window, then Del", "Clicar numa porta / janela e Del").into(), tr!("Removes it and closes the wall", "Remove e fecha a parede")),
-                            (tr!("Click with a preset", "Clique com um preset").into(), tr!("Places the preset there", "Coloca o preset ali")),
-                            (
-                                trf!("Hold {} over a part", "Segurar {} sobre uma peça", k(Cmd::Align)),
-                                tr!("What you draw, place or drag takes that part's rotation", "O que você desenha, coloca ou arrasta pega a rotação dela"),
-                            ),
+                            (tr!("1 to 0", "1 a 0").into(), tr!("Block, wall, presets, room, floor, stairs, ramp, door, window, hole", "Bloco, parede, presets, sala, piso, escada, rampa, porta, janela, vão")),
+                            (tr!("Drag, let go, pull, click", "Arrastar, soltar, puxar, clicar").into(), tr!("Base and then height of a block, a ramp or stairs", "Base e depois altura de um bloco, rampa ou escada")),
+                            (tr!("Stairs over a platform", "Escada sobre uma plataforma").into(), tr!("They stop at its side, as tall as it", "Param no lado dela, na mesma altura")),
+                            (tr!("Yellow lines", "Linhas amarelas").into(), tr!("Lined up with another part; Alt ignores them", "Alinhado com outra peça; Alt ignora")),
+                            (trf!("Hold {lift} while drawing", "Segurar {lift} ao desenhar"), tr!("Pull the height of a wall, room or floor", "Puxar a altura de uma parede, sala ou piso")),
+                            (trf!("Hold {}", "Segurar {}", k(Cmd::Align)), tr!("What you draw or drag takes the rotation of the part under the mouse", "O que você desenha ou arrasta pega a rotação da peça sob o mouse")),
+                            (tr!("Balls at the ends of a wall", "Bolinhas nas pontas da parede").into(), tr!("Pull the corner; the walls joined there come along", "Puxam o canto; as paredes ligadas ali vão junto")),
+                            (tr!("Double-click a wall", "Duplo clique na parede").into(), tr!("New point, to bend it there", "Ponto novo, para dobrar ali")),
                         ],
                     ),
                     (
-                        tr!("SELECTION AND PARTS", "SELEÇÃO E PEÇAS"),
+                        tr!("CUTTING", "RECORTAR"),
                         vec![
-                            (tr!("Click", "Clique").into(), tr!("Select (Shift or Ctrl adds)", "Selecionar (Shift ou Ctrl soma)")),
+                            (k(Cmd::CutMode), tr!("Subtract mode: the blocks and ramps you draw cut", "Modo Subtrair: os blocos e rampas que você desenha recortam")),
+                            (k(Cmd::Negate), tr!("The selected part becomes a cut, or the cut becomes a part again", "A peça selecionada vira recorte, ou o recorte volta a ser peça")),
+                            (k(Cmd::Subtract), tr!("The selected part cuts what it goes through and goes away", "A peça selecionada corta o que atravessa e some")),
+                            (tr!("Drag a hole", "Arrastar um buraco").into(), tr!("Moves it, even onto another wall; the balls change its size", "Move, até para outra parede; as bolinhas mudam o tamanho")),
+                            (tr!("Click a hole, then Del", "Clicar num buraco e Del").into(), tr!("Closes it", "Fecha o buraco")),
+                            (format!("{} / {}", k(Cmd::Union), k(Cmd::Separate)), tr!("Join the selected parts / take them apart", "Unir as peças selecionadas / separar")),
+                        ],
+                    ),
+                    (
+                        tr!("MESH EDITING", "EDIÇÃO DE MALHA"),
+                        vec![
+                            (k(Cmd::EditMesh), tr!("In and out", "Entrar e sair")),
+                            (modes, tr!("Vertices / edges / faces", "Vértices / arestas / faces")),
+                            (tr!("Click, Shift + click, Alt + click", "Clique, Shift + clique, Alt + clique").into(), tr!("Pick, add, pick the whole loop", "Escolher, somar, escolher o laço inteiro")),
+                            (format!("{} / {}", own(Op::Extrude), own(Op::Inset)), tr!("Extrude / inset", "Extrudar / inset")),
+                            (format!("{} / {}", own(Op::Bevel), own(Op::Chamfer)), tr!("Bevel edges / vertices", "Chanfrar arestas / vértices")),
+                            (format!("{} / {}", own(Op::LoopCut), own(Op::Knife)), tr!("Loop cut / knife", "Corte em anel / faca")),
+                            (format!("{} {}", k(Cmd::Do(Op::Move)), k(Cmd::Do(Op::Move))), tr!("Slide along the edges", "Deslizar pelas arestas")),
+                            (format!("{} / {} / {}", mesh(MeshOp::Fill), mesh(MeshOp::Bridge), mesh(MeshOp::Connect)), tr!("Fill / bridge / connect", "Preencher / ponte / ligar")),
+                            (format!("{} / {}", k(Cmd::MergeMenu), k(Cmd::DeleteMenu)), tr!("Merge menu / delete menu", "Menu de fundir / menu de excluir")),
+                            (mesh(MeshOp::Subdivide), tr!("Subdivide", "Subdividir")),
+                            (mesh(MeshOp::Linked), tr!("Pick everything joined", "Escolher tudo que está ligado")),
+                        ],
+                    ),
+                    (
+                        tr!("SELECTION", "SELEÇÃO"),
+                        vec![
+                            (tr!("Click", "Clique").into(), tr!("Select (Shift or Ctrl adds); again at the same place: what is behind", "Selecionar (Shift ou Ctrl soma); de novo no mesmo lugar: o que está atrás")),
                             (tr!("Alt + click", "Alt + clique").into(), tr!("Select the part inside the model", "Selecionar a peça dentro do modelo")),
-                            (k(Cmd::PickParts), tr!("Model parts: every click selects the part, not the model (Alt then picks the model)", "Peças do modelo: todo clique seleciona a peça, não o modelo (Alt passa a pegar o modelo)")),
-                            (tr!("Double-click", "Duplo clique").into(), tr!("Enter the model, or open a union to change its parts and cuts", "Entrar no modelo, ou abrir uma união para mexer nas peças e recortes")),
-                            (tr!("Drag part", "Arrastar peça").into(), tr!("Move; collides with the ground, walls and sides", "Mover; encosta no chão, nas paredes e nas laterais")),
-                            (format!("{} / {}", k(Cmd::RotateY), k(Cmd::Tilt)), tr!("Rotate / tilt 90°", "Girar / inclinar 90°")),
-                            (k(Cmd::Duplicate), tr!("Duplicate", "Duplicar")),
+                            (tr!("Double-click", "Duplo clique").into(), tr!("Enter the model, or open a union to change its parts", "Entrar no modelo, ou abrir uma união para mexer nas peças")),
+                            (tr!("Shift + drag", "Shift + arrastar").into(), tr!("Leaves a copy behind", "Deixa uma cópia no lugar")),
+                            (format!("{} / {} / {}", k(Cmd::SelectAll), k(Cmd::SelectNone), k(Cmd::Invert)), tr!("Everything / nothing / the opposite", "Tudo / nada / o contrário")),
+                            (format!("{} / {} / {}", k(Cmd::Hide), k(Cmd::HideRest), k(Cmd::ShowAll)), tr!("Hide / hide the rest / show again", "Esconder / esconder o resto / mostrar de novo")),
                             (format!("{} / {}", k(Cmd::GroupModel), k(Cmd::Ungroup)), tr!("Group into model / ungroup", "Agrupar em modelo / desagrupar")),
-                            (k(Cmd::Union), tr!("Union: joins the selected parts into one", "Unir: junta as peças selecionadas numa só")),
-                            (k(Cmd::Subtract), tr!("Subtract: the selected part cuts everything it runs into", "Recortar: a peça selecionada corta tudo que atravessa")),
-                            (k(Cmd::Separate), tr!("Separate: takes a union or a cut apart", "Separar: desmonta uma união ou um recorte")),
-                            (k(Cmd::EditMesh), tr!("Edit mesh", "Editar malha")),
                             (k(Cmd::SavePreset), tr!("Save selection as preset", "Salvar seleção como preset")),
                             (k(Cmd::Rename), tr!("Rename", "Renomear")),
+                        ],
+                    ),
+                    (
+                        tr!("VIEW", "VISTA"),
+                        vec![
+                            (k(Cmd::Search), tr!("Search for any command by name", "Buscar qualquer comando pelo nome")),
+                            (k(Cmd::Wireframe), tr!("Wireframe; hold for the view wheel", "Wireframe; segure para a roda de vista")),
+                            (k(Cmd::XRay), tr!("X-ray", "Raio-X")),
+                            (k(Cmd::Ambience), tr!("Weather and music", "Clima e música")),
+                            (format!("{} / {}", k(Cmd::GridDown), k(Cmd::GridUp)), tr!("Smaller / larger grid", "Grade menor / maior")),
+                            (format!("{} / {}", k(Cmd::SnapToggle), k(Cmd::SnapMenu)), tr!("Snap on and off / what to snap to", "Ligar e desligar o encaixe / no que encaixar")),
+                            (k(Cmd::FullScreen), tr!("Full screen", "Tela cheia")),
                             (k(Cmd::Cancel), tr!("Cancel / leave the mode", "Cancelar / sair do modo")),
                         ],
                     ),
@@ -1377,7 +1488,7 @@ impl App {
             .show(ctx, |ui| {
                 ui.set_width(540.0);
                 ui.horizontal(|ui| {
-                    for (i, label) in [tr!("Shortcuts", "Atalhos"), tr!("General", "Geral")].into_iter().enumerate() {
+                    for (i, label) in [tr!("Shortcuts", "Atalhos"), tr!("General", "Geral"), tr!("Editing", "Edição"), tr!("View and effects", "Vista e efeitos")].into_iter().enumerate() {
                         if ui.selectable_label(dlg.tab == i, label).clicked() {
                             dlg.tab = i;
                             dlg.capture = None;
@@ -1407,16 +1518,9 @@ impl App {
                             }
                         });
                     });
-                    cfg_changed |= ui
-                        .checkbox(&mut self.cfg.shadows, tr!("Shadows and soft shading", "Sombras e sombreado suave"))
-                        .on_hover_text(tr!("Sun shadows and soft shade where parts meet. Turn off on slow computers.", "Sombras do sol e sombreado suave onde as peças se encontram. Desligue em computadores lentos."))
-                        .changed();
-                    if ui.checkbox(&mut self.cfg.wireframe, tr!("Wireframe (polygon edges)", "Wireframe (arestas dos polígonos)")).changed() {
-                        self.dirty = true;
-                        cfg_changed = true;
+                    for o in [Opt::Hints, Opt::Stats] {
+                        cfg_changed |= ui.checkbox(self.opt_mut(o), o.name()).changed();
                     }
-                    cfg_changed |= ui.checkbox(&mut self.cfg.show_grid, tr!("Ground grid", "Grade do chão")).changed();
-                    cfg_changed |= ui.checkbox(&mut self.cfg.tex_grid, tr!("Grid texture on parts", "Textura de grade nas peças")).changed();
                     ui.horizontal(|ui| {
                         ui.label(tr!("Smoothing (anti-aliasing)", "Suavização (anti-aliasing)"));
                         for (n, label) in [(0u8, tr!("Off", "Desligada")), (2, "2x"), (4, "4x"), (8, "8x")] {
@@ -1428,41 +1532,50 @@ impl App {
                         "A suavização vale a partir da próxima abertura. Desligada é a opção mais leve."
                     )).size(12.0).color(t.text_dim));
 
-                    section(ui, t, tr!("ATMOSPHERE", "AMBIENTE"));
+                    section(ui, t, tr!("CAMERA", "CÂMERA"));
                     ui.horizontal(|ui| {
-                        if ui.checkbox(&mut self.cfg.effects, tr!("Placing animations", "Animações ao colocar")).changed() {
-                            self.fx.on = self.cfg.effects;
-                            cfg_changed = true;
-                        }
-                        cfg_changed |= ui.checkbox(&mut self.cfg.particles, tr!("Dust in the air", "Poeira no ar")).changed();
-                        if ui.checkbox(&mut self.cfg.sfx_on, tr!("Interface sounds", "Sons da interface")).changed() {
-                            self.audio.set_sfx(self.cfg.sfx_on, self.cfg.sfx_volume);
-                            cfg_changed = true;
-                        }
-                    });
-                    if ui.button(tr!("Weather, shading and music…", "Clima, sombreamento e música…")).clicked() {
-                        self.acts.push(Act::Ambience(0));
-                    }
-
-                    section(ui, t, tr!("CAMERA AND EDITING", "CÂMERA E EDIÇÃO"));
-                    ui.horizontal(|ui| {
-                        ui.label(tr!("Camera speed", "Velocidade da câmera"));
+                        ui.label(tr!("Speed", "Velocidade"));
                         cfg_changed |= ui.add(egui::DragValue::new(&mut self.cfg.cam_speed).range(crate::viewport::CAM_SPEED_MIN..=crate::viewport::CAM_SPEED_MAX).speed(1.0)).changed();
                     });
-                    cfg_changed |= ui
-                        .checkbox(&mut self.cfg.collide, tr!("Collide with neighbouring parts while dragging", "Encostar nas peças vizinhas ao arrastar"))
-                        .on_hover_text(tr!(
-                            "The dragged part stops flush against walls and sides instead of passing through them",
-                            "A peça arrastada para rente a paredes e laterais em vez de atravessá-las"
-                        ))
-                        .changed();
-                    cfg_changed |= ui
-                        .checkbox(&mut self.cfg.pick_parts, tr!("Model parts: a click selects the part, not the model", "Peças do modelo: o clique seleciona a peça, não o modelo"))
-                        .on_hover_text(tr!(
-                            "With this on, clicking a model selects the part under the mouse. Alt + click does the opposite.",
-                            "Ligado, clicar num modelo seleciona a peça sob o mouse. Alt + clique faz o contrário."
-                        ))
-                        .changed();
+
+                    section(ui, t, tr!("SOUND", "SOM"));
+                    if ui.checkbox(&mut self.cfg.sfx_on, tr!("Interface sounds", "Sons da interface")).changed() {
+                        self.audio.set_sfx(self.cfg.sfx_on, self.cfg.sfx_volume);
+                        cfg_changed = true;
+                    }
+                    if ui.button(tr!("Music and volumes…", "Música e volumes…")).clicked() {
+                        self.acts.push(Act::Ambience(1));
+                    }
+                    ui.add_space(6.0);
+                    return;
+                }
+                if dlg.tab == 2 {
+                    section(ui, t, tr!("SNAPPING", "ENCAIXE"));
+                    ui.horizontal(|ui| {
+                        cfg_changed |= ui.checkbox(&mut self.cfg.move_snap_on, Opt::Grid.name()).changed();
+                        cfg_changed |= ui.add(egui::DragValue::new(&mut self.cfg.move_snap).range(0.05..=64.0).speed(0.05).max_decimals(2)).changed();
+                    });
+                    ui.horizontal(|ui| {
+                        cfg_changed |= ui.checkbox(&mut self.cfg.rot_snap_on, tr!("Snap rotations", "Encaixar rotações")).changed();
+                        cfg_changed |= ui.add(egui::DragValue::new(&mut self.cfg.rot_snap).range(1.0..=90.0).speed(0.5).suffix("°")).changed();
+                    });
+                    for (o, tip) in [
+                        (Opt::Guides, tr!("Sides and middles catch the ones of the parts around, with a yellow line. Alt ignores them for a moment.", "Lados e meios grudam nos das peças em volta, com uma linha amarela. Alt ignora por um momento.")),
+                        (Opt::Vertex, tr!("Editing a mesh, the vertex jumps to the corner under the mouse. Turned parts catch corners and edges too.", "Na edição de malha, o vértice pula para o canto sob o mouse. Peças giradas também grudam em cantos e arestas.")),
+                        (Opt::Collide, tr!("The dragged part stops flush against walls and sides instead of passing through them", "A peça arrastada para rente a paredes e laterais em vez de atravessá-las")),
+                        (Opt::Merge, tr!("Vertices dropped on top of each other become one", "Vértices largados um em cima do outro viram um só")),
+                    ] {
+                        cfg_changed |= ui.checkbox(self.opt_mut(o), o.name()).on_hover_text(tip).changed();
+                    }
+
+                    section(ui, t, tr!("DRAWING", "DESENHO"));
+                    for (o, tip) in [
+                        (Opt::Pull, tr!("Blocks, ramps and stairs: drag the base, let go, pull the height and click. Off: they use the height of the bar.", "Blocos, rampas e escadas: arraste a base, solte, puxe a altura e clique. Desligado: usam a altura da barra.")),
+                        (Opt::Surface, tr!("The same as holding the align key all the time", "O mesmo que segurar a tecla de alinhar o tempo todo")),
+                        (Opt::Cut, tr!("Blocks and ramps you draw open a hole in whatever they go through", "Blocos e rampas que você desenha abrem um buraco no que atravessam")),
+                    ] {
+                        cfg_changed |= ui.checkbox(self.opt_mut(o), o.name()).on_hover_text(tip).changed();
+                    }
                     ui.horizontal(|ui| {
                         ui.label(tr!("Key to pull the height while drawing", "Tecla para puxar a altura ao desenhar"));
                         for key in ["Ctrl", "Shift", "Alt"] {
@@ -1472,6 +1585,47 @@ impl App {
                             }
                         }
                     });
+
+                    section(ui, t, tr!("SELECTING AND MOVING", "SELECIONAR E MOVER"));
+                    cfg_changed |= ui
+                        .checkbox(&mut self.cfg.pick_parts, tr!("Model parts: a click selects the part, not the model", "Peças do modelo: o clique seleciona a peça, não o modelo"))
+                        .on_hover_text(tr!(
+                            "With this on, clicking a model selects the part under the mouse. Alt + click does the opposite.",
+                            "Ligado, clicar num modelo seleciona a peça sob o mouse. Alt + clique faz o contrário."
+                        ))
+                        .changed();
+                    cfg_changed |= ui
+                        .checkbox(&mut self.cfg.axis_local, Opt::Local.name())
+                        .on_hover_text(tr!("For the arrows, the rings and the X, Y and Z keys. Scale always follows the part.", "Para as setas, os anéis e as teclas X, Y e Z. A escala sempre segue a peça."))
+                        .changed();
+                    ui.add_space(6.0);
+                    return;
+                }
+                if dlg.tab == 3 {
+                    section(ui, t, tr!("SHADING", "SOMBREAMENTO"));
+                    let modes: Vec<(crate::weather::Shade, &str)> = crate::weather::Shade::ALL.iter().map(|s| (*s, s.name())).collect();
+                    if let Some(s) = segmented(ui, t, "settings_shade", &modes, self.shade, true, t.field) {
+                        self.acts.push(Act::Shade(s));
+                    }
+                    ui.label(egui::RichText::new(self.shade.tip()).size(12.0).color(t.text_dim));
+                    ui.add_space(4.0);
+                    cfg_changed |= ui
+                        .checkbox(&mut self.cfg.shadows, tr!("Shadows and soft shading", "Sombras e sombreado suave"))
+                        .on_hover_text(tr!("Sun shadows and soft shade where parts meet. Turn off on slow computers.", "Sombras do sol e sombreado suave onde as peças se encontram. Desligue em computadores lentos."))
+                        .changed();
+                    if ui.checkbox(&mut self.cfg.wireframe, tr!("Wireframe (polygon edges)", "Wireframe (arestas dos polígonos)")).changed() {
+                        self.dirty = true;
+                        cfg_changed = true;
+                    }
+                    cfg_changed |= ui.checkbox(&mut self.cfg.show_grid, tr!("Ground grid", "Grade do chão")).changed();
+                    cfg_changed |= ui.checkbox(&mut self.cfg.tex_grid, tr!("Grid texture on parts", "Textura de grade nas peças")).changed();
+
+                    section(ui, t, tr!("EFFECTS", "EFEITOS"));
+                    cfg_changed |= self.effect_options(ui);
+                    ui.add_space(4.0);
+                    if ui.button(tr!("Weather…", "Clima…")).clicked() {
+                        self.acts.push(Act::Ambience(0));
+                    }
                     ui.add_space(6.0);
                     return;
                 }
@@ -1561,7 +1715,10 @@ impl App {
                             (tr!("Zoom in / out", "Aproximar / afastar"), tr!("Mouse wheel", "Roda do mouse")),
                             (tr!("Camera speed", "Velocidade da câmera"), tr!("Right button + wheel", "Botão direito + roda")),
                             (tr!("Walk slowly", "Andar devagar"), "Shift"),
-                            (tr!("Move a door or window", "Mover uma porta ou janela"), tr!("Drag it", "Arrastar")),
+                            (tr!("Move a door, a window or a hole", "Mover uma porta, janela ou vão"), tr!("Drag it", "Arrastar")),
+                            (tr!("Leave a copy behind", "Deixar uma cópia"), tr!("Shift + drag", "Shift + arrastar")),
+                            (tr!("Select what is behind", "Selecionar o que está atrás"), tr!("Click again", "Clicar de novo")),
+                            (tr!("Step back while drawing", "Voltar um passo ao desenhar"), tr!("Right-click", "Botão direito")),
                         ] {
                             ui.horizontal(|ui| {
                                 ui.allocate_ui_with_layout(vec2(230.0, 20.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {

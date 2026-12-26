@@ -1,14 +1,16 @@
-//! 3D viewport: camera, selection, gizmos, layout tools and mesh editing.
+//! 3D viewport: camera, selection, gizmos and everything that is drawn.
 
-use crate::app::{Act, App, Elem, FlatPart, Tool};
-use crate::keys::Cmd;
-use crate::layout::{Align, Plane};
+use crate::app::{Act, App, FlatPart, Tool};
+use crate::audio::Sfx;
 use crate::camera::View;
-use crate::layout;
+use crate::editmesh::{El, Elem};
+use crate::fx::Pose;
+use crate::keys::Cmd;
+use crate::layout::{self, Align, Plane};
 use crate::panels;
-use crate::mesh::PolyMesh;
-use crate::render::{self, push_seg, FrameParams, Seg, MeshBuf, Vtx};
+use crate::render::{self, push_seg, FrameParams, MeshBuf, Seg, Vtx};
 use crate::scene::*;
+use crate::snap::{self, Mark, Targets};
 use eframe::egui::{self, pos2, vec2, Align2, Color32, FontId, Pos2, Rect, Sense, Stroke};
 use glam::{Affine3A, Mat4, Quat, Vec2, Vec3};
 
@@ -17,6 +19,7 @@ pub const CAM_SPEED_MIN: f32 = 4.0;
 pub const CAM_SPEED_MAX: f32 = 400.0;
 use std::collections::HashSet;
 use std::f32::consts::{PI, TAU};
+use std::rc::Rc;
 use std::sync::Arc;
 
 pub struct Hit {
@@ -27,10 +30,10 @@ pub struct Hit {
 
 #[derive(Clone)]
 pub struct Start {
-    id: Id,
-    pos: Vec3,
-    rot: Quat,
-    size: Vec3,
+    pub id: Id,
+    pub pos: Vec3,
+    pub rot: Quat,
+    pub size: Vec3,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -52,14 +55,19 @@ pub struct AxisDrag {
     center: Vec3,
     half: Vec3,
     pushed: bool,
+    /// The part was created by this drag, one step thick, with Shift held.
+    fresh: bool,
     /// Scale keys held at the last update: (both sides, keep proportions).
     keys: (bool, bool),
+    targets: Rc<Targets>,
+    /// Middle of the box around what is moved, when it started.
+    home: Vec3,
 }
 
 /// A part after a scale drag: the selection is stretched by `f` along each
 /// axis of the gizmo, around `anchor`. With a turned part the stretch is
 /// spread over its own axes, since a part can only grow along them.
-fn stretched(s: &Start, anchor: Vec3, axes: [Vec3; 3], f: Vec3) -> (Vec3, Vec3) {
+pub fn stretched(s: &Start, anchor: Vec3, axes: [Vec3; 3], f: Vec3) -> (Vec3, Vec3) {
     let grow = |v: Vec3| axes[0] * (v.dot(axes[0]) * f.x) + axes[1] * (v.dot(axes[1]) * f.y) + axes[2] * (v.dot(axes[2]) * f.z);
     let m = glam::Mat3::from_quat(s.rot);
     let size = s.size * Vec3::new(grow(m.x_axis).length(), grow(m.y_axis).length(), grow(m.z_axis).length());
@@ -70,21 +78,44 @@ pub enum Drag {
     None,
     Look,
     Pan { dist: f32 },
-    Press { start: Pos2, hit: Option<(Vec3, Id)>, toggle_off: Option<Id> },
+    /// `was`: what is under the mouse was already selected.
+    Press { start: Pos2, hit: Option<(Vec3, Id)>, toggle_off: Option<Id>, was: bool },
     BoxSelect { start: Pos2 },
     /// `lead` is the rotation of the part the mouse grabbed.
-    Free { starts: Vec<Start>, grab: Vec3, center0: Vec3, half: Vec3, lead: Quat, pushed: bool },
+    Free { starts: Vec<Start>, grab: Vec3, center0: Vec3, half: Vec3, lead: Quat, pushed: bool, targets: Rc<Targets> },
     Axis(AxisDrag),
     /// Layout drawing: `plane` is the face (wall, ceiling) when it is not the ground.
     /// With a `frame`, everything is drawn in that frame's own space.
-    Draw { start: Vec3, y: f32, plane: Option<Plane>, frame: Option<Align> },
-    EditMove { axis: Vec3, origin: Vec3, t0: f32, start: Vec<Vec3>, moved: Vec<u32>, pushed: bool },
+    /// `on`: the part it was started over.
+    Draw { start: Vec3, y: f32, plane: Option<Plane>, frame: Option<Align>, on: Option<Id> },
+    /// The base is drawn and the mouse, button up, pulls the height from `h0`.
+    /// `thick`: how thick the part it was drawn on is.
+    Pull { start: Vec3, end: Vec3, y: f32, plane: Option<Plane>, frame: Option<Align>, thick: Option<f32>, h0: f32, t0: Option<f32>, wheel: f32 },
+    /// Pressed on an element of a mesh; `was`: it was already picked.
+    EditPress { start: Pos2, el: Option<(usize, El)>, was: bool },
+    /// Pulling the corner where these walls meet: each as it was, and whether
+    /// it is its second point that moves.
+    WallEnd { before: Scene, at: Vec3, to: Vec3, walls: Vec<(Id, Part, bool)>, targets: Rc<Targets>, pushed: bool },
     /// Pressed on a door or window: a click selects it, moving the mouse starts carrying it.
     OpenPress { start: Pos2, id: Id, idx: usize },
     /// Carrying a door or window to another spot. `before` is the scene with
     /// the opening still in place and `off` keeps it from jumping under the mouse.
     /// `tilted`: it follows a turned part, and keeps doing so wherever it goes.
-    Opening { before: Scene, name: String, neg: Part, door: bool, off: Vec2, tilted: bool },
+    /// `from`: the part it was in.
+    Opening { before: Scene, from: Id, name: String, neg: Part, door: bool, off: Vec2, tilted: bool },
+    /// Pulling one side of a cut, from `at` along that axis of it.
+    OpenSize { before: Scene, id: Id, name: String, neg: Part, axis: usize, side: f32, at: Vec3, t0: f32 },
+}
+
+impl Drag {
+    /// Has it moved anything yet?
+    pub fn changed(&self) -> bool {
+        match self {
+            Drag::Free { pushed, .. } | Drag::WallEnd { pushed, .. } => *pushed,
+            Drag::Axis(d) => d.pushed,
+            _ => false,
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
@@ -96,31 +127,33 @@ pub enum Handling {
     Turn,
 }
 
-struct In {
-    pos: Option<Pos2>,
-    delta: egui::Vec2,
-    p_pressed: bool,
-    p_down: bool,
-    s_pressed: bool,
-    s_down: bool,
-    m_pressed: bool,
-    m_down: bool,
-    scroll: f32,
-    raw_scroll: f32,
-    mods: egui::Modifiers,
+pub struct In {
+    pub pos: Option<Pos2>,
+    pub delta: egui::Vec2,
+    pub p_pressed: bool,
+    pub p_down: bool,
+    pub s_pressed: bool,
+    pub s_down: bool,
+    /// The right button was clicked: pressed and let go without looking around.
+    pub s_click: bool,
+    pub m_pressed: bool,
+    pub m_down: bool,
+    pub scroll: f32,
+    pub raw_scroll: f32,
+    pub mods: egui::Modifiers,
     /// The key that makes what is drawn or dragged follow the part under the mouse.
-    align: bool,
-    dt: f32,
+    pub align: bool,
+    pub dt: f32,
 }
 
-struct Vp {
-    rect: Rect,
-    m: Mat4,
-    aspect: f32,
+pub struct Vp {
+    pub rect: Rect,
+    pub m: Mat4,
+    pub aspect: f32,
 }
 
 impl Vp {
-    fn project(&self, p: Vec3) -> Option<Pos2> {
+    pub fn project(&self, p: Vec3) -> Option<Pos2> {
         let c = self.m * p.extend(1.0);
         if c.w <= 1e-4 {
             return None;
@@ -131,7 +164,7 @@ impl Vp {
         ))
     }
 
-    fn ndc(&self, p: Pos2) -> Vec2 {
+    pub fn ndc(&self, p: Pos2) -> Vec2 {
         Vec2::new(
             (p.x - self.rect.left()) / self.rect.width() * 2.0 - 1.0,
             1.0 - (p.y - self.rect.top()) / self.rect.height() * 2.0,
@@ -153,10 +186,10 @@ struct Handle {
     b: Vec3,
 }
 
-const AXIS_COLORS: [Color32; 3] = [Color32::from_rgb(232, 76, 82), Color32::from_rgb(76, 176, 96), Color32::from_rgb(66, 142, 255)];
-const HOT: Color32 = Color32::from_rgb(255, 214, 72);
+pub const AXIS_COLORS: [Color32; 3] = [Color32::from_rgb(232, 76, 82), Color32::from_rgb(76, 176, 96), Color32::from_rgb(66, 142, 255)];
+pub const HOT: Color32 = Color32::from_rgb(255, 214, 72);
 
-fn seg_dist(p: Pos2, a: Pos2, b: Pos2) -> f32 {
+pub fn seg_dist(p: Pos2, a: Pos2, b: Pos2) -> f32 {
     let ab = b - a;
     let l2 = ab.length_sq();
     let t = if l2 < 1e-6 { 0.0 } else { ((p - a).dot(ab) / l2).clamp(0.0, 1.0) };
@@ -164,7 +197,7 @@ fn seg_dist(p: Pos2, a: Pos2, b: Pos2) -> f32 {
 }
 
 /// Parameter along the line (lo + s·ld) of the point closest to the ray.
-fn line_param(ro: Vec3, rd: Vec3, lo: Vec3, ld: Vec3) -> f32 {
+pub fn line_param(ro: Vec3, rd: Vec3, lo: Vec3, ld: Vec3) -> f32 {
     let w = lo - ro;
     let (a, b, c) = (ld.dot(ld), ld.dot(rd), rd.dot(rd));
     let (d, e) = (ld.dot(w), rd.dot(w));
@@ -176,7 +209,7 @@ fn line_param(ro: Vec3, rd: Vec3, lo: Vec3, ld: Vec3) -> f32 {
     }
 }
 
-fn axis_snap(n: Vec3) -> Vec3 {
+pub fn axis_snap(n: Vec3) -> Vec3 {
     let a = n.abs();
     let m = a.max_element();
     if m > 0.96 {
@@ -193,8 +226,23 @@ fn axis_snap(n: Vec3) -> Vec3 {
     }
 }
 
+/// Snaps the free axes of an offset for a box (its middle and half size), to
+/// the parts around before the grid.
+fn settle(raw: Vec3, free: [bool; 3], b: (Vec3, Vec3), step: f32, tol: f32, around: Option<&Targets>) -> (Vec3, Vec<snap::Guide>) {
+    let mut d = Vec3::from_array(std::array::from_fn(|i| if free[i] { snap::grid(raw[i], step) } else { raw[i] }));
+    let Some(t) = around else { return (d, Vec::new()) };
+    let c = b.0 + raw;
+    let (p, hit, guides) = t.align(c - b.1, c + b.1, free, tol);
+    for i in 0..3 {
+        if hit[i] {
+            d[i] = raw[i] + p[i];
+        }
+    }
+    (d, guides)
+}
+
 /// Takes a tree drawn in a frame's own space out to the world.
-fn place(mut t: Tree, frame: &Option<Align>) -> Tree {
+pub fn place(mut t: Tree, frame: &Option<Align>) -> Tree {
     if let Some(f) = frame {
         f.apply(&mut t);
     }
@@ -223,9 +271,7 @@ fn push_part(part: &Part, color: [u8; 4], xf: Option<Affine3A>, buf: &mut MeshBu
         buf.verts.push(Vtx { pos: w.to_array(), grid: (l + goff).to_array(), color });
     }
     for f in &mesh.faces {
-        for i in 1..f.len().saturating_sub(1) {
-            buf.idx.extend([base + f[0], base + f[i], base + f[i + 1]]);
-        }
+        crate::mesh::split_face(f, |i| mesh.verts[i as usize] * part.size, |a, b, c| buf.idx.extend([base + a, base + b, base + c]));
     }
 }
 
@@ -284,33 +330,6 @@ fn push_outline(out: &mut Vec<Seg>, part: &Part, color: [u8; 4], w: f32) {
     for (a, b) in m.edges() {
         push_seg(out, wv[a as usize], wv[b as usize], color, w);
     }
-}
-
-fn elem_verts(mesh: &PolyMesh, mode: Elem, elems: &[usize]) -> Vec<u32> {
-    let mut out: Vec<u32> = Vec::new();
-    let mut add = |i: u32| {
-        if !out.contains(&i) {
-            out.push(i);
-        }
-    };
-    let edges = if mode == Elem::Edge { mesh.edges() } else { Vec::new() };
-    for e in elems {
-        match mode {
-            Elem::Vertex => add(*e as u32),
-            Elem::Edge => {
-                if let Some((a, b)) = edges.get(*e) {
-                    add(*a);
-                    add(*b);
-                }
-            }
-            Elem::Face => {
-                if let Some(f) = mesh.faces.get(*e) {
-                    f.iter().for_each(|i| add(*i));
-                }
-            }
-        }
-    }
-    out
 }
 
 impl App {
@@ -374,7 +393,7 @@ impl App {
         30.0
     }
 
-    fn starts(&self) -> Vec<Start> {
+    pub fn starts(&self) -> Vec<Start> {
         self.selected_parts()
             .into_iter()
             .filter_map(|id| self.scene.part(id).map(|p| Start { id, pos: p.pos, rot: p.rot, size: p.size }))
@@ -383,12 +402,119 @@ impl App {
 
     fn gizmo_frame(&self) -> Option<Frame> {
         let parts = self.selected_parts();
+        // The frame follows a part that is still gliding to its place.
+        let shown = |id: Id, p: Vec3| self.fx.xf(id, self.now).map_or(p, |m| m.transform_point3(p));
         if parts.len() == 1 {
             let p = self.scene.part(parts[0])?;
-            return Some(Frame { center: p.pos, axes: p.axes(), half: p.size * 0.5, single: true });
+            let center = shown(parts[0], p.pos);
+            if !matches!(self.tool, Tool::Move | Tool::Rotate) || self.cfg.axis_local {
+                return Some(Frame { center, axes: p.axes(), half: p.size * 0.5, single: true });
+            }
+            let (lo, hi) = p.aabb();
+            return Some(Frame { center, axes: [Vec3::X, Vec3::Y, Vec3::Z], half: (hi - lo) * 0.5, single: true });
         }
-        let (lo, hi) = self.scene.bounds(&parts)?;
+        let (lo, hi) = self.shown_bounds(&parts)?;
         Some(Frame { center: (lo + hi) * 0.5, axes: [Vec3::X, Vec3::Y, Vec3::Z], half: (hi - lo) * 0.5, single: false })
+    }
+
+    /// The box around these parts where they are drawn, not where they will end up.
+    fn shown_bounds(&self, ids: &[Id]) -> Option<(Vec3, Vec3)> {
+        if !self.fx.moving() || ids.len() > 400 {
+            return self.scene.bounds(ids);
+        }
+        ids.iter()
+            .filter_map(|id| {
+                let p = self.scene.part(*id)?;
+                let (lo, hi) = p.aabb();
+                let d = self.fx.gliding(*id).map_or(Vec3::ZERO, |m| m.transform_point3(p.pos) - p.pos);
+                Some((lo + d, hi + d))
+            })
+            .reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)))
+    }
+
+    /// The balls on the faces of the selected part, in the Select tool:
+    /// (axis, direction, point). The ends of a wall have balls of their own.
+    fn face_balls(&self, v: &Vp) -> Vec<(usize, Vec3, Vec3)> {
+        if self.tool != Tool::Select || self.edit.is_some() || self.open_sel.is_some() || self.modal.is_some() {
+            return Vec::new();
+        }
+        let [id] = self.sel[..] else { return Vec::new() };
+        let Some(p) = self.scene.part(id) else { return Vec::new() };
+        let wall = self.wall_selected().is_some();
+        let center = self.fx.gliding(id).map_or(p.pos, |m| m.transform_point3(p.pos));
+        let px = self.cam.world_per_px(center, v.rect.height());
+        // Far away there is no room for them.
+        if p.size.max_element() < 26.0 * px {
+            return Vec::new();
+        }
+        let axes = p.axes();
+        let flat = self.cam.is_ortho().then(|| self.cam.forward());
+        (0..3)
+            .filter(|i| !(wall && *i == 0) && flat.map_or(true, |f| axes[*i].dot(f).abs() < 0.9))
+            .flat_map(|i| [1.0, -1.0].map(|s| (i, axes[i] * s, center + axes[i] * (s * (p.size[i] * 0.5 + 9.0 * px)))))
+            .collect()
+    }
+
+    /// The ball under the mouse, the nearest one first.
+    fn ball_at(&self, v: &Vp, mouse: Pos2) -> Option<usize> {
+        let balls = self.face_balls(v);
+        let eye = self.cam.eye();
+        (0..balls.len())
+            .filter(|i| v.project(balls[*i].2).map_or(false, |s| s.distance(mouse) < 10.0))
+            .min_by(|a, b| balls[*a].2.distance(eye).total_cmp(&balls[*b].2.distance(eye)))
+    }
+
+    /// The end of the selected wall under the mouse.
+    fn wall_ball_at(&self, v: &Vp, mouse: Pos2) -> Option<usize> {
+        if self.tool != Tool::Select || self.modal.is_some() {
+            return None;
+        }
+        self.wall_balls().iter().position(|p| v.project(*p).map_or(false, |s| s.distance(mouse) < 11.0))
+    }
+
+    /// Pulls a face by its ball. With Shift a new block comes out of it.
+    fn grab_ball(&mut self, v: &Vp, i: usize, ro: Vec3, rd: Vec3, extrude: bool) -> Option<Drag> {
+        let (idx, dir, _) = *self.face_balls(v).get(i)?;
+        let id = *self.sel.first()?;
+        let mut pushed = false;
+        if extrude {
+            let p = self.scene.part(id)?.clone();
+            let step = self.grid_step(false).max(0.1);
+            let name = self.scene.node(id).name.clone();
+            let parent = self.scene.node(id).parent;
+            let mut new = Part { shape: Shape::Block, merged: None, wall: None, ..p.clone() };
+            new.size[idx] = step;
+            new.pos = p.pos + dir * ((p.size[idx] + step) * 0.5);
+            self.push_undo();
+            pushed = true;
+            let at = self.scene.index_in_parent(id);
+            let new = self.scene.add(parent, Some(at + 1), &name, Kind::Part(new));
+            self.set_sel(vec![new]);
+            self.touch();
+            self.relist(self.now);
+            self.sound(Sfx::Extrude, 1.0);
+        }
+        let id = *self.sel.first()?;
+        let p = self.scene.part(id)?;
+        let (center, half, home) = (p.pos, p.size * 0.5, p.pos);
+        Some(Drag::Axis(AxisDrag {
+            kind: AxisKind::Scale,
+            idx,
+            dir,
+            sign: 1.0,
+            // A new part is as thick as the mouse went, and it already has a step.
+            t0: line_param(ro, rd, center, dir) + if extrude { p.size[idx] } else { 0.0 },
+            value: 0.0,
+            starts: self.starts(),
+            single: true,
+            center,
+            half,
+            pushed,
+            fresh: extrude,
+            keys: (false, false),
+            targets: self.targets(),
+            home,
+        }))
     }
 
     fn handles(&self, v: &Vp, f: &Frame) -> Vec<Handle> {
@@ -452,9 +578,10 @@ impl App {
         best.map(|b| (b.1, b.2))
     }
 
-    fn gizmo_hit(&self, v: &Vp, mouse: Pos2, ro: Vec3, rd: Vec3) -> Option<Drag> {
+    fn gizmo_hit(&mut self, v: &Vp, mouse: Pos2, ro: Vec3, rd: Vec3) -> Option<Drag> {
         let f = self.gizmo_frame()?;
         let (idx, dir) = self.handle_at(v, &f, mouse)?;
+        let home = self.scene.bounds(&self.selected_parts()).map_or(f.center, |(lo, hi)| (lo + hi) * 0.5);
         let kind = match self.tool {
             Tool::Move => AxisKind::Move,
             Tool::Scale => AxisKind::Scale,
@@ -479,7 +606,10 @@ impl App {
             center: f.center,
             half: f.half,
             pushed: false,
+            fresh: false,
             keys: (false, false),
+            targets: self.targets(),
+            home,
         }))
     }
 
@@ -488,19 +618,40 @@ impl App {
             AxisKind::Rotate => {
                 let c = v.project(d.center).unwrap_or(v.rect.center());
                 let a = (-(mouse.y - c.y)).atan2(mouse.x - c.x);
-                let mut da = ((a - d.t0 + PI).rem_euclid(TAU) - PI) * d.sign;
-                if self.cfg.rot_snap_on {
-                    let s = self.cfg.rot_snap.to_radians();
-                    da = (da / s).round() * s;
-                }
-                da
+                snap::grid(((a - d.t0 + PI).rem_euclid(TAU) - PI) * d.sign, self.turn_step(mods.command))
             }
-            _ => self.snap(line_param(ro, rd, d.center, d.dir) - d.t0),
+            _ => {
+                let raw = line_param(ro, rd, d.center, d.dir) - d.t0;
+                let step = self.grid_step(mods.command);
+                let mut out = snap::grid(raw, step);
+                // The side that moves lines up with the parts around.
+                if let Some(i) = (0..3).find(|i| d.dir[*i].abs() > 0.999).filter(|_| self.cfg.guides && !(mods.alt && d.kind == AxisKind::Move)) {
+                    let tol = self.pull(d.center, v, step);
+                    let b = self.scene.bounds(&d.starts.iter().map(|s| s.id).collect::<Vec<_>>()).unwrap_or((d.center, d.center));
+                    if d.kind == AxisKind::Move {
+                        let free = std::array::from_fn(|k| k == i);
+                        let e = (b.1 - b.0) * 0.5;
+                        let c = d.home + d.dir * raw;
+                        let (p, hit, g) = d.targets.align(c - e, c + e, free, tol);
+                        if hit[i] {
+                            out = raw + p.dot(d.dir);
+                            self.guides = g;
+                        }
+                    } else {
+                        let side = d.center[i] + d.dir[i] * (d.half[d.idx] + raw);
+                        if let Some((at, g)) = d.targets.align_at(i, side, b, tol) {
+                            out = (at - d.center[i]) * d.dir[i] - d.half[d.idx];
+                            self.guides = vec![g];
+                        }
+                    }
+                }
+                out
+            }
         };
         // Scale: only the dragged axis changes, however many parts are selected.
-        // Ctrl grows both sides at once; Shift keeps the proportions (every axis follows).
-        let sym = mods.command && d.kind == AxisKind::Scale;
-        let whole = mods.shift && d.kind == AxisKind::Scale;
+        // Shift grows both sides at once; Alt keeps the proportions (every axis follows).
+        let sym = mods.shift && d.kind == AxisKind::Scale && !d.fresh;
+        let whole = mods.alt && d.kind == AxisKind::Scale && !d.fresh;
         self.measure = Some(match d.kind {
             AxisKind::Rotate => format!("{:.0}°", delta.to_degrees()),
             AxisKind::Move => format!("{:+.2}", delta),
@@ -528,14 +679,18 @@ impl App {
             _ => [Vec3::X, Vec3::Y, Vec3::Z],
         };
         let ext = (d.half[d.idx] * 2.0).max(1e-3);
-        let min = if d.single { MIN_SIZE / ext } else { 0.01 };
+        let min = if d.fresh { 1.0 } else if d.single { MIN_SIZE / ext } else { 0.01 };
         let f = ((ext + delta * k) / ext).max(min);
         let mut by_axis = Vec3::ONE;
         by_axis[d.idx] = f;
         let factor = if whole { Vec3::splat(f) } else { by_axis };
         let anchor = if sym { d.center } else { d.center - d.dir * d.half[d.idx] };
+        let glide = d.starts.len() <= 400;
         for s in &d.starts {
             let Some(p) = self.scene.part_mut(s.id) else { continue };
+            if glide {
+                self.fx.glide(s.id, Pose::of(p), true);
+            }
             match d.kind {
                 AxisKind::Move => p.pos = s.pos + d.dir * delta,
                 AxisKind::Rotate => {
@@ -555,7 +710,7 @@ impl App {
         let ids: Vec<Id> = starts.iter().map(|s| s.id).collect();
         let lead = self.scene.part(part).map_or(Quat::IDENTITY, |p| p.rot);
         match self.scene.bounds(&ids) {
-            Some((lo, hi)) => Drag::Free { starts, grab, center0: (lo + hi) * 0.5, half: (hi - lo) * 0.5, lead, pushed: false },
+            Some((lo, hi)) => Drag::Free { starts, grab, center0: (lo + hi) * 0.5, half: (hi - lo) * 0.5, lead, pushed: false, targets: self.targets() },
             None => Drag::None,
         }
     }
@@ -587,17 +742,16 @@ impl App {
         Some((turn, f.world(p)))
     }
 
-    /// Offset for a free drag: slides over the surfaces under the mouse.
-    fn free_delta(&self, ro: Vec3, rd: Vec3, grab: Vec3, center0: Vec3, half: Vec3) -> Option<Vec3> {
+    /// Offset for a free drag: slides over the surfaces under the mouse, and
+    /// lines up with the parts around it, when there are any to look at.
+    pub fn free_delta(&mut self, ro: Vec3, rd: Vec3, grab: Vec3, center0: Vec3, half: Vec3, step: f32, tol: f32, around: Option<&Targets>) -> Option<Vec3> {
         if self.cam.is_ortho() {
             let n = self.cam.forward();
             let p = ro + rd * ((grab - ro).dot(n) / rd.dot(n));
-            let mut d = p - grab;
-            let mut free = [false; 3];
-            for i in 0..3 {
-                free[i] = n[i].abs() < 0.5;
-                d[i] = if free[i] { self.snap(d[i]) } else { 0.0 };
-            }
+            let free: [bool; 3] = std::array::from_fn(|i| n[i].abs() < 0.5);
+            let raw = Vec3::from_array(std::array::from_fn(|i| if free[i] { p[i] - grab[i] } else { 0.0 }));
+            let (d, guides) = settle(raw, free, (center0, half), step, tol, around);
+            self.guides = guides;
             return Some(self.push_out(center0 + d, half, free) - center0);
         }
         let (p, n) = match self.pick(ro, rd, true) {
@@ -614,13 +768,10 @@ impl App {
         let c = p + (off - n * off.dot(n)) + n * half.dot(n.abs());
         let mut d = c - center0;
         if n.abs().max_element() > 0.999 {
-            let mut free = [false; 3];
-            for i in 0..3 {
-                free[i] = n[i].abs() < 0.5;
-                if free[i] {
-                    d[i] = self.snap(d[i]);
-                }
-            }
+            let free: [bool; 3] = std::array::from_fn(|i| n[i].abs() < 0.5);
+            let (to, guides) = settle(d, free, (center0, half), step, tol, around);
+            self.guides = guides;
+            d = to;
             d = self.push_out(center0 + d, half, free) - center0;
         }
         Some(d)
@@ -694,149 +845,6 @@ impl App {
         c
     }
 
-    // ---- doors and windows -------------------------------------------------
-
-    /// Door or window under the ray: (part it is cut into, source index, cutting part).
-    /// The ray counts when it crosses the hole or lands on its inner sides.
-    fn opening_at(&self, ro: Vec3, rd: Vec3) -> Option<(Id, usize, Part)> {
-        let nearest = self.pick(ro, rd, false).map(|h| (h.id, (h.point - ro).dot(rd)));
-        let mut best: Option<(f32, Id, usize, Part)> = None;
-        for f in &self.flat {
-            if !f.pickable {
-                continue;
-            }
-            let Some(p) = self.scene.part(f.id) else { continue };
-            if p.merged.is_none() {
-                continue;
-            }
-            let Some((u0, u1)) = ray_box(p.pos, p.rot, p.size + Vec3::splat(0.02), ro, rd) else { continue };
-            let wall_t = p.ray(ro, rd).map(|h| h.0);
-            for (idx, neg) in self.openings(f.id) {
-                let Some((t0, t1)) = ray_box(neg.pos, neg.rot, neg.size, ro, rd) else { continue };
-                // The stretch of the ray inside both the hole and the wall.
-                let (a, b) = (t0.max(u0).max(0.0), t1.min(u1));
-                if a >= b || wall_t.map_or(false, |t| t < a - 0.02) {
-                    continue;
-                }
-                // Another part in front of the hole hides it.
-                if nearest.map_or(false, |(id, t)| id != f.id && t < a) {
-                    continue;
-                }
-                if best.as_ref().map_or(true, |x| a < x.0) {
-                    best = Some((a, f.id, idx, neg));
-                }
-            }
-        }
-        best.map(|(_, id, idx, neg)| (id, idx, neg))
-    }
-
-    /// Hovering, selecting and carrying doors and windows that already exist.
-    /// Returns true when the mouse belongs to an opening this frame.
-    fn opening_input(&mut self, inp: &In, over: bool, mouse: Pos2, ro: Vec3, rd: Vec3, now: f64) -> bool {
-        self.hover_open = None;
-        match &self.drag {
-            Drag::None => {
-                // Alt reaches whatever is behind the opening.
-                if !over || inp.mods.alt {
-                    return false;
-                }
-                let Some((id, idx, neg)) = self.opening_at(ro, rd) else { return false };
-                self.hover_open = Some(neg);
-                self.hover = None;
-                if inp.p_pressed {
-                    self.drag = Drag::OpenPress { start: mouse, id, idx };
-                }
-                return true;
-            }
-            Drag::OpenPress { .. } | Drag::Opening { .. } => {}
-            _ => return false,
-        }
-        let step = if self.cfg.move_snap_on { self.cfg.move_snap } else { 0.0 };
-        self.hover = None;
-        self.drag = match std::mem::replace(&mut self.drag, Drag::None) {
-            Drag::OpenPress { start, id, idx } => {
-                if !inp.p_down {
-                    // A plain click selects the opening (and the part it belongs to).
-                    let target = self.click_target(id, false);
-                    self.sel = vec![target];
-                    self.open_sel = Some((id, idx));
-                    self.dirty = true;
-                    Drag::None
-                } else if (mouse - start).length() > 4.0 {
-                    self.begin_carry(id, idx, ro, rd).unwrap_or(Drag::None)
-                } else {
-                    Drag::OpenPress { start, id, idx }
-                }
-            }
-            Drag::Opening { before, name, neg, door, off, tilted } => {
-                let mut spot = None;
-                if let Some(h) = if over { self.pick(ro, rd, false) } else { None } {
-                    if let Some(target) = self.scene.part(h.id).filter(|t| !t.negative) {
-                        let aligned = inp.align || tilted;
-                        let n = if aligned { h.normal } else { axis_snap(h.normal) };
-                        // Same face the opening tool would cut, shifted by where the opening was grabbed.
-                        if let Some((u, v, _)) = layout::opening_axes(target, n, aligned) {
-                            let point = h.point + u * off.x + v * off.y;
-                            let (height, sill) = if door { (neg.size.y - 0.1, None) } else { (neg.size.y, Some(None)) };
-                            spot = layout::opening(target, point, n, neg.size.x, height, sill, step, aligned).map(|o| (h.id, o));
-                        }
-                    }
-                }
-                if inp.p_down {
-                    if let Some((_, o)) = &spot {
-                        self.preview.push(o.clone());
-                    }
-                    Drag::Opening { before, name, neg, door, off, tilted }
-                } else {
-                    // Dropped: cut it into the new spot, or put everything back.
-                    let placed = spot.and_then(|(tid, o)| self.add_opening(tid, &name, o).ok().map(|idx| (tid, idx)));
-                    match placed {
-                        Some((tid, idx)) => {
-                            if let Some(p) = self.openings(tid).into_iter().find(|(i, _)| *i == idx).map(|(_, p)| p) {
-                                self.opening_cut(tid, &p, now);
-                            }
-                            self.scene_changed_from(before);
-                            let target = self.click_target(tid, false);
-                            self.sel = vec![target];
-                            self.open_sel = Some((tid, idx));
-                        }
-                        None => {
-                            self.scene = before;
-                            self.dirty = true;
-                            self.say(
-                                tr!("Drop the opening on a wall, floor or ceiling to move it there.", "Solte a abertura sobre uma parede, piso ou teto para movê-la."),
-                                false,
-                                now,
-                            );
-                        }
-                    }
-                    Drag::None
-                }
-            }
-            other => other,
-        };
-        true
-    }
-
-    /// Lifts a door or window out of its wall so it can be carried somewhere else.
-    fn begin_carry(&mut self, id: Id, idx: usize, ro: Vec3, rd: Vec3) -> Option<Drag> {
-        let before = self.scene.clone();
-        let wall = self.scene.part(id)?.clone();
-        let (name, neg) = self.take_opening(id, idx)?;
-        // A door reaches below the foot of its wall; a window floats.
-        let door = layout::opening_sill(&neg, &wall).map_or(false, |s| s < -0.05);
-        // Where the mouse holds the opening, on its middle plane seen from the camera's side.
-        let [x, y, z] = neg.axes();
-        let (facing, across) = if z.dot(rd) < 0.0 { (z, x) } else { (-z, -x) };
-        let den = rd.dot(facing);
-        let grab = if den.abs() > 1e-5 { ro + rd * ((neg.pos - ro).dot(facing) / den) } else { neg.pos };
-        let off = Vec2::new((neg.pos - grab).dot(across), (neg.pos - grab).dot(y));
-        let tilted = layout::opening_tilted(&neg);
-        self.open_sel = None;
-        self.dirty = true;
-        Some(Drag::Opening { before, name, neg, door, off, tilted })
-    }
-
     fn finish_box(&mut self, v: &Vp, r: Rect, add: bool) {
         let mut sel = if add { self.sel.clone() } else { Vec::new() };
         for f in &self.flat {
@@ -854,27 +862,19 @@ impl App {
         self.set_sel(sel);
     }
 
-    /// Adds what was just drawn. `up` points away from the surface it was drawn on.
-    fn create_tree(&mut self, t: &Tree, up: Vec3, now: f64) -> Id {
-        self.push_undo();
-        let parent = self.insert_parent();
-        let id = self.scene.insert_tree(parent, None, t);
-        self.set_sel(vec![id]);
-        self.touch();
-        self.piece_placed(id, up, now);
-        id
-    }
-
     /// What the mouse is doing to the parts, for the sounds.
     pub fn handling(&self) -> Handling {
+        if let Some(h) = self.modal_handling() {
+            return h;
+        }
         match &self.drag {
-            Drag::Free { pushed: true, .. } | Drag::Opening { .. } | Drag::EditMove { pushed: true, .. } => Handling::Move,
+            Drag::Free { pushed: true, .. } | Drag::Opening { .. } | Drag::WallEnd { pushed: true, .. } => Handling::Move,
             Drag::Axis(d) if d.pushed => match d.kind {
                 AxisKind::Move => Handling::Move,
                 AxisKind::Scale => Handling::Stretch,
                 AxisKind::Rotate => Handling::Turn,
             },
-            Drag::Draw { .. } => Handling::Stretch,
+            Drag::Draw { .. } | Drag::Pull { .. } | Drag::OpenSize { .. } => Handling::Stretch,
             _ if self.wall_from.is_some() && !self.preview.is_empty() => Handling::Stretch,
             _ => Handling::None,
         }
@@ -942,6 +942,8 @@ impl App {
                 self.speed_scroll_t = now;
                 self.say(trf!("Camera speed: {speed:.0}", "Velocidade da câmera: {speed:.0}"), false, now);
             }
+        } else if self.modal.as_ref().map_or(false, |m| m.takes_wheel()) || matches!(self.drag, Drag::Pull { .. }) {
+            // The wheel changes a number of what is being done.
         } else if over && inp.scroll != 0.0 && now - self.speed_scroll_t > 0.5 {
             if let (Some(p), Some((o, d))) = (inp.pos, ray) {
                 if ortho {
@@ -962,7 +964,7 @@ impl App {
             return;
         }
         let (fwd, side, vert) = ctx.input(|i| {
-            let k = |c: Cmd| self.keys.held(i, c) as i32 as f32;
+            let k = |c: Cmd| self.keys.held(i, c, &self.eaten) as i32 as f32;
             (k(Cmd::CamForward) - k(Cmd::CamBack), k(Cmd::CamRight) - k(Cmd::CamLeft), k(Cmd::CamUp) - k(Cmd::CamDown))
         });
         if fwd != 0.0 || side != 0.0 || vert != 0.0 {
@@ -979,12 +981,51 @@ impl App {
         }
     }
 
-    fn transform_input(&mut self, resp: &egui::Response, inp: &In, over: bool, v: &Vp, mouse: Pos2, ro: Vec3, rd: Vec3) {
+    /// The parts under the ray, nearest first, as a click would select them.
+    fn stack_at(&self, ro: Vec3, rd: Vec3, alt: bool) -> Vec<Id> {
+        let mut all: Vec<(f32, Id)> = self.flat.iter().filter(|f| f.pickable).filter_map(|f| self.scene.part(f.id)?.ray(ro, rd).map(|h| (h.0, f.id))).collect();
+        all.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut out: Vec<Id> = Vec::new();
+        for (_, id) in all {
+            let t = self.click_target(id, alt);
+            if !out.contains(&t) {
+                out.push(t);
+            }
+        }
+        out
+    }
+
+    /// What is missing for a corner of the parts being dragged (moved by `d`
+    /// from where they started) to touch a corner or an edge of another part.
+    /// The guides come first: this is for what is turned.
+    fn catch_corner(&mut self, starts: &[Start], d: Vec3, targets: &Targets, tol: f32) -> Vec3 {
+        if !self.cfg.snap_vertex || !self.guides.is_empty() || starts.len() > 8 {
+            return Vec3::ZERO;
+        }
+        let mut pts = Vec::new();
+        for s in starts {
+            if let Some(p) = self.scene.part(s.id) {
+                pts.extend(p.to_mesh().v.iter().map(|v| *v - p.pos + s.pos + d));
+            }
+        }
+        let Some((shift, mark)) = targets.magnet(&pts, tol, true, true).filter(|_| pts.len() < 400) else { return Vec3::ZERO };
+        self.mark = Some(mark);
+        shift
+    }
+
+    fn transform_input(&mut self, resp: &egui::Response, inp: &In, over: bool, v: &Vp, mouse: Pos2, ro: Vec3, rd: Vec3, now: f64) {
         let multi = inp.mods.shift || inp.mods.command;
         if matches!(self.drag, Drag::None) {
-            self.hover = if over { self.pick(ro, rd, false).map(|h| self.click_target(h.id, inp.mods.alt)) } else { None };
+            let end = if over { self.wall_ball_at(v, mouse) } else { None };
+            let ball = if over && end.is_none() { self.ball_at(v, mouse) } else { None };
+            let busy = end.is_some() || ball.is_some();
+            self.hover = if over && !busy { self.pick(ro, rd, false).map(|h| self.click_target(h.id, inp.mods.alt)) } else { None };
             if over && inp.p_pressed {
-                if let Some(d) = self.gizmo_hit(v, mouse, ro, rd) {
+                if let Some(d) = end.and_then(|i| self.grab_wall_end(i)) {
+                    self.drag = d;
+                } else if let Some(d) = ball.and_then(|i| self.grab_ball(v, i, ro, rd, inp.mods.shift)) {
+                    self.drag = d;
+                } else if let Some(d) = self.gizmo_hit(v, mouse, ro, rd) {
                     self.drag = d;
                 } else if let Some(h) = self.pick(ro, rd, false) {
                     let target = self.click_target(h.id, inp.mods.alt);
@@ -993,41 +1034,68 @@ impl App {
                         self.reveal(target);
                     }
                     let mut toggle_off = None;
-                    if !self.sel.contains(&target) {
+                    // Something behind it may be what is selected, after clicking twice here.
+                    let deep = !multi && self.stack_at(ro, rd, inp.mods.alt).iter().any(|t| self.sel.contains(t));
+                    let was = self.sel.contains(&target) || deep;
+                    if !was {
                         if multi {
                             self.sel.push(target);
                         } else {
                             self.sel = vec![target];
                         }
+                        self.open_sel = None;
                         self.dirty = true;
                     } else if multi {
                         toggle_off = Some(target);
                     }
-                    self.drag = Drag::Press { start: mouse, hit: Some((h.point, h.id)), toggle_off };
+                    self.drag = Drag::Press { start: mouse, hit: Some((h.point, h.id)), toggle_off, was };
                 } else {
-                    self.drag = Drag::Press { start: mouse, hit: None, toggle_off: None };
+                    self.drag = Drag::Press { start: mouse, hit: None, toggle_off: None, was: false };
                 }
             }
         }
 
         let drag = std::mem::replace(&mut self.drag, Drag::None);
         self.drag = match drag {
-            Drag::Press { start, hit, toggle_off } => {
+            Drag::Press { start, hit, toggle_off, was } => {
                 if !inp.p_down {
                     if let Some(t) = toggle_off {
                         self.sel.retain(|s| *s != t);
                         self.dirty = true;
                     } else if hit.is_none() && !multi && !self.sel.is_empty() {
                         self.set_sel(Vec::new());
+                    } else if was && !multi {
+                        // Clicking again in the same place picks what is behind.
+                        let again = self.last_click.map_or(false, |(p, t)| p.distance(mouse) < 5.0 && now - t > 0.45);
+                        let stack = self.stack_at(ro, rd, inp.mods.alt);
+                        if let Some(first) = stack.first() {
+                            let at = stack.iter().position(|t| self.sel.contains(t)).unwrap_or(0);
+                            let next = if again { stack[(at + 1) % stack.len()] } else if self.sel.len() > 1 { *first } else { stack[at] };
+                            if self.sel != [next] {
+                                self.set_sel(vec![next]);
+                                self.reveal(next);
+                            }
+                        }
                     }
+                    self.last_click = Some((mouse, now));
                     Drag::None
                 } else if (mouse - start).length() > 4.0 {
                     match hit {
-                        Some((grab, part)) => self.begin_free(grab, part),
+                        Some((grab, part)) => {
+                            // Shift leaves a copy behind.
+                            let copied = inp.mods.shift && !inp.mods.command && {
+                                self.push_undo();
+                                self.copy_in_place()
+                            };
+                            match self.begin_free(grab, part) {
+                                Drag::Free { starts, grab, center0, half, lead, targets, .. } => Drag::Free { starts, grab, center0, half, lead, pushed: copied, targets },
+                                d => d,
+                            }
+                        }
                         None => Drag::BoxSelect { start },
                     }
                 } else {
-                    Drag::Press { start, hit, toggle_off }
+                    Drag::Press { start, hit, toggle_off, was }
                 }
             }
             Drag::BoxSelect { start } => {
@@ -1038,17 +1106,26 @@ impl App {
                     Drag::BoxSelect { start }
                 }
             }
-            Drag::Free { starts, grab, center0, half, lead, mut pushed } => {
+            Drag::Free { starts, grab, center0, half, lead, mut pushed, targets } => {
+                self.hover = None;
                 if !inp.p_down {
-                    self.hover = None;
+                    if pushed {
+                        let ids: Vec<Id> = starts.iter().map(|s| s.id).collect();
+                        self.landed(&ids, now);
+                    }
                     Drag::None
                 } else {
-                    self.hover = None;
+                    let step = self.grid_step(inp.mods.command);
+                    let tol = self.pull(grab, v, step);
+                    let around = Some(&*targets).filter(|_| self.cfg.guides && !inp.mods.alt);
                     let aligned = if inp.align { self.align_drag(ro, rd, &starts, grab, center0, lead) } else { None };
                     // Turn and offset for every part, around the middle of the selection.
                     let to = match aligned {
                         Some((turn, pivot)) => Some((turn, pivot)),
-                        None => self.free_delta(ro, rd, grab, center0, half).map(|d| (Quat::IDENTITY, center0 + d)),
+                        None => self.free_delta(ro, rd, grab, center0, half, step, tol, around).map(|d| {
+                            let d = d + if inp.mods.alt { Vec3::ZERO } else { self.catch_corner(&starts, d, &targets, tol) };
+                            (Quat::IDENTITY, center0 + d)
+                        }),
                     };
                     if let Some((turn, pivot)) = to {
                         if !pushed && (aligned.is_some() || (pivot - center0).length_squared() > 0.0) {
@@ -1058,19 +1135,28 @@ impl App {
                         if pushed {
                             for s in &starts {
                                 if let Some(p) = self.scene.part_mut(s.id) {
+                                    if starts.len() <= 400 {
+                                        self.fx.glide(s.id, Pose::of(p), true);
+                                    }
                                     p.pos = pivot + turn * (s.pos - center0);
                                     p.rot = if aligned.is_some() { (turn * s.rot).normalize() } else { s.rot };
                                 }
                             }
+                            let d = pivot - center0;
+                            self.measure = Some(format!("{:+.2}  {:+.2}  {:+.2}", d.x, d.y, d.z));
                             self.dirty_dyn = true;
                             self.modified = true;
                         }
                     }
-                    Drag::Free { starts, grab, center0, half, lead, pushed }
+                    Drag::Free { starts, grab, center0, half, lead, pushed, targets }
                 }
             }
             Drag::Axis(mut d) => {
                 if !inp.p_down {
+                    if d.pushed {
+                        let ids: Vec<Id> = d.starts.iter().map(|s| s.id).collect();
+                        self.landed(&ids, now);
+                    }
                     Drag::None
                 } else {
                     self.update_axis(&mut d, v, mouse, ro, rd, inp.mods);
@@ -1079,6 +1165,9 @@ impl App {
             }
             other => other,
         };
+        if matches!(self.drag, Drag::WallEnd { .. }) {
+            self.wall_end_input(inp, v, ro, rd, now);
+        }
 
         // A third quick click still counts (a click just before makes it "triple").
         if resp.double_clicked() || resp.triple_clicked() {
@@ -1094,6 +1183,9 @@ impl App {
                     } else if self.scene.part(target).map_or(false, |p| p.merged.is_some()) {
                         // A union opens up so its parts and cuts can be changed.
                         self.acts.push(Act::EnterModel(target));
+                    } else {
+                        // A wall gets a new point there, to be bent at.
+                        self.split_wall(target, h.point, now);
                     }
                 }
                 None => {
@@ -1103,369 +1195,14 @@ impl App {
                 }
             }
         }
-        if resp.secondary_clicked() && !self.speed_scrolled {
+        if inp.s_click {
             if let Some(h) = self.pick(ro, rd, false) {
+                self.menu_at = Some((h.id, h.point));
                 let target = self.click_target(h.id, inp.mods.alt);
                 if !self.sel.contains(&target) {
                     self.set_sel(vec![target]);
                 }
             }
-        }
-    }
-
-    fn layout_input(&mut self, resp: &egui::Response, inp: &In, over: bool, v: &Vp, ro: Vec3, rd: Vec3, now: f64) {
-        self.hover = None;
-        let hit = if over { self.pick(ro, rd, false) } else { None };
-        let tool = self.tool;
-        let step = if self.cfg.move_snap_on { self.cfg.move_snap } else { 0.0 };
-
-        if matches!(tool, Tool::Door | Tool::Window) {
-            let Some(h) = hit else { return };
-            let Some(part) = self.scene.part(h.id) else { return };
-            let p = &self.params;
-            let (w, hh, sill, name) = if tool == Tool::Door {
-                (p.door_w, p.door_h, None, tr!("Door", "Porta"))
-            } else {
-                (p.win_w, p.win_h, Some(p.win_fixed.then_some(p.win_sill)), tr!("Window", "Janela"))
-            };
-            // With the align key the opening follows the part, however it was turned.
-            let n = if inp.align { h.normal } else { axis_snap(h.normal) };
-            let Some(neg) = layout::opening(part, h.point, n, w, hh, sill, step, inp.align) else { return };
-            if inp.p_pressed {
-                let before = self.scene.clone();
-                match self.add_opening(h.id, name, neg.clone()) {
-                    Ok(idx) => {
-                        self.opening_cut(h.id, &neg, now);
-                        self.scene_changed_from(before);
-                        let target = self.click_target(h.id, false);
-                        self.set_sel(vec![target]);
-                        // The new opening starts selected, ready to be resized or removed.
-                        self.open_sel = Some((h.id, idx));
-                    }
-                    Err(e) => {
-                        self.scene = before;
-                        self.say(e, true, now);
-                    }
-                }
-            } else {
-                self.preview.push(neg);
-            }
-            return;
-        }
-
-        // Align key: the frame of the face under the mouse, so the new piece follows that part.
-        let hover_frame = match &hit {
-            Some(h) if inp.align => self.scene.part(h.id).map(|p| (h.id, Align::on_face(p, h.point, h.normal))),
-            _ => None,
-        };
-
-        if tool == Tool::Stamp {
-            if let Some((id, f)) = &hover_frame {
-                self.hover = Some(*id);
-                self.cursor_frame = Some(*f);
-            }
-            let Some(preset) = self.preset_sel.and_then(|i| self.presets.get(i)) else {
-                self.tool = Tool::Select;
-                return;
-            };
-            if !over {
-                return;
-            }
-            // Rests on the face under the mouse (ground, top, wall or ceiling); over empty space, on the drawing level.
-            let (point, normal) = match (&hover_frame, &hit) {
-                (Some((_, f)), Some(h)) => {
-                    let p = f.local(h.point);
-                    (Vec3::new(p.x, 0.0, p.z), Vec3::Y)
-                }
-                (_, Some(h)) => (h.point, axis_snap(h.normal)),
-                (_, None) => {
-                    let y = self.params.base_y;
-                    if rd.y.abs() < 1e-5 || (y - ro.y) / rd.y <= 0.0 {
-                        return;
-                    }
-                    (ro + rd * ((y - ro.y) / rd.y), Vec3::Y)
-                }
-            };
-            let mut tree = preset.place(self.stamp_seed, self.stamp_yaw, point, normal, step);
-            if let Some((_, f)) = &hover_frame {
-                f.apply(&mut tree);
-            }
-            if inp.p_pressed {
-                let up = hover_frame.as_ref().map_or(normal, |(_, f)| f.rot * Vec3::Y);
-                let id = self.create_tree(&tree, up, now);
-                self.expanded.remove(&id);
-                self.reroll_stamp();
-            } else {
-                tree.each_part(&mut |p| self.preview.push(p.clone()));
-            }
-            return;
-        }
-
-        // A drawing that started in a frame stays in it; otherwise the align key picks one.
-        let frame = match (&self.drag, self.wall_from) {
-            (Drag::Draw { frame, .. }, _) => *frame,
-            (_, Some((_, _, frame))) if tool == Tool::Wall => frame,
-            _ => {
-                if let Some((id, _)) = &hover_frame {
-                    self.hover = Some(*id);
-                }
-                hover_frame.map(|(_, f)| f)
-            }
-        };
-        self.cursor_frame = frame;
-        let frame_up = frame.map_or(Vec3::Y, |f| f.rot * Vec3::Y);
-        // In a frame everything below happens in its own space: the face is the ground there.
-        let (ro, rd) = frame.map_or((ro, rd), |f| (f.local(ro), f.local_dir(rd)));
-        // The block can be drawn on any face: walls, ceilings and ramps.
-        let face = match (&self.drag, &hit) {
-            _ if frame.is_some() => None,
-            (Drag::Draw { plane, .. }, _) => *plane,
-            (_, Some(h)) if tool == Tool::Block && !self.cam.is_ortho() && axis_snap(h.normal).y < 0.9 => Some(Plane::new(h.point, axis_snap(h.normal))),
-            _ => None,
-        };
-        // Drawing plane: the configured level or, in the 3D view, the top of the part under the mouse.
-        let y = match (&self.drag, self.wall_from) {
-            _ if frame.is_some() => 0.0,
-            (Drag::Draw { y, .. }, _) => *y,
-            (_, Some((_, y, _))) if tool == Tool::Wall => y,
-            _ => match &hit {
-                Some(h) if !self.cam.is_ortho() && h.normal.y > 0.9 => h.point.y,
-                _ => self.params.base_y,
-            },
-        };
-        let pt = match &face {
-            Some(pl) => pl.point(ro, rd, |x| self.snap(x)),
-            None if rd.y.abs() > 1e-5 && (y - ro.y) / rd.y > 0.0 => {
-                let p = ro + rd * ((y - ro.y) / rd.y);
-                Some(Vec3::new(self.snap(p.x), y, self.snap(p.z)))
-            }
-            None => None,
-        };
-        let drawing = matches!(self.drag, Drag::Draw { .. });
-        if !over && !drawing {
-            return;
-        }
-        let Some(mut pt) = pt else { return };
-
-        // Height key: locks the base where it is and the mouse then pulls the height.
-        let can_lift = drawing || (tool == Tool::Wall && self.wall_from.is_some());
-        let mut lifted = false;
-        if can_lift && self.lift_down(inp.mods) {
-            let axis = face.map_or(Vec3::Y, |f| f.n);
-            let cur = if tool == Tool::Floor { self.params.floor } else { self.params.height };
-            let (anchor, raw) = self.lift.unwrap_or((pt, cur));
-            let raw = if rd.dot(axis).abs() < 0.97 {
-                line_param(ro, rd, anchor, axis)
-            } else {
-                // Looking straight down the axis (floor plan): vertical mouse movement counts as height.
-                raw - inp.delta.y * self.cam.world_per_px(frame.map_or(anchor, |f| f.world(anchor)), v.rect.height())
-            };
-            self.lift = Some((anchor, raw));
-            pt = anchor;
-            let h = self.snap(raw).max(if step > 0.0 { step } else { 0.1 });
-            if tool == Tool::Floor {
-                self.params.floor = h;
-            } else {
-                self.params.height = h;
-            }
-            lifted = true;
-        } else {
-            self.lift = None;
-        }
-        self.cursor_pt = Some(frame.map_or(pt, |f| f.world(pt)));
-        let lift_note = |app: &App| {
-            if lifted {
-                trf!(" · height {:.2}", " · altura {:.2}", if tool == Tool::Floor { app.params.floor } else { app.params.height })
-            } else {
-                String::new()
-            }
-        };
-
-        match tool {
-            Tool::Wall => {
-                if let Some((a, _, _)) = self.wall_from {
-                    if inp.mods.shift && !lifted {
-                        let d = pt - a;
-                        let ang = (d.z.atan2(d.x) / (PI / 4.0)).round() * (PI / 4.0);
-                        let len = self.snap(d.length());
-                        pt = a + Vec3::new(ang.cos(), 0.0, ang.sin()) * len;
-                        self.cursor_pt = Some(frame.map_or(pt, |f| f.world(pt)));
-                    }
-                    let wall = layout::wall(a, pt, y, &self.params).map(|t| place(t, &frame));
-                    self.measure = Some(format!("{:.2}{}", (pt - a).length(), lift_note(self)));
-                    if inp.p_pressed && over {
-                        match &wall {
-                            Some(t) => {
-                                self.create_tree(t, frame_up, now);
-                                self.wall_from = Some((pt, y, frame));
-                                self.lift = None;
-                            }
-                            // Clicking the last point again ends the sequence.
-                            None => self.wall_from = None,
-                        }
-                    } else if let Some(t) = &wall {
-                        t.each_part(&mut |p| self.preview.push(p.clone()));
-                    }
-                } else if inp.p_pressed && over {
-                    self.wall_from = Some((pt, y, frame));
-                }
-                if resp.secondary_clicked() && !self.speed_scrolled {
-                    self.wall_from = None;
-                }
-            }
-            _ => {
-                if inp.p_pressed && over && matches!(self.drag, Drag::None) {
-                    self.drag = Drag::Draw { start: pt, y, plane: face, frame };
-                }
-                if let Drag::Draw { start, y, plane, .. } = self.drag {
-                    let p = &self.params;
-                    let tree = match (tool, &plane) {
-                        (Tool::Block, Some(pl)) => layout::block_on(pl, start, pt, p),
-                        (Tool::Block, None) => layout::block(start, pt, y, p),
-                        (Tool::Room, _) => layout::room(start, pt, y, p),
-                        (Tool::Floor, _) => layout::floor(start, pt, y, p),
-                        (Tool::Stairs, _) => layout::stairs(start, pt, y, p),
-                        (Tool::Ramp, _) => layout::ramp(start, pt, y, p),
-                        _ => None,
-                    }
-                    .map(|t| place(t, &frame));
-                    let d = pt - start;
-                    let (a, b) = match &plane {
-                        Some(pl) => (d.dot(pl.u).abs(), d.dot(pl.v).abs()),
-                        None => (d.x.abs(), d.z.abs()),
-                    };
-                    self.measure = Some(format!("{a:.2} × {b:.2}{}", lift_note(self)));
-                    if !inp.p_down {
-                        self.drag = Drag::None;
-                        self.lift = None;
-                        if let Some(t) = &tree {
-                            let id = self.create_tree(t, plane.as_ref().map_or(frame_up, |pl| pl.n), now);
-                            self.expanded.remove(&id);
-                        }
-                    } else if let Some(t) = &tree {
-                        t.each_part(&mut |p| self.preview.push(p.clone()));
-                    }
-                }
-            }
-        }
-    }
-
-    fn edit_input(&mut self, inp: &In, over: bool, v: &Vp, mouse: Pos2, ro: Vec3, rd: Vec3) {
-        self.hover = None;
-        let Some(edit) = &self.edit else { return };
-        let (pid, mode) = (edit.part, edit.mode);
-        let Some(part) = self.scene.part(pid) else {
-            self.edit = None;
-            return;
-        };
-        let mesh = part.shape.mesh();
-        let wv = part.world_verts();
-        let axes = part.axes();
-        let sel_verts = elem_verts(&mesh, mode, &edit.elems);
-
-        if matches!(self.drag, Drag::None) && over && inp.p_pressed {
-            // Gizmo arrows take priority over element selection.
-            let mut started = false;
-            if !sel_verts.is_empty() {
-                let origin = sel_verts.iter().map(|i| wv[*i as usize]).sum::<Vec3>() / sel_verts.len() as f32;
-                let px = self.cam.world_per_px(origin, v.rect.height());
-                for axis in axes {
-                    let (Some(a), Some(b)) = (v.project(origin), v.project(origin + axis * (60.0 * px))) else { continue };
-                    if seg_dist(mouse, a, b) < 9.0 && mouse.distance(a) > 6.0 {
-                        self.drag = Drag::EditMove {
-                            axis,
-                            origin,
-                            t0: line_param(ro, rd, origin, axis),
-                            start: wv.clone(),
-                            moved: sel_verts.clone(),
-                            pushed: false,
-                        };
-                        started = true;
-                        break;
-                    }
-                }
-            }
-            if !started {
-                let picked = self.edit_pick(&mesh, &wv, mode, v, mouse, ro, rd);
-                let edit = self.edit.as_mut().unwrap();
-                match picked {
-                    Some(e) => {
-                        if inp.mods.shift || inp.mods.command {
-                            if let Some(i) = edit.elems.iter().position(|x| *x == e) {
-                                edit.elems.remove(i);
-                            } else {
-                                edit.elems.push(e);
-                            }
-                        } else {
-                            edit.elems = vec![e];
-                        }
-                    }
-                    None => {
-                        if !(inp.mods.shift || inp.mods.command) {
-                            edit.elems.clear();
-                        }
-                    }
-                }
-            }
-        }
-
-        let drag = std::mem::replace(&mut self.drag, Drag::None);
-        self.drag = match drag {
-            Drag::EditMove { axis, origin, t0, start, moved, mut pushed } => {
-                if !inp.p_down {
-                    Drag::None
-                } else {
-                    let d = self.snap(line_param(ro, rd, origin, axis) - t0);
-                    self.measure = Some(format!("{:+.2}", d));
-                    if d != 0.0 || pushed {
-                        if !pushed {
-                            self.push_undo();
-                            pushed = true;
-                        }
-                        let mut verts = start.clone();
-                        for i in &moved {
-                            verts[*i as usize] += axis * d;
-                        }
-                        if let Some(p) = self.scene.part_mut(pid) {
-                            p.set_world_verts(&verts);
-                        }
-                        self.dirty_dyn = true;
-                        self.modified = true;
-                    }
-                    Drag::EditMove { axis, origin, t0, start, moved, pushed }
-                }
-            }
-            other => other,
-        };
-    }
-
-    fn edit_pick(&self, mesh: &PolyMesh, wv: &[Vec3], mode: Elem, v: &Vp, mouse: Pos2, ro: Vec3, rd: Vec3) -> Option<usize> {
-        match mode {
-            Elem::Vertex => {
-                let mut best: Option<(f32, usize)> = None;
-                for (i, w) in wv.iter().enumerate() {
-                    if let Some(s) = v.project(*w) {
-                        let d = s.distance(mouse);
-                        if d < 12.0 && best.map_or(true, |b| d < b.0) {
-                            best = Some((d, i));
-                        }
-                    }
-                }
-                best.map(|b| b.1)
-            }
-            Elem::Edge => {
-                let mut best: Option<(f32, usize)> = None;
-                for (i, (a, b)) in mesh.edges().iter().enumerate() {
-                    if let (Some(a), Some(b)) = (v.project(wv[*a as usize]), v.project(wv[*b as usize])) {
-                        let d = seg_dist(mouse, a, b);
-                        if d < 9.0 && best.map_or(true, |x| d < x.0) {
-                            best = Some((d, i));
-                        }
-                    }
-                }
-                best.map(|b| b.1)
-            }
-            Elem::Face => self.edit.as_ref().and_then(|e| self.scene.part(e.part)).and_then(|p| p.ray_face(ro, rd)),
         }
     }
 
@@ -1492,27 +1229,37 @@ impl App {
         }
     }
 
+    /// Lists again the parts there are, after something came or went.
+    pub fn relist(&mut self, now: f64) {
+        if !self.scene.exists(self.edit_root) {
+            self.edit_root = ROOT;
+        }
+        let mut flat = std::mem::take(&mut self.flat);
+        // A second pass only when a union that was open has to be joined first.
+        for _ in 0..2 {
+            let sel: HashSet<Id> = self.sel.iter().copied().collect();
+            let mut stray = Vec::new();
+            flat.clear();
+            self.walk_flat(ROOT, &sel, false, false, false, &mut flat, &mut stray);
+            if stray.is_empty() {
+                break;
+            }
+            self.close_unions(&stray, now);
+        }
+        self.flat = flat;
+        self.walk_root = self.edit_root;
+        (self.near, self.near_all) = (None, None);
+        self.dirty = true;
+    }
+
     fn build_batches(&mut self, now: f64) {
         // What is dimmed and what can be picked follows the model being edited.
         self.dirty |= self.walk_root != self.edit_root;
         if self.dirty {
-            if !self.scene.exists(self.edit_root) {
-                self.edit_root = ROOT;
-            }
-            let mut flat = std::mem::take(&mut self.flat);
-            // A second pass only when a union that was open has to be joined first.
-            for _ in 0..2 {
-                let sel: HashSet<Id> = self.sel.iter().copied().collect();
-                let mut stray = Vec::new();
-                flat.clear();
-                self.walk_flat(ROOT, &sel, false, false, false, &mut flat, &mut stray);
-                if stray.is_empty() {
-                    break;
-                }
-                self.close_unions(&stray, now);
-            }
-            self.flat = flat;
-            self.walk_root = self.edit_root;
+            self.relist(now);
+        }
+        if self.dirty_dyn {
+            (self.near, self.near_all) = (None, None);
         }
         // A part being animated is drawn with the selected ones, every frame.
         self.dirty |= std::mem::take(&mut self.fx.started);
@@ -1528,11 +1275,13 @@ impl App {
         let mut wire: [Vec<Seg>; 2] = Default::default();
         for f in &self.flat {
             let xf = self.fx.xf(f.id, now);
-            let moves = f.selected || xf.is_some();
+            // A part being cut is drawn as it will be, every time it changes.
+            let live = self.live.parts.get(&f.id);
+            let moves = f.selected || xf.is_some() || live.is_some();
             if (moves && !do_dyn) || (!moves && !do_static) {
                 continue;
             }
-            let Some(p) = self.scene.part(f.id) else { continue };
+            let Some(p) = live.or_else(|| self.scene.part(f.id)) else { continue };
             let base = if moves { render::DYN_OPAQUE } else { render::STATIC_OPAQUE };
             if wire_on {
                 let out = &mut wire[moves as usize];
@@ -1552,14 +1301,23 @@ impl App {
             }
         }
         if do_dyn {
-            for p in &self.preview {
-                let c = if p.negative { [255, 84, 84, 96] } else { col(t.accent, 54) };
-                push_part(p, c, None, &mut bufs[render::PREVIEW]);
+            // Inside a hole that is already shown, the part that cuts it is only a hint.
+            let faint = !self.live.parts.is_empty();
+            for (i, p) in self.preview.iter().enumerate() {
+                let c = if p.negative { [255, 84, 84, if faint { 34 } else { 96 }] } else { col(t.accent, 54) };
+                push_part(p, c, self.fx.preview_xf(i), &mut bufs[render::PREVIEW]);
             }
             for (p, m) in self.fx.ghosts(now) {
                 let (c, i) = if p.negative { ([255, 84, 84, 105], render::DYN_ALPHA) } else { (rgba(p.color, 255), render::DYN_OPAQUE) };
                 push_part(p, c, Some(m), &mut bufs[i]);
             }
+        }
+        let count = |a: &MeshBuf, b: &MeshBuf| (a.idx.len() + b.idx.len()) / 3;
+        if do_static {
+            self.tris[0] = count(&bufs[render::STATIC_OPAQUE], &bufs[render::STATIC_ALPHA]);
+        }
+        if do_dyn {
+            self.tris[1] = count(&bufs[render::DYN_OPAQUE], &bufs[render::DYN_ALPHA]);
         }
         let [so, sa, d_o, da, pre] = bufs;
         let [wire_static, wire_dyn] = wire;
@@ -1588,7 +1346,7 @@ impl App {
         let t = self.theme();
         let mut out = Vec::new();
         let accent = col(t.accent, 255);
-        let editing = self.edit.as_ref().map(|e| e.part);
+        let editing = |id: Id| self.edit.as_ref().map_or(false, |e| e.items.iter().any(|i| i.part == id));
         let n_sel = self.flat.iter().filter(|f| f.selected).count();
         if n_sel > 400 {
             let ids: Vec<Id> = self.flat.iter().filter(|f| f.selected).map(|f| f.id).collect();
@@ -1600,7 +1358,7 @@ impl App {
                 let Some(n) = self.scene.get(*id) else { continue };
                 match &n.kind {
                     Kind::Part(p) => {
-                        if editing != Some(*id) {
+                        if !editing(*id) {
                             let from = out.len();
                             push_outline(&mut out, p, accent, 2.0);
                             move_segs(&mut out, from, self.fx.xf(*id, now));
@@ -1609,7 +1367,7 @@ impl App {
                     _ => {
                         let mut ids = Vec::new();
                         self.scene.parts_under(*id, &mut ids);
-                        if let Some((lo, hi)) = self.scene.bounds(&ids) {
+                        if let Some((lo, hi)) = self.shown_bounds(&ids) {
                             push_box(&mut out, (lo + hi) * 0.5, [Vec3::X, Vec3::Y, Vec3::Z], (hi - lo) * 0.5, accent, 2.0);
                         }
                     }
@@ -1639,12 +1397,14 @@ impl App {
             }
         }
         // The piece about to be placed: thin edges and marks at its corners.
-        for p in &self.preview {
+        for (i, p) in self.preview.iter().enumerate() {
             let c = if p.negative { [255, 84, 84, 255] } else { accent };
+            let from = out.len();
             push_outline(&mut out, p, c, 1.25);
             if self.preview.len() == 1 {
                 push_corners(&mut out, p.pos, p.axes(), p.size * 0.5, c, 2.8);
             }
+            move_segs(&mut out, from, self.fx.preview_xf(i));
         }
         if self.preview.len() > 1 {
             if let Some((lo, hi)) = self.preview.iter().map(Part::aabb).reduce(|a, b| (a.0.min(b.0), a.1.max(b.1))) {
@@ -1667,9 +1427,32 @@ impl App {
             push_seg(&mut out, c - z * s, c + z * s, accent, 2.0);
         }
         if let Some((a, _, f)) = self.wall_from {
-            let a = f.map_or(a, |f| f.world(a));
-            let s = (self.cam.world_per_px(a, v.rect.height()) * 5.0).max(0.03);
-            push_box(&mut out, a, axes(&f), Vec3::new(s, 0.0, s), accent, 2.0);
+            // Every corner of the run, the first one larger: clicking it closes the walls.
+            for (i, a) in self.wall_run.iter().copied().chain([a]).enumerate() {
+                let a = f.map_or(a, |f| f.world(a));
+                let s = (self.cam.world_per_px(a, v.rect.height()) * if i == 0 { 7.0 } else { 4.5 }).max(0.03);
+                push_box(&mut out, a, axes(&f), Vec3::new(s, 0.0, s), accent, 2.0);
+            }
+        }
+        // What the gesture was lined up with, and what caught it.
+        for g in &self.guides {
+            push_seg(&mut out, g.a, g.b, col(HOT, 230), 1.6);
+            for p in [g.a, g.b] {
+                let s = self.cam.world_per_px(p, v.rect.height()) * 3.0;
+                push_box(&mut out, p, [Vec3::X, Vec3::Y, Vec3::Z], Vec3::splat(s), col(HOT, 230), 1.4);
+            }
+        }
+        if let Some(m) = &self.mark {
+            if let Mark::Edge(_, a, b) = m {
+                push_seg(&mut out, *a, *b, col(HOT, 255), 2.2);
+            }
+            let p = m.point();
+            let s = self.cam.world_per_px(p, v.rect.height()) * 6.0;
+            push_box(&mut out, p, [Vec3::X, Vec3::Y, Vec3::Z], Vec3::splat(s), col(HOT, 255), 2.2);
+        }
+        // The axes the gesture is held to go right across the scene.
+        for (c, d, i) in self.modal_axes() {
+            push_seg(&mut out, c - d * 600.0, c + d * 600.0, col(*AXIS_COLORS.get(i).unwrap_or(&HOT), 200), 1.6);
         }
         out
     }
@@ -1695,7 +1478,7 @@ impl App {
         }
 
         let typing = ui.ctx().wants_keyboard_input();
-        let (inp, now) = ui.input(|i| {
+        let (mut inp, now) = ui.input(|i| {
             use egui::PointerButton::*;
             let p = &i.pointer;
             (
@@ -1706,12 +1489,14 @@ impl App {
                     p_down: p.button_down(Primary),
                     s_pressed: p.button_pressed(Secondary),
                     s_down: p.button_down(Secondary),
+                    s_click: false,
                     m_pressed: p.button_pressed(Middle),
                     m_down: p.button_down(Middle),
                     scroll: i.smooth_scroll_delta.y,
                     raw_scroll: i.raw_scroll_delta.y,
                     mods: i.modifiers,
-                    align: !typing && self.keys.held(i, Cmd::Align),
+                    // Holding the key does the opposite of what is on.
+                    align: (!typing && self.modal.is_none() && self.keys.held(i, Cmd::Align, &self.eaten)) != self.cfg.follow_surface,
                     dt: i.stable_dt.min(0.1),
                 },
                 i.time,
@@ -1728,21 +1513,44 @@ impl App {
         self.cursor_frame = None;
         self.measure = None;
         self.preview.clear();
+        self.guides.clear();
+        self.mark = None;
+        self.live_only = None;
+        self.want_frame = false;
+        self.now = now;
+        self.fx.slow = self.cfg.anim_len();
+        inp.s_click = resp.secondary_clicked() && !self.speed_scrolled;
+        if inp.s_pressed {
+            self.swallow_right = false;
+        }
+        if inp.s_click && self.modal.is_none() && self.edit.is_none() && !inp.mods.shift && (self.tool.is_layout() || !matches!(self.drag, Drag::None)) {
+            // Right-click is one step back: the point, the wall, the tool.
+            self.escape();
+            self.swallow_right = true;
+        }
         if let Some(mouse) = inp.pos {
+            self.mouse = mouse;
             let (ro, rd) = self.cam.ray(v.ndc(mouse), aspect);
-            if self.edit.is_some() {
-                self.edit_input(&inp, over, &v, mouse, ro, rd);
-            } else if matches!(self.tool, Tool::Select | Tool::Door | Tool::Window) && self.opening_input(&inp, over, mouse, ro, rd, now) {
-                // The mouse is busy with a door or window that already exists.
+            if self.modal.is_some() {
+                self.modal_input(&inp, &v, mouse, now);
+            } else if self.edit.is_some() {
+                self.edit_input(&inp, over, &v, mouse, ro, rd, now);
+            } else if (matches!(self.tool, Tool::Select | Tool::Door | Tool::Window) || self.tool == Tool::Hole && !matches!(self.drag, Drag::Draw { .. })) && self.opening_input(&inp, over, &v, mouse, ro, rd, now) {
+                // The mouse is busy with a hole that already exists.
             } else if self.tool.is_layout() {
-                self.layout_input(&resp, &inp, over, &v, ro, rd, now);
+                self.layout_input(&inp, over, &v, mouse, ro, rd, now);
             } else {
-                self.transform_input(&resp, &inp, over, &v, mouse, ro, rd);
+                self.transform_input(&resp, &inp, over, &v, mouse, ro, rd, now);
             }
         }
-        if (!self.tool.is_layout() || self.edit.is_some()) && !(self.speed_scrolled && !ui.ctx().is_context_menu_open()) {
+        let menu = !self.swallow_right && !self.speed_scrolled && (!self.tool.is_layout() || self.edit.is_some() || inp.mods.shift);
+        if menu || ui.ctx().is_context_menu_open() {
             resp.context_menu(|ui| {
                 ui.set_min_width(220.0);
+                if self.edit.is_some() {
+                    self.mesh_items(ui);
+                    return;
+                }
                 self.selection_items(ui);
                 ui.separator();
                 for (label, cmd) in [
@@ -1759,7 +1567,17 @@ impl App {
             });
         }
 
-        let (moving, rested) = self.fx.tick(now);
+        self.update_live(now);
+        if self.handling() == Handling::None {
+            self.fx.let_go();
+        }
+        let scene = &self.scene;
+        let mut rested = self.fx.follow(inp.dt, |id| scene.part(id).map(Pose::of));
+        let shown: Vec<Pose> = self.preview.iter().map(Pose::of).collect();
+        let mut moving = self.fx.follow_preview(&shown, inp.dt) || self.want_frame;
+        let (anims, over_now) = self.fx.tick(now);
+        moving |= anims;
+        rested |= over_now;
         // What has come to rest goes back to the batch it belongs to.
         self.dirty |= rested;
         self.build_batches(now);
@@ -1770,7 +1588,9 @@ impl App {
         let mut bits = Vec::new();
         self.fx.draw(now, t.accent, &mut bits);
         let focused = ui.input(|i| i.focused);
-        let floating = !self.cam.is_ortho() && {
+        let floating = if self.cam.is_ortho() {
+            None
+        } else {
             if now - self.look_dist.1 > 0.2 {
                 self.look_dist = (self.scene_dist(self.cam.pos, self.cam.forward()).clamp(6.0, 600.0), now);
             }
@@ -1779,9 +1599,9 @@ impl App {
         };
         if moving || fading {
             ui.ctx().request_repaint();
-        } else if floating && focused {
-            // Slow dust does not need more than this.
-            ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
+        } else if let Some(ms) = floating.filter(|_| focused) {
+            // Slow dust needs few frames; what falls needs them all.
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(ms));
         }
         let error = match self.renderer.lock() {
             Ok(mut r) => {
@@ -1824,7 +1644,7 @@ impl App {
             light: self.light.filter(|_| self.cfg.shadows && !self.cam.is_ortho()),
             shade: self.shade,
             look,
-            fog_range: self.air.fog_range(look.haze),
+            fog_range: self.air.fog_range(&look),
             edge_glow: {
                 let k = ui.ctx().animate_bool_with_time(egui::Id::new("mesh_edit_glow"), self.edit.is_some(), 0.25);
                 [0.95, 0.635, 0.36, 0.34 * k]
@@ -1878,64 +1698,10 @@ impl App {
             p.rect_stroke(r, 2.0, Stroke::new(1.0_f32, t.accent), egui::StrokeKind::Inside);
         }
 
-        if let Some(edit) = &self.edit {
-            if let Some(part) = self.scene.part(edit.part) {
-                let mesh = part.shape.mesh();
-                let wv = part.world_verts();
-                let sv: Vec<Option<Pos2>> = wv.iter().map(|w| v.project(*w)).collect();
-                let edges = mesh.edges();
-                for (a, b) in &edges {
-                    if let (Some(a), Some(b)) = (sv[*a as usize], sv[*b as usize]) {
-                        p.line_segment([a, b], Stroke::new(1.3_f32, t.accent.gamma_multiply(0.9)));
-                    }
-                }
-                match edit.mode {
-                    Elem::Vertex => {
-                        for (i, s) in sv.iter().enumerate() {
-                            if let Some(s) = s {
-                                let on = edit.elems.contains(&i);
-                                p.circle_filled(*s, if on { 5.5 } else { 4.0 }, if on { HOT } else { t.accent });
-                                p.circle_stroke(*s, if on { 5.5 } else { 4.0 }, Stroke::new(1.0_f32, Color32::from_black_alpha(160)));
-                            }
-                        }
-                    }
-                    Elem::Edge => {
-                        for e in &edit.elems {
-                            if let Some((a, b)) = edges.get(*e) {
-                                if let (Some(a), Some(b)) = (sv[*a as usize], sv[*b as usize]) {
-                                    p.line_segment([a, b], Stroke::new(3.5_f32, HOT));
-                                }
-                            }
-                        }
-                    }
-                    Elem::Face => {
-                        for e in &edit.elems {
-                            if let Some(f) = mesh.faces.get(*e) {
-                                let pts: Vec<Pos2> = f.iter().filter_map(|i| sv[*i as usize]).collect();
-                                if pts.len() == f.len() {
-                                    p.add(egui::Shape::convex_polygon(pts, HOT.gamma_multiply(0.35), Stroke::new(2.0_f32, HOT)));
-                                }
-                            }
-                        }
-                    }
-                }
-                let sel = elem_verts(&mesh, edit.mode, &edit.elems);
-                if !sel.is_empty() {
-                    let (origin, active) = match &self.drag {
-                        Drag::EditMove { axis, start, moved, .. } => {
-                            let _ = start;
-                            (moved.iter().map(|i| wv[*i as usize]).sum::<Vec3>() / moved.len() as f32, Some(*axis))
-                        }
-                        _ => (sel.iter().map(|i| wv[*i as usize]).sum::<Vec3>() / sel.len() as f32, None),
-                    };
-                    let px = self.cam.world_per_px(origin, v.rect.height());
-                    for (i, axis) in part.axes().into_iter().enumerate() {
-                        let (Some(a), Some(b)) = (v.project(origin), v.project(origin + axis * (60.0 * px))) else { continue };
-                        let hot = active == Some(axis) || (active.is_none() && over && seg_dist(mouse, a, b) < 9.0 && mouse.distance(a) > 6.0);
-                        arrow(&p, a, b, if hot { HOT } else { AXIS_COLORS[i] });
-                    }
-                }
-            }
+        if self.edit.is_some() {
+            self.edit_overlay(ui, &p, v, mouse, over);
+        } else if self.modal.is_some() {
+            // The gesture has the mouse: no handles.
         } else if !self.tool.is_layout() && self.tool != Tool::Select {
             if let Some(f) = self.gizmo_frame() {
                 let active = match &self.drag {
@@ -1950,24 +1716,33 @@ impl App {
                         for i in 0..3 {
                             let pts: Vec<Pos2> = Self::ring_points(&f, i, r).iter().filter_map(|w| v.project(*w)).collect();
                             let hot = is_hot(i, f.axes[i]);
-                            p.add(egui::Shape::line(pts, Stroke::new(if hot { 3.0 } else { 2.0_f32 }, if hot { HOT } else { AXIS_COLORS[i] })));
+                            let k = grow(ui, ("ring", i), hot);
+                            p.add(egui::Shape::line(pts, Stroke::new(2.0 + 1.6 * k, crate::theme::mix(AXIS_COLORS[i], HOT, k))));
                         }
                     }
                     _ => {
-                        for h in self.handles(v, &f) {
+                        for (n, h) in self.handles(v, &f).into_iter().enumerate() {
                             let (Some(a), Some(b)) = (v.project(h.a), v.project(h.b)) else { continue };
-                            let c = if is_hot(h.idx, h.dir) { HOT } else { AXIS_COLORS[h.idx] };
+                            let k = grow(ui, ("handle", n), is_hot(h.idx, h.dir));
+                            let c = crate::theme::mix(AXIS_COLORS[h.idx], HOT, k);
+                            let b = a + (b - a) * (1.0 + 0.16 * k);
                             if self.tool == Tool::Move {
                                 arrow(&p, a, b, c);
                             } else {
                                 p.line_segment([a, b], Stroke::new(2.0_f32, c));
-                                p.circle_filled(b, 6.5, c);
-                                p.circle_stroke(b, 6.5, Stroke::new(1.0_f32, Color32::from_black_alpha(140)));
+                                ball(&p, b, 6.5 * (1.0 + 0.35 * k), c);
                             }
                         }
                     }
                 }
             }
+        }
+
+        self.ball_overlay(ui, &p, v, mouse, over);
+        // From the pivot to the mouse, as far as the turn or the scale goes.
+        if let Some(c) = self.modal_anchor().and_then(|c| v.project(c)) {
+            p.extend(egui::Shape::dashed_line(&[c, mouse], Stroke::new(1.5_f32, t.text.gamma_multiply(0.7)), 5.0, 4.0));
+            p.circle_filled(c, 3.0, HOT);
         }
 
         if let Some(text) = &self.measure {
@@ -1976,6 +1751,63 @@ impl App {
             let r = Rect::from_min_size(pos, galley.size()).expand2(vec2(7.0, 4.0));
             p.rect_filled(r, 6.0, t.window.gamma_multiply(0.94));
             p.galley(pos, galley, t.text);
+        }
+    }
+
+    /// The balls: on the faces of a part, at the ends of a wall and around a hole.
+    fn ball_overlay(&self, ui: &egui::Ui, p: &egui::Painter, v: &Vp, mouse: Pos2, over: bool) {
+        if self.edit.is_some() || self.modal.is_some() {
+            return;
+        }
+        if let Drag::WallEnd { to, walls, .. } = &self.drag {
+            let h = walls[0].1.size.y * 0.5;
+            if let Some(s) = v.project(*to + Vec3::Y * h) {
+                ball(p, s, 8.0, HOT);
+            }
+            return;
+        }
+        if let Drag::Axis(d) = &self.drag {
+            // The one being pulled stays on its face.
+            if let (Tool::Select, Some(q)) = (self.tool, self.sel.first().and_then(|id| self.scene.part(*id))) {
+                let at = q.pos + d.dir * (q.size[d.idx] * 0.5);
+                if let Some(s) = v.project(self.sel.first().and_then(|id| self.fx.gliding(*id)).map_or(at, |m| m.transform_point3(at))) {
+                    ball(p, s, 8.0, HOT);
+                }
+            }
+            return;
+        }
+        if !matches!(self.drag, Drag::None) || !matches!(self.tool, Tool::Select | Tool::Door | Tool::Window | Tool::Hole) {
+            return;
+        }
+        let (holes, hot_hole) = self.opening_balls(v, mouse);
+        for (i, at) in holes.iter().enumerate() {
+            if let Some(s) = v.project(*at) {
+                let k = grow(ui, ("hole", i), over && hot_hole == Some(i));
+                ball(p, s, 6.0 * (1.0 + 0.35 * k), crate::theme::mix(Color32::WHITE, HOT, k));
+            }
+        }
+        if self.tool != Tool::Select || !holes.is_empty() {
+            return;
+        }
+        let end = if over { self.wall_ball_at(v, mouse) } else { None };
+        for (i, at) in self.wall_balls().into_iter().enumerate() {
+            if let Some(s) = v.project(at) {
+                let k = grow(ui, ("wall_end", i), end == Some(i));
+                ball(p, s, 7.0 * (1.0 + 0.35 * k), crate::theme::mix(Color32::WHITE, HOT, k));
+            }
+        }
+        let hot = if over && end.is_none() { self.ball_at(v, mouse) } else { None };
+        let mut balls: Vec<(usize, (usize, Vec3, Vec3))> = self.face_balls(v).into_iter().enumerate().collect();
+        let eye = self.cam.eye();
+        balls.sort_by(|a, b| b.1 .2.distance(eye).total_cmp(&a.1 .2.distance(eye)));
+        for (n, (i, dir, at)) in balls {
+            if let Some(s) = v.project(at) {
+                let k = grow(ui, ("face", n), hot == Some(n));
+                // The ones behind the part are fainter.
+                let back = dir.dot(if self.cam.is_ortho() { -self.cam.forward() } else { eye - at }) < 0.0;
+                let c = crate::theme::mix(AXIS_COLORS[i], HOT, k);
+                ball(p, s, 5.5 * (1.0 + 0.35 * k), if back && k < 0.5 { c.gamma_multiply(0.4) } else { c });
+            }
         }
     }
 
@@ -2012,17 +1844,19 @@ impl App {
             }
             top += 42.0;
         }
-        if let Some(edit) = &mut self.edit {
+        if let Some((mode, count)) = self.edit.as_ref().map(|e| (e.mode, e.count())) {
             let mut done = false;
+            let mut to = None;
             rects.push(centered_pill(ui, rect, pill, "mesh", top, |ui| {
                 ui.label(panels::semi(tr!("Edit Mesh", "Editar malha"), 13.0).color(t.accent));
                 let modes = [(Elem::Vertex, tr!("Vertices", "Vértices")), (Elem::Edge, tr!("Edges", "Arestas")), (Elem::Face, tr!("Faces", "Faces"))];
-                if let Some(mode) = panels::segmented(ui, t, "elems", &modes, edit.mode, false, t.field) {
-                    edit.mode = mode;
-                    edit.elems.clear();
-                }
+                to = panels::segmented(ui, t, "elems", &modes, mode, false, t.field);
+                ui.label(egui::RichText::new(trf!("Picked: {count}", "Escolhidos: {count}")).color(t.text_dim));
                 done = panels::accent_btn(ui, t, None, tr!("Done", "Concluir")).clicked();
             }));
+            if let Some(mode) = to {
+                self.set_mesh_mode(mode);
+            }
             if done {
                 self.acts.push(Act::EditMesh);
             }
@@ -2039,7 +1873,7 @@ impl App {
                 Color32::from_rgb(235, 110, 110),
             );
         }
-        if self.tool.is_layout() && !matches!(self.tool, Tool::Door | Tool::Window | Tool::Stamp) && matches!(self.cam.view, View::Front | View::Side) {
+        if self.tool.is_layout() && !matches!(self.tool, Tool::Door | Tool::Window | Tool::Hole | Tool::Stamp) && matches!(self.cam.view, View::Front | View::Side) {
             let p = ui.painter_at(rect);
             let galley = p.layout_no_wrap(tr!("Draw in the 3D view or the Plan view", "Desenhe na vista 3D ou na Planta").to_string(), FontId::proportional(12.5), t.text);
             let r = Rect::from_center_size(pos2(rect.center().x, self.shell.stack_top - 28.0), galley.size() + vec2(24.0, 12.0));
@@ -2097,6 +1931,17 @@ impl App {
     }
 }
 
+/// How far a handle has grown under the mouse, from 0 to 1.
+fn grow(ui: &egui::Ui, key: (&str, usize), hot: bool) -> f32 {
+    ui.ctx().animate_bool_with_time(egui::Id::new(("viewport_handle", key)), hot, 0.08)
+}
+
+fn ball(p: &egui::Painter, at: Pos2, r: f32, c: Color32) {
+    p.circle_filled(at, r + 1.4, Color32::from_black_alpha((c.a() as f32 * 0.6) as u8));
+    p.circle_filled(at, r, c);
+    p.circle_filled(at - vec2(r, r) * 0.3, r * 0.28, Color32::from_white_alpha((c.a() as f32 * 0.45) as u8));
+}
+
 /// A floating bar centered at the top of the viewport. Its width is only
 /// known after it is laid out, so it is centered using last frame's width.
 fn centered_pill(ui: &mut egui::Ui, rect: Rect, frame: egui::Frame, key: &str, top: f32, add: impl FnOnce(&mut egui::Ui)) -> Rect {
@@ -2132,7 +1977,7 @@ pub fn round_corners(p: &egui::Painter, rect: Rect, r: f32, bg: Color32, border:
     p.rect_stroke(rect, r, Stroke::new(1.0_f32, border), egui::StrokeKind::Inside);
 }
 
-fn arrow(p: &egui::Painter, a: Pos2, b: Pos2, c: Color32) {
+pub fn arrow(p: &egui::Painter, a: Pos2, b: Pos2, c: Color32) {
     let d = b - a;
     let len = d.length();
     if len < 2.0 {

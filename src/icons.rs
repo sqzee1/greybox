@@ -16,6 +16,10 @@ pub enum Icon {
     Ramp,
     Door,
     Window,
+    Hole,
+    Vertex,
+    Edge,
+    Face,
     Union,
     Subtract,
     Separate,
@@ -50,6 +54,14 @@ pub enum Icon {
     Sun,
     Dusk,
     Moon,
+    Snow,
+    Rain,
+    Fog,
+    Leaf,
+    Cactus,
+    Wave,
+    Flower,
+    Planet,
     Off,
     Note,
     Speaker,
@@ -140,6 +152,28 @@ pub fn paint(p: &egui::Painter, r: Rect, icon: Icon, color: Color32) {
             rect(0.1, 0.18, 0.9, 0.82);
             line(&[(0.5, 0.18), (0.5, 0.82)]);
             line(&[(0.1, 0.5), (0.9, 0.5)]);
+        }
+        Icon::Hole => {
+            // A wall with a piece missing.
+            closed(&[(0.06, 0.12), (0.94, 0.12), (0.94, 0.88), (0.06, 0.88)]);
+            tint(&[(0.3, 0.34), (0.7, 0.34), (0.7, 0.66), (0.3, 0.66)]);
+            closed(&[(0.3, 0.34), (0.7, 0.34), (0.7, 0.66), (0.3, 0.66)]);
+            line(&[(0.3, 0.34), (0.42, 0.44), (0.42, 0.66)]);
+            line(&[(0.42, 0.44), (0.7, 0.44)]);
+        }
+        Icon::Vertex | Icon::Edge | Icon::Face => {
+            // The same square, with the kind of element filled in.
+            let c = [(0.18, 0.18), (0.82, 0.18), (0.82, 0.82), (0.18, 0.82)];
+            if icon == Icon::Face {
+                p.add(Shape::convex_polygon(c.iter().map(|(x, y)| at(*x, *y)).collect(), color.gamma_multiply(0.6), Stroke::NONE));
+            }
+            closed(&c);
+            if icon == Icon::Edge {
+                p.line_segment([at(0.18, 0.18), at(0.18, 0.82)], Stroke::new(s.width * 2.6, color));
+            }
+            if icon == Icon::Vertex {
+                p.circle_filled(at(0.18, 0.18), r.width() * 0.17, color);
+            }
         }
         Icon::Union => closed(&[(0.08, 0.08), (0.6, 0.08), (0.6, 0.4), (0.92, 0.4), (0.92, 0.92), (0.4, 0.92), (0.4, 0.6), (0.08, 0.6)]),
         Icon::Subtract => {
@@ -304,6 +338,58 @@ pub fn paint(p: &egui::Painter, r: Rect, icon: Icon, color: Color32) {
             // The inner edge: a smaller circle biting the big one.
             pts.extend(arc(0.72, 0.3, 0.31, 0.31, 220.1, 55.3));
             closed(&pts);
+        }
+        Icon::Snow => {
+            for i in 0..3 {
+                let a = (i as f32 * 60.0 + 30.0).to_radians();
+                let d = |k: f32, t: f32| (0.5 + k * a.cos() - t * a.sin(), 0.5 + k * a.sin() + t * a.cos());
+                line(&[d(-0.44, 0.0), d(0.44, 0.0)]);
+                for s in [-1.0, 1.0] {
+                    line(&[d(s * 0.42, 0.13), d(s * 0.27, 0.0), d(s * 0.42, -0.13)]);
+                }
+            }
+        }
+        Icon::Rain | Icon::Fog => {
+            // The same cloud, with drops or with layers of mist under it.
+            let mut pts = arc(0.3, 0.42, 0.17, 0.17, 90.0, 270.0);
+            pts.extend(arc(0.52, 0.32, 0.21, 0.21, 190.0, 340.0));
+            pts.extend(arc(0.74, 0.43, 0.16, 0.16, 290.0, 450.0));
+            closed(&pts);
+            if icon == Icon::Rain {
+                for x in [0.3, 0.52, 0.74] {
+                    line(&[(x, 0.7), (x - 0.08, 0.92)]);
+                }
+            } else {
+                line(&[(0.12, 0.74), (0.7, 0.74)]);
+                line(&[(0.3, 0.9), (0.88, 0.9)]);
+            }
+        }
+        Icon::Leaf => {
+            closed(&[(0.14, 0.86), (0.16, 0.44), (0.44, 0.16), (0.88, 0.1), (0.84, 0.54), (0.56, 0.84)]);
+            line(&[(0.14, 0.86), (0.62, 0.38)]);
+        }
+        Icon::Cactus => {
+            closed(&[(0.4, 0.92), (0.4, 0.16), (0.5, 0.06), (0.6, 0.16), (0.6, 0.92)]);
+            line(&[(0.4, 0.66), (0.18, 0.6), (0.18, 0.36)]);
+            line(&[(0.6, 0.56), (0.82, 0.5), (0.82, 0.26)]);
+        }
+        Icon::Wave => {
+            for y in [0.34, 0.58, 0.82] {
+                let pts: Vec<(f32, f32)> = (0..=24).map(|i| (0.06 + 0.88 * i as f32 / 24.0, y - 0.09 * (i as f32 / 24.0 * 4.0 * std::f32::consts::PI).sin())).collect();
+                line(&pts);
+            }
+        }
+        Icon::Flower => {
+            for i in 0..5 {
+                let a = (i as f32 * 72.0 - 90.0).to_radians();
+                closed(&arc(0.5 + 0.26 * a.cos(), 0.5 + 0.26 * a.sin(), 0.17, 0.17, 0.0, 360.0));
+            }
+            p.circle_filled(at(0.5, 0.5), r.width() * 0.09, color);
+        }
+        Icon::Planet => {
+            closed(&arc(0.5, 0.5, 0.26, 0.26, 0.0, 360.0));
+            let pts: Vec<(f32, f32)> = arc(0.0, 0.0, 0.48, 0.13, -36.0, 216.0).iter().map(|(x, y)| (0.5 + x * 0.94 + y * 0.34, 0.5 + y * 0.94 - x * 0.34)).collect();
+            line(&pts);
         }
         Icon::Off => {
             closed(&arc(0.5, 0.5, 0.4, 0.4, 0.0, 360.0));

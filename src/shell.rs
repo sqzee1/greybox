@@ -3,7 +3,7 @@
 //! right, the dock with the pieces at the bottom. The arrangement comes from
 //! Pentagon Builder by Deimox.
 
-use crate::app::{Act, App, Tool};
+use crate::app::{Act, App, Opt, Tool};
 use crate::audio::Sfx;
 use crate::camera::View;
 use crate::icons::{self, Icon};
@@ -11,7 +11,8 @@ use crate::keys::Cmd;
 use crate::panels::{self, accent_btn, action_btn, mini_btn, palette_grid, rgb, section, semi, sep, toggle_btn, tool_btn, xyz_row, ISLAND_R};
 use crate::presets::{self, Rand};
 use crate::theme::{mix, Theme};
-use crate::weather::Shade;
+use crate::viewport::Drag;
+use crate::weather::{Shade, WEATHERS};
 use eframe::egui::{self, pos2, vec2, Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, StrokeKind};
 
 /// Distance from the islands to the edge of the window, and between them.
@@ -38,6 +39,8 @@ pub struct Shell {
     pub stack_top: f32,
     hint_h: f32,
     search: String,
+    /// Time between frames, smoothed, for the statistics.
+    frame_t: f32,
     pub album: Option<&'static str>,
 }
 
@@ -55,6 +58,7 @@ impl Default for Shell {
             stack_top: 0.0,
             hint_h: 0.0,
             search: String::new(),
+            frame_t: 1.0 / 60.0,
             album: None,
         }
     }
@@ -214,7 +218,7 @@ impl App {
                     }
                 }
                 sep(ui, t);
-                let tip = self.tip(tr!("Edit mesh: move the part's vertices, edges and faces", "Editar malha: mover vértices, arestas e faces da peça"), Cmd::EditMesh);
+                let tip = self.tip(tr!("Edit mesh: vertices, edges and faces, as in Blender (1, 2, 3)", "Editar malha: vértices, arestas e faces, como no Blender (1, 2, 3)"), Cmd::EditMesh);
                 if tool_btn(ui, t, Icon::Mesh, None, self.edit.is_some(), &tip) {
                     self.acts.push(Act::EditMesh);
                 }
@@ -330,13 +334,8 @@ impl App {
                     self.run_cmd(Cmd::PickParts);
                 }
                 sep(ui, t);
-                let icon = match (self.cfg.weather_on, self.cfg.weather.as_str()) {
-                    (false, _) => Icon::Off,
-                    (_, "night") => Icon::Moon,
-                    (_, "dusk") => Icon::Dusk,
-                    _ => Icon::Sun,
-                };
-                let tip = self.tip(tr!("Weather: day, dusk and night", "Clima: dia, entardecer e noite"), Cmd::Ambience);
+                let icon = if self.cfg.weather_on { WEATHERS[crate::weather::index_of(&self.cfg.weather)].icon() } else { Icon::Off };
+                let tip = self.tip(tr!("Weather: day, dusk, night, snow, rain, autumn…", "Clima: dia, entardecer, noite, neve, chuva, outono…"), Cmd::Ambience);
                 if tool_btn(ui, t, icon, None, self.ambience == Some(0), &tip) {
                     self.acts.push(Act::Ambience(0));
                 }
@@ -358,9 +357,9 @@ impl App {
     fn dock(&mut self, ctx: &egui::Context) {
         let t = self.theme();
         let screen = ctx.screen_rect();
-        let tools: [(Tool, &str, Cmd); 12] = [
+        let tools: [(Tool, &str, Cmd); 13] = [
             (Tool::Select, tr!("Select and drag parts", "Selecionar e arrastar peças"), Cmd::ToolSelect),
-            (Tool::Move, tr!("Move along the axes", "Mover nos eixos"), Cmd::ToolMove),
+            (Tool::Move, tr!("Move along the axes with the arrows", "Mover nos eixos com as setas"), Cmd::ToolMove),
             (Tool::Scale, tr!("Scale: resize", "Escala: redimensionar"), Cmd::ToolScale),
             (Tool::Rotate, tr!("Rotate", "Girar"), Cmd::ToolRotate),
             (Tool::Block, tr!("Block: on the ground, on top of a part or on a wall", "Bloco: no chão, sobre uma peça ou numa parede"), Cmd::ToolBlock),
@@ -371,6 +370,7 @@ impl App {
             (Tool::Stairs, tr!("Stairs", "Escada"), Cmd::ToolStairs),
             (Tool::Door, tr!("Door: cut into a wall. Drag an existing door to move it.", "Porta: aberta numa parede. Arraste uma porta existente para movê-la."), Cmd::ToolDoor),
             (Tool::Window, tr!("Window: cut anywhere on a wall, floor or ceiling. Drag an existing one to move it.", "Janela: em qualquer ponto de uma parede, piso ou teto. Arraste uma existente para movê-la."), Cmd::ToolWindow),
+            (Tool::Hole, tr!("Hole: drag a rectangle on any face and it is cut through. Drag an existing one to move it.", "Vão: arraste um retângulo em qualquer face e ele é furado. Arraste um existente para movê-lo."), Cmd::ToolHole),
         ];
         let editing = self.edit.is_some();
         let mut wheel = None;
@@ -457,6 +457,8 @@ impl App {
         let name = if tool == Tool::Stamp { self.preset_sel.and_then(|i| self.presets.get(i)).map_or(String::new(), |p| p.name.clone()) } else { name.to_string() };
         let rotate = self.tip(tr!("Rotate 90°", "Girar 90°"), Cmd::RotateY);
         let (mut turn, mut reroll) = (false, false);
+        let (mut cutting, mut flip_cut) = (self.cfg.cut_mode, false);
+        let cut_tip = self.tip(tr!("Subtract: what you draw cuts everything it goes through", "Subtrair: o que você desenha recorta tudo que atravessa"), Cmd::CutMode);
         let at = pos2(self.shell.dock.center().x, self.shell.dock.top() - GAP);
         let p = &mut self.params;
         let (rect, _) = float(ctx, t, "island_options", at, Align2::CENTER_BOTTOM, 5, |ui| {
@@ -466,7 +468,10 @@ impl App {
                 icons::paint(ui.painter(), Rect::from_center_size(r.center(), vec2(15.0, 15.0)), icon, t.accent);
                 panels::field_label(ui, semi(name, 13.0), None, t.text);
                 sep(ui, t);
-                if matches!(tool, Tool::Block | Tool::Wall | Tool::Room | Tool::Stairs | Tool::Ramp) {
+                if tool == Tool::Block {
+                    opt(ui, t, tr!("Height", "Altura"), &mut p.block_h, 0.1..=500.0, 0.25);
+                }
+                if matches!(tool, Tool::Wall | Tool::Room | Tool::Stairs | Tool::Ramp) {
                     opt(ui, t, tr!("Height", "Altura"), &mut p.height, 0.1..=500.0, 0.25);
                 }
                 if matches!(tool, Tool::Wall | Tool::Room) {
@@ -474,6 +479,11 @@ impl App {
                 }
                 match tool {
                     Tool::Wall => {
+                        egui::ComboBox::from_id_salt("wall_style").width(104.0).selected_text(p.wall_style.name()).show_ui(ui, |ui| {
+                            for s in crate::walls::WallStyle::ALL {
+                                ui.selectable_value(&mut p.wall_style, s, s.name());
+                            }
+                        });
                         ui.checkbox(&mut p.extend, tr!("Close corners", "Fechar cantos"));
                     }
                     Tool::Room => {
@@ -510,7 +520,10 @@ impl App {
                 if matches!(tool, Tool::Floor) || (tool == Tool::Room && (p.room_floor || p.room_ceiling)) {
                     opt(ui, t, tr!("Floor thickness", "Espessura do piso"), &mut p.floor, 0.1..=50.0, 0.1);
                 }
-                if matches!(tool, Tool::Door | Tool::Window) {
+                if matches!(tool, Tool::Door | Tool::Window | Tool::Hole) {
+                    if tool == Tool::Hole {
+                        panels::field_label(ui, egui::RichText::new(tr!("Drag a rectangle on a wall, floor or ceiling", "Arraste um retângulo numa parede, piso ou teto")).size(12.0), None, t.text_dim);
+                    }
                     return;
                 }
                 opt(ui, t, tr!("Level Y", "Nível Y"), &mut p.base_y, -1000.0..=1000.0, 0.5).on_hover_text(tr!(
@@ -521,10 +534,17 @@ impl App {
                     sep(ui, t);
                     piece_color(ui, t, &mut p.color);
                 }
+                if matches!(tool, Tool::Block | Tool::Ramp) {
+                    sep(ui, t);
+                    flip_cut = toggle_btn(ui, t, Icon::Subtract, Some(tr!("Subtract", "Subtrair")), &mut cutting, &cut_tip);
+                }
             });
         });
         self.shell.stack_top = rect.top();
         self.shell.options = rect;
+        if flip_cut {
+            self.acts.push(Act::Flip(Opt::Cut));
+        }
         if turn {
             self.stamp_yaw = (self.stamp_yaw + 1) % 4;
             self.sound(Sfx::Turn, 1.0);
@@ -849,29 +869,83 @@ impl App {
 
     /// What the mouse does right now, one line per thing.
     fn hint(&self) -> String {
-        let carrying = matches!(self.tool, Tool::Select | Tool::Door | Tool::Window) && (self.hover_open.is_some() || self.selected_opening().is_some());
+        if let Some(h) = self.modal_hint() {
+            return h;
+        }
+        let key = |c: Cmd| {
+            let k = self.keys.text(c);
+            if k.is_empty() { tr!("no key", "sem tecla").to_string() } else { k }
+        };
+        let carrying = matches!(self.tool, Tool::Select | Tool::Door | Tool::Window | Tool::Hole) && (self.hover_open.is_some() || self.selected_opening().is_some());
         if self.edit.is_some() {
+            use crate::editmesh::{Elem::*, MeshOp};
+            use crate::modal::Op;
+            let modes = [Vertex, Edge, Face].map(|m| key(Cmd::MeshMode(m))).join(", ");
+            let (g, r, s) = (key(Cmd::Do(Op::Move)), key(Cmd::Do(Op::Rotate)), key(Cmd::Do(Op::Scale)));
+            let (ext, ins, bev, cut, knife, fill, menu, tab) = (
+                key(Cmd::InMesh(Op::Extrude)),
+                key(Cmd::InMesh(Op::Inset)),
+                key(Cmd::InMesh(Op::Bevel)),
+                key(Cmd::InMesh(Op::LoopCut)),
+                key(Cmd::InMesh(Op::Knife)),
+                key(Cmd::Mesh(MeshOp::Fill)),
+                key(Cmd::DeleteMenu),
+                key(Cmd::EditMesh),
+            );
+            trf!(
+                "{modes}: vertices, edges, faces · click picks, Shift adds, Alt + click picks the loop · drag moves · {g}, {r}, {s}: move, rotate, scale · {ext} extrude · {ins} inset · {bev} bevel · {cut} loop cut · {knife} knife · {fill} fill · {menu} delete · {tab} finishes",
+                "{modes}: vértices, arestas, faces · clique escolhe, Shift soma, Alt + clique pega o laço · arrastar move · {g}, {r}, {s}: mover, girar, escalar · {ext} extrudar · {ins} inset · {bev} chanfro · {cut} corte em anel · {knife} faca · {fill} preencher · {menu} excluir · {tab} conclui"
+            )
+        } else if matches!(self.drag, Drag::Pull { .. }) {
             tr!(
-                "Click vertices, edges or faces and drag the arrows to shape the part · Shift adds · Esc finishes",
-                "Clique em vértices, arestas ou faces e arraste as setas para moldar a peça · Shift soma · Esc conclui"
+                "Move the mouse to pull the height · mouse wheel: one step at a time · click or Enter confirms · right-click or Esc starts over",
+                "Mova o mouse para puxar a altura · roda do mouse: um passo por vez · clique ou Enter confirma · botão direito ou Esc recomeça"
             )
             .to_string()
         } else if carrying {
             tr!(
-                "Drag the door or window to move it along the wall or onto another wall · click selects it · Del removes it · Alt ignores it",
-                "Arraste a porta ou janela para movê-la pela parede ou para outra parede · clique seleciona · Del remove · Alt ignora"
+                "Drag the hole to move it along the wall or onto another wall · the balls change its size · click selects it · Del closes it · Alt ignores it",
+                "Arraste o buraco para movê-lo pela parede ou para outra parede · as bolinhas mudam o tamanho · clique seleciona · Del fecha · Alt ignora"
             )
             .to_string()
         } else {
-            let align = self.keys.text(Cmd::Align);
-            let align = if align.is_empty() { tr!("the align key", "a tecla de alinhar").to_string() } else { align };
-            let mut s = self.tool.hint().replace("{key}", &self.cfg.lift_key).replace("{align}", &align);
+            use crate::modal::Op;
+            let mut s = self.tool.hint().replace("{key}", &self.cfg.lift_key).replace("{align}", &key(Cmd::Align));
+            for (name, c) in [("{move}", Cmd::Do(Op::Move)), ("{turn}", Cmd::Do(Op::Rotate)), ("{scale}", Cmd::Do(Op::Scale)), ("{mesh}", Cmd::EditMesh)] {
+                s = s.replace(name, &key(c));
+            }
             let wheel = self.keys.text(Cmd::BuildWheel);
             if self.tool == Tool::Select && !wheel.is_empty() {
                 s = trf!("hold {wheel} for the build wheel · {s}", "segure {wheel} para a roda de construir · {s}");
             }
             s
         }
+    }
+
+    /// Counts, frame rate and what is on, over the bottom left corner.
+    fn stats(&mut self, ctx: &egui::Context, bottom: f32) {
+        let t = self.theme();
+        let dt = ctx.input(|i| i.stable_dt).max(1e-4);
+        self.shell.frame_t += (dt - self.shell.frame_t) * 0.08;
+        let on = |b: bool, s: String| if b { s } else { tr!("off", "desligada").to_string() };
+        let n = |v: usize| if v >= 10_000 { format!("{:.1} k", v as f32 / 1000.0) } else { v.to_string() };
+        let rows = [
+            (Icon::Block, tr!("Parts", "Peças"), n(self.flat.len())),
+            (Icon::Face, tr!("Triangles", "Triângulos"), n(self.tris.iter().sum())),
+            (Icon::Play, "FPS", format!("{:.0}", 1.0 / self.shell.frame_t)),
+            (Icon::Grid, tr!("Grid", "Grade"), on(self.cfg.move_snap_on, format!("{}", self.cfg.move_snap))),
+            (Icon::Angle, tr!("Rotation", "Rotação"), on(self.cfg.rot_snap_on, format!("{}°", self.cfg.rot_snap))),
+        ];
+        float(ctx, t, "island_stats", pos2(EDGE, bottom - GAP), Align2::LEFT_BOTTOM, 8, |ui| {
+            for (icon, name, value) in rows {
+                let (r, _) = ui.allocate_exact_size(vec2(150.0, 17.0), Sense::hover());
+                icons::paint(ui.painter(), Rect::from_center_size(pos2(r.left() + 7.0, r.center().y), vec2(12.0, 12.0)), icon, t.text_dim);
+                ui.painter().text(pos2(r.left() + 22.0, r.center().y), Align2::LEFT_CENTER, name, FontId::proportional(12.0), t.text_dim);
+                ui.painter().text(r.right_center(), Align2::RIGHT_CENTER, value, FontId::proportional(12.0), t.text);
+            }
+        });
+        // The frame rate only means something while frames are being drawn.
+        ctx.request_repaint_after(std::time::Duration::from_millis(500));
     }
 
     /// Counts at the bottom left and hints at the bottom right.
@@ -895,9 +969,19 @@ impl App {
             pill(r);
             p.galley(r.min + vec2(8.0, 4.0), galley, t.text_dim);
         }
+        if self.cfg.show_stats {
+            self.stats(ctx, r.top());
+        }
 
         self.shell.hint_h = 0.0;
-        let room = screen.right() - self.shell.dock.right() - EDGE - GAP - 16.0;
+        // A gesture always says which keys it takes.
+        // They would be over the window that is open.
+        let window = self.settings.is_some() || self.show_help || self.ambience.is_some() || self.export_dlg.is_some();
+        if window || (!self.cfg.show_hints && self.modal.is_none()) {
+            return;
+        }
+        let taken = if self.shell.options.is_positive() { self.shell.options.right().max(self.shell.dock.right()) } else { self.shell.dock.right() };
+        let room = screen.right() - taken - EDGE - GAP - 16.0;
         if room < 170.0 {
             return;
         }

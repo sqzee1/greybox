@@ -7,9 +7,13 @@
 //! `cam x y z yaw pitch` (degrees), which puts the 3D camera in a known place.
 //! `plan cx cz height` shows the floor plan centered on (cx, cz), `height` studs tall.
 //! `drop file.greybox` drops a file on the window as if dragged from a file manager.
+//! `aim x y z` moves the mouse over a point of the scene and `pull x y z x y z`
+//! drags from one point to another, wherever the camera is. `list` prints what
+//! is in the scene and what is selected.
 //! `hold Name` and `release Name` keep a key down across the steps in between.
 
 use eframe::egui::{self, pos2, Event, Modifiers, PointerButton, Pos2};
+use glam::Vec3;
 use std::collections::VecDeque;
 
 enum Step {
@@ -24,6 +28,8 @@ enum Step {
     Cam([f32; 5]),
     Plan([f32; 3]),
     Drop(String),
+    Aim(Vec3),
+    List,
     Quit,
 }
 
@@ -38,6 +44,8 @@ pub struct Script {
     pub cam: Option<[f32; 5]>,
     /// Floor plan view asked for by the script: center x, center z, visible height.
     pub plan: Option<[f32; 3]>,
+    /// Print the scene after this frame.
+    pub list: bool,
     pub quit: bool,
 }
 
@@ -127,15 +135,25 @@ impl Script {
                 "cam" => steps.push_back(Step::Cam([num(&w, 1), num(&w, 2), num(&w, 3), num(&w, 4), num(&w, 5)])),
                 "plan" => steps.push_back(Step::Plan([num(&w, 1), num(&w, 2), num(&w, 3)])),
                 "drop" => steps.push_back(Step::Drop(w[1..].join(" "))),
+                "aim" => steps.push_back(Step::Aim(Vec3::new(num(&w, 1), num(&w, 2), num(&w, 3)))),
+                "pull" => {
+                    let (a, z) = (Vec3::new(num(&w, 1), num(&w, 2), num(&w, 3)), Vec3::new(num(&w, 4), num(&w, 5), num(&w, 6)));
+                    steps.push_back(Step::Aim(a));
+                    steps.push_back(Step::Down(button(&w)));
+                    steps.extend((1..=8).map(|i| Step::Aim(a.lerp(z, i as f32 / 8.0))));
+                    steps.push_back(Step::Up(button(&w)));
+                }
+                "list" => steps.push_back(Step::List),
                 "quit" => steps.push_back(Step::Quit),
                 _ => {}
             }
         }
-        Some(Script { steps, shots: VecDeque::new(), mods: Modifiers::NONE, pos: Pos2::ZERO, wait: 6, want_shot: false, cam: None, plan: None, quit: false })
+        Some(Script { steps, shots: VecDeque::new(), mods: Modifiers::NONE, pos: Pos2::ZERO, wait: 6, want_shot: false, cam: None, plan: None, list: false, quit: false })
     }
 
-    /// Injects the next step into the frame's raw input.
-    pub fn feed(&mut self, raw: &mut egui::RawInput) {
+    /// Injects the next step into the frame's raw input. `see`: where a point
+    /// of the scene is on the screen.
+    pub fn feed(&mut self, raw: &mut egui::RawInput, see: impl Fn(Vec3) -> Option<Pos2>) {
         raw.modifiers = self.mods;
         // The real mouse and keyboard stay out of a scripted run.
         raw.events.retain(|e| !matches!(e, Event::PointerMoved(_) | Event::PointerButton { .. } | Event::PointerGone | Event::MouseWheel { .. } | Event::MouseMoved(_) | Event::Key { .. } | Event::Text(_)));
@@ -168,6 +186,14 @@ impl Script {
             Step::Cam(c) => self.cam = Some(c),
             Step::Plan(p) => self.plan = Some(p),
             Step::Drop(path) => raw.dropped_files.push(egui::DroppedFile { path: Some(path.into()), ..Default::default() }),
+            Step::Aim(p) => match see(p) {
+                Some(at) => {
+                    self.pos = at;
+                    raw.events.push(Event::PointerMoved(at));
+                }
+                None => eprintln!("script: {p} is not in view"),
+            },
+            Step::List => self.list = true,
             Step::Quit => self.quit = true,
         }
     }

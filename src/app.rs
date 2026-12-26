@@ -2,6 +2,8 @@
 
 use crate::camera::{Camera, View};
 use crate::config::Config;
+use crate::editmesh::{El, Elem, MeshEdit};
+use crate::fx::Pose;
 use crate::keys::{Cmd, Combo, Keymap};
 use crate::presets::{self, Preset};
 use crate::render::Renderer;
@@ -31,6 +33,8 @@ pub enum Tool {
     Ramp,
     Door,
     Window,
+    /// A rectangle cut through whatever is behind it.
+    Hole,
     /// Places the chosen preset where the user clicks.
     Stamp,
 }
@@ -43,64 +47,51 @@ impl Tool {
     pub fn hint(self) -> &'static str {
         match self {
             Tool::Select => tr!(
-                "Click to select · drag a part to move it over surfaces · {align} while dragging takes the rotation of the part under it · drag on empty space for box selection · double-click enters the model",
-                "Clique para selecionar · arraste uma peça para movê-la sobre as superfícies · {align} ao arrastar pega a rotação da peça embaixo · arraste no vazio para seleção em caixa · duplo clique entra no modelo",
+                "Click selects, again picks what is behind · drag moves it over surfaces, Shift + drag leaves a copy · the balls pull a face; with Shift before, a new block comes out · {move}, {turn} and {scale} move, rotate and scale · {mesh} edits the mesh",
+                "Clique seleciona, de novo pega o que está atrás · arrastar move sobre as superfícies, Shift + arrastar deixa uma cópia · as bolinhas puxam uma face; com Shift antes, sai um bloco novo · {move}, {turn} e {scale} movem, giram e escalam · {mesh} edita a malha",
             ),
-            Tool::Move => tr!("Drag the arrows to move along an axis · Shift/Ctrl+click adds to the selection", "Arraste as setas para mover no eixo · Shift/Ctrl+clique soma à seleção"),
+            Tool::Move => tr!("Drag the arrows to move along an axis · Ctrl inverts the grid · Alt ignores the guides", "Arraste as setas para mover no eixo · Ctrl inverte a grade · Alt ignora as guias"),
             Tool::Scale => tr!(
-                "Drag the spheres to resize that axis · Ctrl resizes from both sides · Shift keeps the proportions",
-                "Arraste as esferas para redimensionar só aquele eixo · Ctrl redimensiona dos dois lados · Shift mantém a proporção"
+                "Drag the spheres to resize that axis · Shift resizes from both sides · Alt keeps the proportions · Ctrl inverts the grid",
+                "Arraste as esferas para redimensionar só aquele eixo · Shift redimensiona dos dois lados · Alt mantém a proporção · Ctrl inverte a grade"
             ),
-            Tool::Rotate => tr!("Drag the rings to rotate around an axis", "Arraste os anéis para girar em torno do eixo"),
+            Tool::Rotate => tr!("Drag the rings to rotate around an axis · Ctrl inverts the snap", "Arraste os anéis para girar em torno do eixo · Ctrl inverte o encaixe"),
             Tool::Block => tr!(
-                "Drag a rectangle on the ground, on top of a part or on a wall · hold {key} and move to pull the height · hold {align} over a part to follow its rotation",
-                "Arraste um retângulo no chão, em cima de uma peça ou numa parede · segure {key} e mova para puxar a altura · segure {align} sobre uma peça para seguir a rotação dela",
+                "Drag the base on the ground, on top of a part or on a wall · let go, pull the height and click · pushed into a part, it cuts it · hold {align} to follow a turned part · right-click puts it away",
+                "Arraste a base no chão, em cima de uma peça ou numa parede · solte, puxe a altura e clique · empurrado para dentro de uma peça, ele recorta · segure {align} para seguir uma peça girada · botão direito guarda a ferramenta",
             ),
             Tool::Wall => tr!(
-                "Click to start and at each corner of the wall · Shift locks to 45° · Enter, Esc, right-click or clicking the last point again finishes",
-                "Clique para iniciar e a cada canto da parede · Shift trava em 45° · Enter, Esc, botão direito ou clicar de novo no último ponto termina",
+                "Click at each corner; the first one closes the walls · Shift locks to 45° · it catches the ends and the middle of other walls, Alt ignores them · Backspace removes the last point · Enter or right-click finishes",
+                "Clique em cada canto; o primeiro fecha as paredes · Shift trava em 45° · gruda nas pontas e no meio de outras paredes, Alt ignora · Backspace tira o último ponto · Enter ou botão direito termina",
             ),
             Tool::Room => tr!(
-                "Drag a rectangle to create a room with four walls · hold {key} and move to pull the height · hold {align} over a part to follow its rotation",
-                "Arraste um retângulo para criar uma sala com quatro paredes · segure {key} e mova para puxar a altura · segure {align} sobre uma peça para seguir a rotação dela",
+                "Drag a rectangle to create a room with four walls · hold {key} and move to pull the height · the walls can be bent later by the balls at their ends · hold {align} to follow a turned part",
+                "Arraste um retângulo para criar uma sala com quatro paredes · segure {key} e mova para puxar a altura · as paredes podem ser dobradas depois pelas bolinhas das pontas · segure {align} para seguir uma peça girada",
             ),
             Tool::Floor => tr!(
-                "Drag a rectangle to create a floor · hold {key} and move to pull the thickness · hold {align} over a part to follow its rotation",
-                "Arraste um retângulo para criar um piso · segure {key} e mova para puxar a espessura · segure {align} sobre uma peça para seguir a rotação dela",
+                "Drag a rectangle to create a floor · hold {key} and move to pull the thickness · hold {align} to follow a turned part",
+                "Arraste um retângulo para criar um piso · segure {key} e mova para puxar a espessura · segure {align} para seguir uma peça girada",
             ),
             Tool::Stairs => tr!(
-                "Drag in the climbing direction to create stairs · hold {key} and move to pull the height · hold {align} over a part to follow its rotation",
-                "Arraste na direção da subida para criar uma escada · segure {key} e mova para puxar a altura · segure {align} sobre uma peça para seguir a rotação dela",
+                "Drag in the climbing direction · over a platform they stop at its side, as tall as it · let go, adjust the height and click · Alt ignores what is around",
+                "Arraste na direção da subida · sobre uma plataforma elas param no lado dela, na mesma altura · solte, ajuste a altura e clique · Alt ignora o que está em volta",
             ),
             Tool::Ramp => tr!(
-                "Drag in the climbing direction to create a ramp · hold {key} and move to pull the height · hold {align} over a part to follow its rotation",
-                "Arraste na direção da subida para criar uma rampa · segure {key} e mova para puxar a altura · segure {align} sobre uma peça para seguir a rotação dela",
+                "Drag in the climbing direction · over a platform it stops at its side, as tall as it · let go, adjust the height and click · Alt ignores what is around",
+                "Arraste na direção da subida · sobre uma plataforma ela para no lado dela, na mesma altura · solte, ajuste a altura e clique · Alt ignora o que está em volta",
             ),
-            Tool::Door => tr!("Click a wall face to cut a door · hold {align} over a part to follow its rotation", "Clique na face de uma parede para abrir uma porta · segure {align} sobre uma peça para seguir a rotação dela"),
+            Tool::Door => tr!("Click a wall face to cut a door: the hole is shown before · hold {align} to follow a turned part", "Clique na face de uma parede para abrir uma porta: o buraco aparece antes · segure {align} para seguir uma peça girada"),
             Tool::Window => tr!(
-                "Click anywhere on a wall, floor or ceiling to cut a window there · hold {align} over a part to follow its rotation",
-                "Clique em qualquer ponto de uma parede, piso ou teto para abrir uma janela ali · segure {align} sobre uma peça para seguir a rotação dela",
+                "Click anywhere on a wall, floor or ceiling to cut a window: the hole is shown before · hold {align} to follow a turned part",
+                "Clique em qualquer ponto de uma parede, piso ou teto para abrir uma janela: o buraco aparece antes · segure {align} para seguir uma peça girada",
             ),
+            Tool::Hole => tr!("Drag a rectangle on any face: it is cut through everything behind it, whatever its size", "Arraste um retângulo em qualquer face: ele fura tudo que estiver atrás, do tamanho que for"),
             Tool::Stamp => tr!(
-                "Click to place the preset · rotate with the rotate key · each click rerolls the variations · hold {align} over a part to follow its rotation",
-                "Clique para colocar o preset · gire com a tecla de girar · cada clique sorteia de novo as variações · segure {align} sobre uma peça para seguir a rotação dela",
+                "Click to place the preset · {turn} rotates it · each click rerolls the variations · hold {align} to follow a turned part",
+                "Clique para colocar o preset · {turn} gira · cada clique sorteia de novo as variações · segure {align} para seguir uma peça girada",
             ),
         }
     }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Elem {
-    Vertex,
-    Edge,
-    Face,
-}
-
-/// Mesh editing mode for a part.
-pub struct MeshEdit {
-    pub part: Id,
-    pub mode: Elem,
-    pub elems: Vec<usize>,
 }
 
 pub struct FlatPart {
@@ -155,6 +146,50 @@ pub enum Act {
     /// Weather and music window, at one of its tabs.
     Ambience(usize),
     Library,
+    /// Anything else a command does (see `App::do_cmd`).
+    Do(Cmd),
+    Flip(Opt),
+}
+
+/// What can be turned on and off with a key, from the snap wheel or the
+/// command search.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Opt {
+    Grid,
+    Guides,
+    Vertex,
+    Collide,
+    Merge,
+    Pull,
+    Surface,
+    Cut,
+    Local,
+    Stats,
+    Hints,
+    Effects,
+    Particles,
+}
+
+impl Opt {
+    pub const ALL: [Opt; 13] = [Opt::Grid, Opt::Guides, Opt::Vertex, Opt::Collide, Opt::Merge, Opt::Pull, Opt::Surface, Opt::Cut, Opt::Local, Opt::Stats, Opt::Hints, Opt::Effects, Opt::Particles];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Opt::Grid => tr!("Snap to the grid", "Encaixar na grade"),
+            Opt::Guides => tr!("Guides: line up with the parts around", "Guias: alinhar com as peças em volta"),
+            Opt::Vertex => tr!("Vertices catch other corners", "Vértices grudam em outros cantos"),
+            Opt::Collide => tr!("Rest against the neighbours", "Encostar nas vizinhas"),
+            Opt::Merge => tr!("Merge vertices left together", "Fundir vértices que ficam juntos"),
+            Opt::Pull => tr!("Pull the height after the base", "Puxar a altura depois da base"),
+            Opt::Surface => tr!("Follow the surface under the mouse", "Seguir a superfície sob o mouse"),
+            Opt::Cut => tr!("Subtract: what is drawn cuts", "Subtrair: o que é desenhado recorta"),
+            Opt::Local => tr!("Axes of the part instead of the world", "Eixos da peça em vez dos do mundo"),
+            Opt::Stats => tr!("Statistics", "Estatísticas"),
+            Opt::Hints => tr!("What the keys do, in the corner", "O que as teclas fazem, no canto"),
+            Opt::Effects => tr!("Animations and effects", "Animações e efeitos"),
+            Opt::Particles => tr!("Dust, snow, rain and leaves in the air", "Poeira, neve, chuva e folhas no ar"),
+        }
+    }
 }
 
 /// Settings window (open tab and shortcut being recorded).
@@ -231,6 +266,41 @@ pub struct App {
     pub light: Option<crate::render::Light>,
 
     pub drag: Drag,
+    /// A gesture that has the mouse and the keyboard, and the last one done.
+    pub modal: Option<crate::modal::Modal>,
+    pub again: Option<crate::modal::Again>,
+    pub bevel_segments: u32,
+    /// Kind of element the mesh editor starts with: the last one used.
+    pub mesh_mode: Elem,
+    pub hover_el: Option<(usize, El)>,
+    /// What the mouse is lined up with this frame, and what caught it.
+    pub guides: Vec<crate::snap::Guide>,
+    pub mark: Option<crate::snap::Mark>,
+    /// The parts around the selection and all of them, to line up with.
+    pub near: Option<Rc<crate::snap::Targets>>,
+    pub near_all: Option<Rc<crate::snap::Targets>>,
+    /// Last place of the mouse over the window.
+    pub mouse: egui::Pos2,
+    pub last_click: Option<(egui::Pos2, f64)>,
+    /// Part and point under the context menu.
+    pub menu_at: Option<(Id, Vec3)>,
+    /// This right-click already did something: no context menu.
+    pub swallow_right: bool,
+    pub want_frame: bool,
+    pub now: f64,
+    /// Keys that ran a command since they were pressed: the camera ignores them.
+    pub eaten: Vec<egui::Key>,
+    /// Presses of Tab, which egui would use to go from button to button.
+    tabs: Vec<egui::Modifiers>,
+    /// The parts being cut, as they will be.
+    pub live: crate::cuts::Live,
+    /// The cut being shown only goes through this part.
+    pub live_only: Option<Id>,
+    /// Triangles of the parts, in the static batch and in the one that moves.
+    pub tris: [usize; 2],
+    nudged: f64,
+    prev_shade: Shade,
+    pub palette: Option<crate::palette::Palette>,
     /// Camera look/pan, kept apart from `drag` so the camera can move while a
     /// block is being drawn or a part dragged.
     pub cam_drag: Drag,
@@ -242,6 +312,12 @@ pub struct App {
     pub hover: Option<Id>,
     /// Last corner of the wall being drawn, its level and the frame it is drawn in.
     pub wall_from: Option<(Vec3, f32, Option<crate::layout::Align>)>,
+    /// The corners before it, in the order they were clicked.
+    pub wall_run: Vec<Vec3>,
+    /// Enter was pressed: the piece being pulled is as tall as it should be.
+    pub draw_ok: bool,
+    /// The height key was used while drawing the base.
+    pub lifted: bool,
     pub cursor_pt: Option<Vec3>,
     /// Frame the drawing follows while the align key is held.
     pub cursor_frame: Option<crate::layout::Align>,
@@ -334,11 +410,37 @@ impl App {
             walk_root: ROOT,
             light: None,
             drag: Drag::None,
+            modal: None,
+            again: None,
+            bevel_segments: 1,
+            mesh_mode: Elem::Face,
+            hover_el: None,
+            guides: Vec::new(),
+            mark: None,
+            near: None,
+            near_all: None,
+            mouse: egui::Pos2::ZERO,
+            last_click: None,
+            menu_at: None,
+            swallow_right: false,
+            want_frame: false,
+            now: 0.0,
+            eaten: Vec::new(),
+            tabs: Vec::new(),
+            live: Default::default(),
+            live_only: None,
+            tris: [0; 2],
+            nudged: f64::NEG_INFINITY,
+            prev_shade: Shade::Normal,
+            palette: None,
             cam_drag: Drag::None,
             speed_scrolled: false,
             speed_scroll_t: f64::NEG_INFINITY,
             hover: None,
             wall_from: None,
+            wall_run: Vec::new(),
+            draw_ok: false,
+            lifted: false,
             cursor_pt: None,
             cursor_frame: None,
             measure: None,
@@ -455,15 +557,11 @@ impl App {
         if !scene.exists(self.edit_root) || !matches!(scene.node(self.edit_root).kind, Kind::Model) {
             self.edit_root = ROOT;
         }
-        if let Some(e) = &mut self.edit {
-            e.elems.clear();
-            if scene.part(e.part).is_none() {
-                self.edit = None;
-            }
-        }
+        self.modal = None;
+        self.check_edit();
         self.drag = Drag::None;
         self.cam_drag = Drag::None;
-        self.wall_from = None;
+        self.end_wall();
         self.renaming = None;
         self.hover = None;
         self.hover_open = None;
@@ -478,16 +576,28 @@ impl App {
             if s.same_as(&self.scene) {
                 continue;
             }
-            self.redo.push(std::mem::replace(&mut self.scene, s));
+            let old = std::mem::replace(&mut self.scene, s);
             self.after_restore();
+            self.select_back(&old);
+            self.redo.push(old);
             break;
         }
     }
 
     fn redo(&mut self) {
         if let Some(s) = self.redo.pop() {
-            self.undo.push(std::mem::replace(&mut self.scene, s));
+            let old = std::mem::replace(&mut self.scene, s);
             self.after_restore();
+            self.select_back(&old);
+            self.undo.push(old);
+        }
+    }
+
+    /// Undoing a deletion or a cut selects what came back.
+    fn select_back(&mut self, old: &Scene) {
+        let back = self.scene.new_since(old);
+        if !back.is_empty() && self.edit.is_none() {
+            self.set_sel(back);
         }
     }
 
@@ -574,11 +684,20 @@ impl App {
     }
 
     fn duplicate(&mut self) {
-        let tops = self.scene.top_level(&self.sel);
-        if tops.is_empty() {
+        if self.sel.is_empty() || self.edit.is_some() {
             return;
         }
         self.push_undo();
+        self.copy_in_place();
+    }
+
+    /// Copies the selection right where it is and selects the copies. Whoever
+    /// calls it keeps the scene from before for the history.
+    pub fn copy_in_place(&mut self) -> bool {
+        let tops = self.scene.top_level(&self.sel);
+        if tops.is_empty() {
+            return false;
+        }
         let mut sel = Vec::new();
         for t in tops {
             let tree = self.scene.to_tree(t);
@@ -588,6 +707,20 @@ impl App {
         }
         self.set_sel(sel);
         self.touch();
+        self.relist(self.now);
+        true
+    }
+
+    /// These parts were somewhere else in `before`: they are shown on their way.
+    pub fn glide_from(&mut self, before: &Scene, ids: &[Id]) {
+        for id in ids.iter().take(400) {
+            if let (Some(a), Some(b)) = (before.part(*id), self.scene.part(*id)) {
+                let (a, b) = (Pose::of(a), Pose::of(b));
+                if a != b {
+                    self.fx.glide(*id, a, false);
+                }
+            }
+        }
     }
 
     fn copy(&mut self, ctx: &egui::Context) {
@@ -657,86 +790,6 @@ impl App {
         Ok(id)
     }
 
-    // ---- doors and windows -------------------------------------------------
-
-    /// The doors and windows cut into a part: (index among its sources, cutting part in world space).
-    pub fn openings(&self, id: Id) -> Vec<(usize, Part)> {
-        let Some(p) = self.scene.part(id) else { return Vec::new() };
-        union_sources(p)
-            .iter()
-            .enumerate()
-            .filter_map(|(i, t)| match &t.kind {
-                Kind::Part(n) if layout::is_opening(n) => Some((i, n.clone())),
-                _ => None,
-            })
-            .collect()
-    }
-
-    /// The selected door or window, if it still exists: (part, source index, cutting part).
-    pub fn selected_opening(&self) -> Option<(Id, usize, Part)> {
-        let (id, idx) = self.open_sel?;
-        self.openings(id).into_iter().find(|(i, _)| *i == idx).map(|(i, p)| (id, i, p))
-    }
-
-    /// Rebuilds a part from world-space sources, in place (the node keeps its id and name).
-    fn set_union_sources(&mut self, id: Id, trees: Vec<Tree>) -> Result<(), &'static str> {
-        let part = match trees.as_slice() {
-            // Nothing left to cut: back to the plain part.
-            [Tree { kind: Kind::Part(p), .. }] if !p.negative => p.clone(),
-            _ => merge_trees(&trees)?,
-        };
-        match self.scene.part_mut(id) {
-            Some(p) => {
-                *p = part;
-                Ok(())
-            }
-            None => Err(tr!("That part no longer exists.", "Essa peça não existe mais.")),
-        }
-    }
-
-    /// Cuts a door or window into a part. Returns the opening's index among the sources.
-    pub fn add_opening(&mut self, target: Id, name: &str, neg: Part) -> Result<usize, &'static str> {
-        let Some(part) = self.scene.part(target).cloned() else {
-            return Err(tr!("That part no longer exists.", "Essa peça não existe mais."));
-        };
-        let mut trees = if part.merged.is_some() { union_sources(&part) } else { vec![Tree::part(&self.scene.node(target).name, part)] };
-        trees.push(Tree::part(name, neg));
-        let idx = trees.len() - 1;
-        self.set_union_sources(target, trees)?;
-        Ok(idx)
-    }
-
-    /// Takes a door or window out of a part, returning its name and cutting part.
-    pub fn take_opening(&mut self, id: Id, idx: usize) -> Option<(String, Part)> {
-        let mut trees = union_sources(self.scene.part(id)?);
-        let Kind::Part(neg) = trees.get(idx)?.kind.clone() else { return None };
-        let name = trees.remove(idx).name;
-        self.set_union_sources(id, trees).ok()?;
-        Some((name, neg))
-    }
-
-    /// Replaces the cutting part of a door or window (after a resize, for example).
-    pub fn change_opening(&mut self, id: Id, idx: usize, neg: Part) {
-        let Some(part) = self.scene.part(id) else { return };
-        let mut trees = union_sources(part);
-        if let Some(t) = trees.get_mut(idx) {
-            t.kind = Kind::Part(neg);
-            if self.set_union_sources(id, trees).is_ok() {
-                self.touch();
-            }
-        }
-    }
-
-    /// Removes the selected door or window, closing the wall again.
-    pub fn remove_selected_opening(&mut self) -> bool {
-        let Some((id, idx, _)) = self.selected_opening() else { return false };
-        self.push_undo();
-        self.take_opening(id, idx);
-        self.open_sel = None;
-        self.touch();
-        true
-    }
-
     fn union(&mut self, now: f64) {
         let tops = self.scene.top_level(&self.sel);
         let before = self.scene.clone();
@@ -785,7 +838,7 @@ impl App {
         let mut cut = Vec::new();
         for id in targets {
             let part = self.scene.part(id).unwrap().clone();
-            let mut trees = if part.merged.is_some() { union_sources(&part) } else { vec![Tree::part(&self.scene.node(id).name, part.clone())] };
+            let mut trees = self.sources_of(id).unwrap_or_default();
             trees.extend(cutters.iter().filter(|(_, c)| boxes_overlap(&part, c)).map(|(name, c)| Tree::part(name, c.clone())));
             // Fails when nothing would be left of the part: that one stays as it was.
             if self.set_union_sources(id, trees).is_ok() {
@@ -802,7 +855,7 @@ impl App {
         let n = cut.len();
         self.sel = cut;
         self.after_restore();
-        self.say(if n == 1 { tr!("Cut 1 part. Double-click it to move or remove the cut.", "1 peça recortada. Dê duplo clique nela para mover ou remover o recorte.").to_string() } else { trf!("Cut {n} parts. Double-click one to move or remove the cut.", "{n} peças recortadas. Dê duplo clique numa delas para mover ou remover o recorte.") }, false, now);
+        self.say(if n == 1 { tr!("Cut 1 part. Drag the hole to move it.", "1 peça recortada. Arraste o buraco para mover.").to_string() } else { trf!("Cut {n} parts. Drag a hole to move it.", "{n} peças recortadas. Arraste um buraco para mover.") }, false, now);
     }
 
     /// Opens a union up: its parts come back as a model that is edited as
@@ -901,32 +954,21 @@ impl App {
         self.after_restore();
     }
 
-    fn negate(&mut self) {
-        let parts = self.selected_parts();
-        if parts.is_empty() {
-            return;
-        }
-        self.push_undo();
-        for id in parts {
-            if let Some(p) = self.scene.part_mut(id) {
-                p.negative = !p.negative;
-            }
-        }
-        self.touch();
-    }
-
     /// Rotates the selection around its center.
     pub fn rotate_sel(&mut self, q: Quat) {
         let parts = self.selected_parts();
         let Some((lo, hi)) = self.scene.bounds(&parts) else { return };
         let c = (lo + hi) * 0.5;
+        let before = self.scene.clone();
         self.push_undo();
-        for id in parts {
-            if let Some(p) = self.scene.part_mut(id) {
+        for id in &parts {
+            if let Some(p) = self.scene.part_mut(*id) {
                 p.pos = c + q * (p.pos - c);
                 p.rot = (q * p.rot).normalize();
             }
         }
+        self.glide_from(&before, &parts);
+        self.again = Some(crate::modal::Again::Turn(q, false));
         self.touch();
     }
 
@@ -938,34 +980,6 @@ impl App {
         if let Some((lo, hi)) = self.scene.bounds(&parts) {
             self.cam.frame(lo, hi);
         }
-    }
-
-    pub fn exit_edit(&mut self) {
-        if let Some(e) = self.edit.take() {
-            if let Some(p) = self.scene.part_mut(e.part) {
-                p.simplify_shape();
-            }
-            self.dirty = true;
-        }
-    }
-
-    fn toggle_edit_mesh(&mut self, now: f64) {
-        if self.edit.is_some() {
-            self.exit_edit();
-            return;
-        }
-        let parts = self.selected_parts();
-        if parts.len() != 1 {
-            self.say(tr!("Select a single part to edit its mesh.", "Selecione uma única peça para editar a malha."), true, now);
-            return;
-        }
-        if self.scene.part(parts[0]).map_or(true, |p| p.merged.is_some()) {
-            self.say(tr!("Separate the union before editing the mesh.", "Separe a união antes de editar a malha."), true, now);
-            return;
-        }
-        self.tool = Tool::Select;
-        self.set_sel(vec![parts[0]]);
-        self.edit = Some(MeshEdit { part: parts[0], mode: Elem::Face, elems: Vec::new() });
     }
 
     fn enter_model(&mut self, id: Id) {
@@ -996,7 +1010,11 @@ impl App {
 
     /// Esc: cancels whatever is in progress, one level at a time.
     pub fn escape(&mut self) {
-        if self.settings.is_some() {
+        if self.modal.is_some() {
+            self.modal_cancel();
+        } else if self.palette.is_some() {
+            self.palette = None;
+        } else if self.settings.is_some() {
             self.settings = None;
         } else if self.ambience.is_some() {
             self.ambience = None;
@@ -1006,10 +1024,13 @@ impl App {
             self.export_dlg = None;
         } else if !matches!(self.drag, Drag::None) {
             self.drop_drag();
+        } else if self.wall_from.is_some() {
+            self.end_wall();
         } else if self.open_sel.is_some() {
             self.open_sel = None;
-        } else if self.wall_from.is_some() {
-            self.wall_from = None;
+        } else if self.edit.as_ref().map_or(false, |e| e.count() > 0) {
+            // First what is picked in the mesh, then the mesh itself.
+            self.mesh_select(Some(false));
         } else if self.edit.is_some() {
             self.exit_edit();
         } else if self.tool != Tool::Select {
@@ -1115,18 +1136,31 @@ impl App {
         if t.is_layout() {
             self.exit_edit();
         }
-        self.lift = None;
-        self.wall_from = None;
+        self.end_wall();
         self.drop_drag();
         self.tool = t;
     }
 
-    /// Abandons whatever the mouse was doing. A door or window being
-    /// carried goes back to where it was instead of being lost.
+    /// Abandons whatever the mouse was doing: what it was moving goes back to
+    /// where it was.
     pub fn drop_drag(&mut self) {
-        if let Drag::Opening { before, .. } = std::mem::replace(&mut self.drag, Drag::None) {
-            self.scene = before;
-            self.dirty = true;
+        match std::mem::replace(&mut self.drag, Drag::None) {
+            Drag::Opening { before, .. } | Drag::OpenSize { before, .. } | Drag::WallEnd { before, pushed: true, .. } => {
+                self.scene = before;
+                self.dirty = true;
+            }
+            d @ (Drag::Free { .. } | Drag::Axis(_)) if d.changed() => {
+                if let Some(s) = self.undo.pop() {
+                    let now = std::mem::replace(&mut self.scene, s);
+                    let scene = &self.scene;
+                    self.sel.retain(|s| scene.exists(*s));
+                    let ids = self.selected_parts();
+                    self.fx.let_go();
+                    self.glide_from(&now, &ids);
+                    self.dirty = true;
+                }
+            }
+            _ => {}
         }
     }
 
@@ -1375,13 +1409,14 @@ impl App {
             Act::Paste => self.paste(),
             Act::Duplicate => self.duplicate(),
             Act::Delete => self.delete(),
+            Act::SelectAll if self.edit.is_some() => self.mesh_select(Some(true)),
             Act::SelectAll => self.select_all(),
             Act::GroupModel => self.group(Kind::Model, tr!("Model", "Modelo")),
             Act::GroupFolder => self.group(Kind::Folder, tr!("Folder", "Pasta")),
             Act::Ungroup => self.ungroup(),
             Act::Union => self.union(now),
             Act::Subtract => self.subtract(now),
-            Act::Negate => self.negate(),
+            Act::Negate => self.negate(now),
             Act::Separate => self.separate(now),
             Act::Focus => self.focus(),
             Act::EditMesh => self.toggle_edit_mesh(now),
@@ -1425,6 +1460,9 @@ impl App {
                 }
             }
             Act::Shade(s) => {
+                if self.shade != Shade::XRay {
+                    self.prev_shade = self.shade;
+                }
                 self.shade = s;
                 self.cfg.shade = s.id().into();
                 self.cfg.save();
@@ -1444,7 +1482,188 @@ impl App {
                 }
             }
             Act::Library => self.library = !self.library,
+            Act::Do(c) => self.do_cmd(c, ctx, now),
+            Act::Flip(o) => {
+                let on = self.opt_mut(o);
+                *on = !*on;
+                let on = *on;
+                self.fx.on = self.cfg.effects;
+                self.cfg.save();
+                self.say(format!("{} · {}", o.name(), if on { tr!("on", "ligado") } else { tr!("off", "desligado") }), false, now);
+                self.sound(crate::audio::Sfx::Swap, if on { 1.1 } else { 0.9 });
+            }
         }
+    }
+
+    pub fn opt_mut(&mut self, o: Opt) -> &mut bool {
+        let c = &mut self.cfg;
+        match o {
+            Opt::Grid => &mut c.move_snap_on,
+            Opt::Guides => &mut c.guides,
+            Opt::Vertex => &mut c.snap_vertex,
+            Opt::Collide => &mut c.collide,
+            Opt::Merge => &mut c.auto_merge,
+            Opt::Pull => &mut c.pull_height,
+            Opt::Surface => &mut c.follow_surface,
+            Opt::Cut => &mut c.cut_mode,
+            Opt::Local => &mut c.axis_local,
+            Opt::Stats => &mut c.show_stats,
+            Opt::Hints => &mut c.show_hints,
+            Opt::Effects => &mut c.effects,
+            Opt::Particles => &mut c.particles,
+        }
+    }
+
+    /// The commands that only exist as commands.
+    fn do_cmd(&mut self, c: Cmd, ctx: &egui::Context, now: f64) {
+        use crate::audio::Sfx;
+        use crate::wheel::Menu;
+        let screen = ctx.screen_rect();
+        let at = if screen.contains(self.mouse) { self.mouse } else { screen.center() };
+        match c {
+            Cmd::Do(op) | Cmd::InMesh(op) => {
+                self.begin(op, now);
+            }
+            Cmd::CopyMove => self.duplicate_move(now),
+            Cmd::Repeat => self.repeat_last(now),
+            Cmd::Mesh(op) => self.mesh_op(op, now),
+            Cmd::SelectNone if self.edit.is_some() => self.mesh_select(Some(false)),
+            Cmd::SelectNone => self.set_sel(Vec::new()),
+            Cmd::Invert if self.edit.is_some() => self.mesh_select(None),
+            Cmd::Invert => {
+                let old = std::mem::take(&mut self.sel);
+                self.select_all();
+                self.sel.retain(|s| !old.contains(s));
+            }
+            Cmd::Hide => {
+                let ids = self.selected_parts();
+                if ids.is_empty() {
+                    return;
+                }
+                self.exit_edit();
+                self.push_undo();
+                let gone = ids.iter().filter_map(|id| self.scene.part(*id).cloned()).collect();
+                for id in self.sel.clone() {
+                    self.scene.node_mut(id).visible = false;
+                }
+                self.fx.removed(gone, now);
+                self.set_sel(Vec::new());
+                self.touch();
+                self.sound(Sfx::Deselect, 1.0);
+            }
+            Cmd::HideRest => {
+                let keep: HashSet<Id> = self.selected_parts().into_iter().collect();
+                if keep.is_empty() {
+                    return;
+                }
+                let gone: Vec<Id> = self.flat.iter().filter(|f| !keep.contains(&f.id)).map(|f| f.id).collect();
+                self.push_undo();
+                let ghosts = gone.iter().filter_map(|id| self.scene.part(*id).cloned()).collect();
+                for id in gone {
+                    self.scene.node_mut(id).visible = false;
+                }
+                self.fx.removed(ghosts, now);
+                self.touch();
+                self.sound(Sfx::Deselect, 1.0);
+            }
+            Cmd::ShowAll => {
+                let before: HashSet<Id> = self.flat.iter().map(|f| f.id).collect();
+                let hidden = self.scene.hidden();
+                if hidden.is_empty() {
+                    self.say(tr!("Nothing is hidden.", "Nada está escondido."), false, now);
+                    return;
+                }
+                self.push_undo();
+                for id in hidden {
+                    self.scene.node_mut(id).visible = true;
+                }
+                self.touch();
+                self.relist(now);
+                let came: Vec<(Id, Part)> = self.flat.iter().filter(|f| !before.contains(&f.id)).filter_map(|f| self.scene.part(f.id).map(|p| (f.id, p.clone()))).collect();
+                self.fx.popped(&came, now);
+                self.sound(Sfx::Select, 1.0);
+            }
+            Cmd::Nudge(axis, plus) => self.nudge(axis, plus, now),
+            Cmd::GridUp | Cmd::GridDown => {
+                const STEPS: [f32; 9] = [0.05, 0.1, 0.25, 0.5, 1.0, 2.0, 4.0, 8.0, 16.0];
+                let s = self.cfg.move_snap;
+                let new = if c == Cmd::GridUp { STEPS.iter().find(|x| **x > s + 1e-3) } else { STEPS.iter().rev().find(|x| **x < s - 1e-3) };
+                if let Some(n) = new {
+                    self.cfg.move_snap = *n;
+                }
+                self.cfg.save();
+                self.say(trf!("Grid: {} studs", "Grade: {} studs", self.cfg.move_snap), false, now);
+                self.sound(Sfx::Step, 1.0);
+            }
+            Cmd::XRay => self.acts.push(Act::Shade(if self.shade == Shade::XRay { self.prev_shade } else { Shade::XRay })),
+            Cmd::FullScreen => {
+                let on = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!on));
+            }
+            Cmd::Search => self.palette = if self.palette.is_some() { None } else { Some(Default::default()) },
+            Cmd::ToolWheel => self.open_wheel(Menu::Tools, at, None, screen, now),
+            Cmd::AddMenu => self.open_wheel(Menu::Build, at, None, screen, now),
+            Cmd::SnapMenu => self.open_wheel(Menu::Snap, at, None, screen, now),
+            Cmd::MergeMenu => self.open_wheel(Menu::MeshMerge, at, None, screen, now),
+            Cmd::DeleteMenu => self.open_wheel(Menu::MeshDelete, at, None, screen, now),
+            _ => {}
+        }
+    }
+
+    /// One step with the arrow keys, as seen on the screen.
+    fn nudge(&mut self, axis: u8, plus: bool, now: f64) {
+        let step = if self.cfg.move_snap_on { self.cfg.move_snap } else { 0.1 };
+        let along = |d: Vec3, flat: bool| {
+            let mut a = d.abs();
+            if flat {
+                a.y = 0.0;
+            }
+            let i = (0..3).max_by(|x, y| a[*x].total_cmp(&a[*y])).unwrap();
+            let mut out = Vec3::ZERO;
+            out[i] = d[i].signum();
+            out
+        };
+        let ortho = self.cam.is_ortho();
+        let d = match axis {
+            0 => along(self.cam.right(), !ortho),
+            1 => Vec3::Y,
+            _ if ortho => -along(self.cam.up(), false),
+            _ => {
+                // Looking straight down there is no "away" but the top of the screen.
+                let f = self.cam.forward();
+                -along(if f.x.abs().max(f.z.abs()) > 0.05 { f } else { self.cam.up() }, true)
+            }
+        } * if plus { step } else { -step };
+        let before = self.scene.clone();
+        if let Some(e) = &self.edit {
+            for i in &e.items {
+                let Some(p) = self.scene.part_mut(i.part) else { continue };
+                let mut m = p.to_mesh();
+                for v in i.touched(&m, e.mode) {
+                    m.v[v as usize] += d;
+                }
+                p.set_mesh(&m);
+            }
+        } else {
+            let ids = self.selected_parts();
+            for id in &ids {
+                if let Some(p) = self.scene.part_mut(*id) {
+                    p.pos += d;
+                }
+            }
+            self.glide_from(&before, &ids);
+        }
+        if self.scene.same_as(&before) {
+            return;
+        }
+        // Holding the key is a single step in the history.
+        if now - self.nudged > 0.6 {
+            self.undo.push(before);
+        }
+        self.nudged = now;
+        self.redo.clear();
+        self.touch();
+        self.sound(crate::audio::Sfx::Snap, 1.0);
     }
 
     /// Runs a command coming from a shortcut or a menu item.
@@ -1466,8 +1685,12 @@ impl App {
                 None => return,
             },
             Cmd::Confirm => {
+                if matches!(self.drag, Drag::Pull { .. }) {
+                    self.draw_ok = true;
+                    return;
+                }
                 if self.wall_from.is_some() {
-                    self.wall_from = None;
+                    self.end_wall();
                     return;
                 }
                 match self.sel.as_slice() {
@@ -1487,13 +1710,12 @@ impl App {
             Cmd::Negate => Act::Negate,
             Cmd::Separate => Act::Separate,
             Cmd::EditMesh => Act::EditMesh,
-            Cmd::RotateY => {
-                if self.tool == Tool::Stamp {
-                    self.stamp_yaw = (self.stamp_yaw + 1) % 4;
-                    return;
-                }
-                Act::RotateY
+            Cmd::RotateY | Cmd::Do(crate::modal::Op::Rotate) if self.tool == Tool::Stamp => {
+                self.stamp_yaw = (self.stamp_yaw + 1) % 4;
+                self.sound(crate::audio::Sfx::Turn, 1.0);
+                return;
             }
+            Cmd::RotateY => Act::RotateY,
             Cmd::Tilt => Act::Tilt,
             Cmd::SavePreset => Act::SavePreset,
             Cmd::ToolSelect => Act::Tool(Tool::Select),
@@ -1508,6 +1730,18 @@ impl App {
             Cmd::ToolRamp => Act::Tool(Tool::Ramp),
             Cmd::ToolDoor => Act::Tool(Tool::Door),
             Cmd::ToolWindow => Act::Tool(Tool::Window),
+            Cmd::ToolHole => Act::Tool(Tool::Hole),
+            Cmd::Surface => Act::Flip(Opt::Surface),
+            Cmd::AxisSpace => Act::Flip(Opt::Local),
+            Cmd::SnapToggle => Act::Flip(Opt::Grid),
+            Cmd::CutMode => Act::Flip(Opt::Cut),
+            Cmd::View3D => Act::View(View::Persp),
+            Cmd::ViewTop => Act::View(View::Top),
+            Cmd::MeshMode(m) => {
+                self.set_mesh_mode(m);
+                self.sound(crate::audio::Sfx::Tool, 1.0);
+                return;
+            }
             Cmd::Focus => Act::Focus,
             Cmd::ToggleView => Act::View(if self.cam.view == View::Top { View::Persp } else { View::Top }),
             Cmd::ViewFront => Act::View(View::Front),
@@ -1541,37 +1775,76 @@ impl App {
             Cmd::Help => Act::Help,
             // Camera keys act while held down (see camera_input).
             Cmd::CamForward | Cmd::CamBack | Cmd::CamLeft | Cmd::CamRight | Cmd::CamUp | Cmd::CamDown | Cmd::Align => return,
+            other => Act::Do(other),
         };
         self.acts.push(act);
     }
 
     fn shortcuts(&mut self, ctx: &egui::Context) {
+        let tabs = std::mem::take(&mut self.tabs);
+        ctx.input(|i| self.eaten.retain(|k| i.key_down(*k)));
         // Typing in a field or recording a new shortcut: nothing fires.
         let busy = ctx.wants_keyboard_input() || self.settings.as_ref().map_or(false, |s| s.capture.is_some());
-        // The keys that open a wheel, and every key while one is open, are its own.
-        if self.wheel_keys(ctx, busy) || busy {
+        // A gesture has the keyboard until it is over.
+        if self.modal.is_some() {
+            if !busy {
+                self.modal_keys(ctx);
+            }
             return;
         }
+        // The keys that open a wheel, and every key while one is open, are its own.
+        if self.wheel_keys(ctx, busy) || busy || self.palette.is_some() {
+            return;
+        }
+        let mesh = self.edit.is_some();
         let mut cmds = Vec::new();
         let mut acts = Vec::new();
+        let mut back = false;
         ctx.input(|i| {
+            let tabs = tabs.iter().map(|m| (egui::Key::Tab, *m, false));
+            let keys = i.events.iter().filter_map(|e| match e {
+                egui::Event::Key { key, pressed: true, modifiers, repeat, .. } => Some((*key, *modifiers, *repeat)),
+                _ => None,
+            });
+            for (key, mods, repeat) in keys.chain(tabs) {
+                if self.keys.flies(key) && !mods.command && !mods.alt {
+                    // Already flying: these keys are the camera's.
+                    let others = i.keys_down.iter().any(|k| *k != key && self.keys.flies(*k) && !self.eaten.contains(k));
+                    if others || i.pointer.secondary_down() {
+                        continue;
+                    }
+                }
+                if key == egui::Key::Backspace && self.wall_from.is_some() {
+                    back = true;
+                    continue;
+                }
+                let Some(c) = self.keys.find(Combo::from_event(key, mods), mesh) else { continue };
+                if !self.eaten.contains(&key) {
+                    self.eaten.push(key);
+                }
+                // Only these make sense over and over while the key is down.
+                if repeat && !matches!(c, Cmd::Undo | Cmd::Redo | Cmd::Nudge(..) | Cmd::GridUp | Cmd::GridDown) {
+                    continue;
+                }
+                // A tap of this one is only known when the key goes up.
+                if c != Cmd::Wireframe || mods.any() {
+                    cmds.push(c);
+                }
+            }
             for e in &i.events {
                 match e {
-                    egui::Event::Key { key, pressed: true, modifiers, .. } => {
-                        if let Some(c) = self.keys.find(Combo::from_event(*key, *modifiers)) {
-                            // A tap of this one is only known when the key goes up.
-                            if c != Cmd::Wireframe || modifiers.any() {
-                                cmds.push(c);
-                            }
-                        }
-                    }
-                    egui::Event::Copy => acts.push(Act::Copy),
+                    egui::Event::Copy if !mesh => acts.push(Act::Copy),
+                    // Ctrl+X in a mesh takes elements out and closes the gap, as in Blender.
+                    egui::Event::Cut if mesh => acts.push(Act::Do(Cmd::Mesh(crate::editmesh::MeshOp::Dissolve))),
                     egui::Event::Cut => acts.push(Act::Cut),
-                    egui::Event::Paste(_) => acts.push(Act::Paste),
+                    egui::Event::Paste(_) if !mesh => acts.push(Act::Paste),
                     _ => {}
                 }
             }
         });
+        if back {
+            self.wall_back();
+        }
         for c in cmds {
             self.run_cmd(c);
         }
@@ -1591,6 +1864,36 @@ impl App {
         }
     }
 
+    /// The scene and the selection as text, for the test scripts.
+    fn print_scene(&self) {
+        let r = |v: Vec3| v.to_array().map(|x| (x * 100.0).round() / 100.0 + 0.0);
+        println!("-- tool {:?} · {} undo · toast {:?} · measure {:?}", self.tool, self.undo.len(), self.toast.as_ref().map(|t| &t.0), self.measure);
+        if let Some(e) = &self.edit {
+            for i in &e.items {
+                println!("   mesh {} {:?}: {} verts {} edges {} faces picked", i.part, e.mode, i.verts.len(), i.edges.len(), i.faces.len());
+            }
+        }
+        for f in &self.flat {
+            let Some(p) = self.scene.part(f.id) else { continue };
+            let m = p.to_mesh();
+            let cuts = self.openings(f.id).len();
+            println!(
+                "{} {} {} at {:?} size {:?} rot {:?} · {}v {}f{}{}{}",
+                if f.selected { "*" } else { " " },
+                f.id,
+                self.scene.node(f.id).name,
+                r(p.pos),
+                r(p.size),
+                r(Vec3::from(p.rot.to_euler(glam::EulerRot::YXZ)).map(f32::to_degrees)),
+                m.v.len(),
+                m.f.len(),
+                if p.negative { " negative" } else { "" },
+                if p.merged.is_some() { " union" } else { "" },
+                if cuts > 0 { format!(" {cuts} cuts") } else { String::new() },
+            );
+        }
+    }
+
     /// Test script (GREYBOX_SCRIPT): screenshots and shutdown.
     fn script_hook(&mut self, ctx: &egui::Context) {
         let Some(script) = &mut self.script else { return };
@@ -1604,6 +1907,10 @@ impl App {
             self.cam.view = View::Top;
             self.cam.center = Vec3::new(x, 0.0, z);
             self.cam.ortho_h = h.max(2.0);
+        }
+        if std::mem::take(&mut script.list) {
+            self.print_scene();
+            return ctx.request_repaint();
         }
         if std::mem::take(&mut script.want_shot) {
             ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(Default::default()));
@@ -1649,6 +1956,7 @@ impl eframe::App for App {
         egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| self.viewport(ui));
         self.shell(ctx);
         self.windows(ctx);
+        self.palette_ui(ctx);
         self.ambience_window(ctx);
         self.wheel_ui(ctx);
 
@@ -1663,14 +1971,29 @@ impl eframe::App for App {
             self.prop_session = false;
         }
         let mouse_down = ctx.input(|i| i.pointer.any_down());
-        self.feedback(now, mouse_down);
+        self.feedback(mouse_down);
         self.update_title(ctx);
         self.script_hook(ctx);
     }
 
-    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw: &mut egui::RawInput) {
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
         if let Some(s) = &mut self.script {
-            s.feed(raw);
+            let rect = ctx.screen_rect();
+            let v = crate::viewport::Vp { rect, aspect: rect.aspect_ratio(), m: self.cam.view_proj(rect.aspect_ratio()) };
+            s.feed(raw, |p| v.project(p));
+        }
+        // Tab is a command here, except while filling in a field.
+        if !ctx.wants_keyboard_input() && self.settings.is_none() {
+            let tabs = &mut self.tabs;
+            raw.events.retain(|e| match e {
+                egui::Event::Key { key: egui::Key::Tab, pressed, modifiers, repeat, .. } => {
+                    if *pressed && !*repeat {
+                        tabs.push(*modifiers);
+                    }
+                    false
+                }
+                _ => true,
+            });
         }
     }
 
@@ -1730,6 +2053,11 @@ pub fn merge_trees(trees: &[Tree]) -> Result<Part, &'static str> {
         shape: Shape::Mesh(Rc::new(mesh)),
         negative: false,
         merged: Some(Rc::new(Merged { sources, size0: size })),
+        // Openings do not change where a wall starts and ends.
+        wall: match parts.iter().filter(|p| !p.negative).collect::<Vec<_>>()[..] {
+            [p] if (p.size - size).abs().max_element() < 1e-3 => p.wall,
+            _ => None,
+        },
     })
 }
 

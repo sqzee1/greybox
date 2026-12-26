@@ -255,7 +255,8 @@ pub fn part_polys(part: &Part) -> Vec<Poly> {
     let w: Vec<DVec3> = part.world_verts().iter().map(|v| v.as_dvec3()).collect();
     let mut out = Vec::new();
     for f in &m.faces {
-        if f.len() == 4 || f.len() == 3 {
+        let at = |i: u32| m.verts[i as usize] * part.size;
+        if f.len() == 3 || (f.len() == 4 && crate::mesh::is_convex(f, at)) {
             // Edited quads may not be planar: in that case they become two triangles.
             let pts: Vec<DVec3> = f.iter().map(|i| w[*i as usize]).collect();
             if let Some(p) = Poly::new(pts.clone()) {
@@ -266,9 +267,7 @@ pub fn part_polys(part: &Part) -> Vec<Poly> {
                 }
             }
         }
-        for i in 1..f.len().saturating_sub(1) {
-            out.extend(Poly::new(vec![w[f[0] as usize], w[f[i] as usize], w[f[i + 1] as usize]]));
-        }
+        crate::mesh::split_face(f, at, |a, b, c| out.extend(Poly::new(vec![w[a as usize], w[b as usize], w[c as usize]])));
     }
     out
 }

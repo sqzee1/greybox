@@ -6,7 +6,7 @@
 use crate::presets::Preset;
 use crate::scene::Part;
 use crate::theme::mix;
-use crate::weather::Weather;
+use crate::weather::{Fall, Weather};
 use eframe::egui::{self, pos2, vec2, Color32, Mesh, Pos2, Rect};
 use glam::Vec3;
 use std::f32::consts::{PI, TAU};
@@ -113,14 +113,15 @@ impl Sheet<'_> {
     }
 }
 
-/// Card of a weather: its sky, the sun or the moon, mountains and pines.
+/// Card of a weather: its sky, the sun or the moon, mountains and pines, as in
+/// Pentagon Builder, and what falls.
 pub fn weather(p: &egui::Painter, r: Rect, w: &Weather) {
     let mut m = Mesh::default();
     let mut s = Sheet { m: &mut m, r };
     let sky = s.sub(0.0, 0.0, 1.0, 0.72);
     s.facets(sky, 7, 4, w.id.len() as i32 * 97, 0.05, |_, v| mix(w.sky_top, w.sky_horizon, v.powf(1.3)));
     match w.id {
-        "night" => {
+        "night" | "nebula" => {
             for k in 0..9 {
                 let at = s.at(h(k, 1, 5), h(k, 2, 5) * 0.45);
                 s.star(at, r.width() * (0.012 + 0.012 * h(k, 3, 5)), Color32::from_white_alpha(217));
@@ -129,7 +130,8 @@ pub fn weather(p: &egui::Painter, r: Rect, w: &Weather) {
             s.disc(moon, r.width() * 0.11, c(0xe9e2ff), 9);
             s.disc(moon + vec2(0.05, -0.025) * r.width(), r.width() * 0.095, mix(w.sky_top, w.sky_horizon, 0.2), 9);
         }
-        "dusk" => {
+        "rain" | "fog" => {}
+        "dusk" | "dawn" => {
             let at = s.at(0.5, 0.66);
             s.disc(at, r.width() * 0.2, mix(c(0xffb070), w.sun, 0.3), 10);
         }
@@ -147,6 +149,24 @@ pub fn weather(p: &egui::Painter, r: Rect, w: &Weather) {
     for k in 0..4 {
         let at = s.at(0.08 + 0.25 * k as f32 + 0.08 * h(k, 9, 3), 0.92);
         s.pine(at, r.height() * (0.22 + 0.08 * h(k, 8, 3)), lit(w.ground, -0.25));
+    }
+    for k in 0..26 {
+        let (x, y, z) = (h(k, 1, 61), h(k, 2, 61), h(k, 3, 61));
+        let at = s.at(x, y * 0.9);
+        match w.fall {
+            Fall::Dust => break,
+            Fall::Snow => s.disc(at, r.width() * (0.006 + 0.008 * z), Color32::from_white_alpha(230), 6),
+            Fall::Rain => {
+                let d = vec2(-0.012, 0.075) * r.width();
+                s.tri(at, at + d, at + vec2(0.008, 0.0) * r.width(), w.dust.gamma_multiply(0.7));
+            }
+            Fall::Leaves | Fall::Petals if k < 9 => {
+                let (t, a) = (r.width() * if w.fall == Fall::Leaves { 0.035 } else { 0.024 }, z * TAU);
+                let color = lit(w.dust, [0.0, 0.25, -0.2][k as usize % 3]);
+                s.tri(at + egui::Vec2::angled(a) * t, at + egui::Vec2::angled(a + 2.4) * t * 0.6, at + egui::Vec2::angled(a + 3.9) * t * 0.6, color);
+            }
+            _ => {}
+        }
     }
     p.add(egui::Shape::mesh(m));
 }
@@ -228,7 +248,7 @@ impl Thumb {
         let mut faces: Vec<(f32, Vec<Pos2>, [u8; 3])> = Vec::new();
         for p in &parts {
             let wv = p.world_verts();
-            for f in &p.shape.mesh().faces {
+            for f in &p.shape.mesh().convex_faces(p.size) {
                 if f.len() < 3 {
                     continue;
                 }

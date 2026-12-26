@@ -4,12 +4,17 @@
 // Declared first so `tr!` / `trf!` are in textual scope for every module below.
 #[macro_use]
 mod i18n;
+mod ambience;
 mod app;
+mod art;
+mod audio;
 mod camera;
 mod config;
 mod csg;
 mod devscript;
 mod export;
+mod feel;
+mod fx;
 mod icons;
 mod keys;
 mod layout;
@@ -18,8 +23,11 @@ mod panels;
 mod presets;
 mod render;
 mod scene;
+mod shell;
 mod theme;
 mod viewport;
+mod weather;
+mod wheel;
 
 use eframe::egui;
 

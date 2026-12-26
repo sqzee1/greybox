@@ -75,6 +75,7 @@ macro_rules! theme {
 pub const THEMES: &[Theme] = &[
     //     name          dark   panel     window    field     widget    hover     border    text      dim       accent    on acc.   sky top   sky base  grid
     theme!("Graphite", true, 0x1e1f22, 0x25262a, 0x151618, 0x2f3136, 0x3a3d44, 0x34363b, 0xdfe1e5, 0x8b8f98, 0x4c9aff, 0xffffff, 0x2a2d33, 0x1a1b1e, 0x9aa3b2),
+    theme!("Pentagon", true, 0x2b2d31, 0x313338, 0x232428, 0x383a40, 0x45484f, 0x3f4147, 0xdbdee1, 0x949ba4, 0x5aa9e6, 0x10202c, 0x3a3d45, 0x1e1f22, 0xa4aab6),
     theme!("Midnight", true, 0x12151f, 0x181c29, 0x0c0e16, 0x222839, 0x2d3550, 0x262c3f, 0xd7dcec, 0x7d87a6, 0x7aa2f7, 0x0c0e16, 0x1a2036, 0x0d1019, 0x8291c4),
     theme!("Carbon", true, 0x0a0a0a, 0x121212, 0x000000, 0x1c1c1c, 0x2a2a2a, 0x242424, 0xe6e6e6, 0x808080, 0x2dd4a7, 0x04130f, 0x161616, 0x050505, 0x8a8a8a),
     theme!("Studio", true, 0x2e2e2e, 0x353535, 0x252525, 0x3f3f3f, 0x4b4b4b, 0x222222, 0xdcdcdc, 0x9a9a9a, 0x35a5ff, 0xffffff, 0x3b4a5c, 0x23272e, 0xa9b4c4),
@@ -100,11 +101,6 @@ pub fn index_of(name: &str) -> usize {
 }
 
 impl Theme {
-    /// Color behind the panels: they sit on it as rounded islands.
-    pub fn backdrop(&self) -> Color32 {
-        mix(self.panel, Color32::BLACK, if self.dark { 0.34 } else { 0.075 })
-    }
-
     /// Raised surface inside a panel: tiles, cards, inactive buttons.
     pub fn card(&self) -> Color32 {
         self.widget

@@ -1,7 +1,9 @@
 //! OpenGL renderer: batched parts with a procedural prototype grid texture,
 //! soft sun shadows, ambient occlusion, the ground grid and thick lines for
-//! outlines and the wireframe.
+//! outlines and the wireframe, plus the sky, fog and light of the weather and
+//! the shading modes.
 
+use crate::weather::{Look, Shade};
 use eframe::glow::{self, HasContext};
 use glam::{Mat4, Vec3};
 
@@ -21,6 +23,16 @@ pub struct Seg {
     pub a: [f32; 3],
     pub b: [f32; 3],
     pub width: f32,
+    pub color: [u8; 4],
+}
+
+/// Corner of an unlit triangle: effects and dust. `uv` runs from -1 to 1
+/// across a soft round dot; at zero the triangle is solid.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct FxVtx {
+    pub pos: [f32; 3],
+    pub uv: [f32; 2],
     pub color: [u8; 4],
 }
 
@@ -95,8 +107,15 @@ pub struct FrameParams {
     /// Pixels a stud covers on screen: at one stud from the camera in
     /// perspective, anywhere in the orthographic views.
     pub px_per_stud: f32,
-    /// Color far parts fade to, and how much (0 = no fade).
+    /// Color far parts fade to with the weather off, and how much (0 = no fade).
     pub fog: [f32; 4],
+    pub shade: Shade,
+    /// Sky, light and air.
+    pub look: Look,
+    /// Where the fog of the weather starts and where it closes.
+    pub fog_range: (f32, f32),
+    /// Colored corners while the points of a part are being edited: color, strength.
+    pub edge_glow: [f32; 4],
 }
 
 struct GpuMesh {
@@ -136,7 +155,12 @@ struct Gl {
     depth_prog: glow::Program,
     ground_prog: glow::Program,
     ao_prog: glow::Program,
-    meshes: [GpuMesh; 4],
+    sky_prog: glow::Program,
+    ink_prog: glow::Program,
+    vignette_prog: glow::Program,
+    fx_prog: glow::Program,
+    meshes: [GpuMesh; BATCHES],
+    fx: GpuLines,
     grid_vao: glow::VertexArray,
     /// Outlines and gizmos (rebuilt every frame), then the wireframe of the
     /// static and of the selected parts.
@@ -149,6 +173,11 @@ struct Gl {
     /// The shadow map no longer matches the parts.
     shadow_stale: bool,
     shadow_light: Option<Light>,
+    /// What the scene depth was drawn for (camera, ground included), and
+    /// whether the occlusion was worked out from it: with nothing moving,
+    /// neither is drawn again.
+    scene_key: Option<(Mat4, bool)>,
+    ao_ready: bool,
     /// Offscreen targets work on this driver.
     soft_ok: bool,
 }
@@ -158,6 +187,9 @@ pub const STATIC_OPAQUE: usize = 0;
 pub const STATIC_ALPHA: usize = 1;
 pub const DYN_OPAQUE: usize = 2;
 pub const DYN_ALPHA: usize = 3;
+/// The piece about to be placed: flat color, also seen faintly behind others.
+pub const PREVIEW: usize = 4;
+pub const BATCHES: usize = 5;
 
 const LINES: usize = 0;
 const WIRE_STATIC: usize = 1;
@@ -166,7 +198,8 @@ const WIRE_DYN: usize = 2;
 #[derive(Default)]
 pub struct Renderer {
     gl: Option<Gl>,
-    pub pending: [Option<MeshBuf>; 4],
+    pub pending: [Option<MeshBuf>; BATCHES],
+    pub pending_fx: Option<Vec<FxVtx>>,
     pub pending_lines: Option<Vec<Seg>>,
     /// Wireframe of the static and of the selected parts.
     pub pending_wire: [Option<Vec<Seg>>; 2],
@@ -300,11 +333,37 @@ void main() {
 }
 "#;
 
+/// Fog, saturation and contrast of the weather, shared by all that is far away.
+const AIR: &str = r#"
+// rgb: fog color, a: how much of it there is
+uniform vec4 u_air;
+// Where the fog starts and where it closes
+uniform vec2 u_range;
+// Saturation and contrast
+uniform vec2 u_grade;
+
+float haze(float dist) {
+    return u_air.a * pow(smoothstep(u_range.x, u_range.y, dist), 1.6);
+}
+
+vec3 grade(vec3 c) {
+    c = mix(vec3(dot(c, vec3(0.299, 0.587, 0.114))), c, u_grade.x);
+    return clamp((c - 0.5) * u_grade.y + 0.5, 0.0, 1.0);
+}
+"#;
+
 const MESH_FS: &str = r#"
 uniform float u_gridk;
 uniform vec3 u_depth;
 uniform vec3 u_sun;
 uniform vec4 u_fog;
+// Light from all around, from the sun and from the side opposite to it
+uniform vec3 u_ambient;
+uniform vec3 u_sun_color;
+uniform vec3 u_fill;
+// 0: lit, 1: cel shading, 2: colors only
+uniform int u_mode;
+uniform float u_alpha;
 in vec3 v_wpos;
 in vec3 v_grid;
 in vec4 v_color;
@@ -338,7 +397,15 @@ void main() {
     float sun = ndl > 0.0 ? ndl * mix(1.0, sun_light(v_wpos + n * 0.03), solid) : 0.0;
     float sky = mix(1.0, sky_light(), solid);
     float amb = 0.60 + 0.10 * n.y + 0.05 * abs(n.x);
-    vec3 light = vec3(0.95, 0.98, 1.04) * amb * sky + vec3(1.05, 1.0, 0.92) * 0.36 * sun * mix(1.0, sky, 0.5);
+    float back = max(dot(n, normalize(vec3(-u_sun.x, 0.25, -u_sun.z))), 0.0);
+    vec3 light = (u_ambient * amb + u_fill * back) * sky + u_sun_color * sun * mix(1.0, sky, 0.5);
+    if (u_mode == 1) {
+        // Four flat bands of light, keeping its color.
+        float l = max(dot(light, vec3(0.299, 0.587, 0.114)), 1e-3);
+        light *= (floor(min(l, 1.1) / 1.1 * 3.99) + 0.75) / 4.0 * 1.12 / l;
+    } else if (u_mode == 2) {
+        light = vec3(1.0);
+    }
     vec2 cell = floor(uv * 0.25);
     float chk = mod(cell.x + cell.y, 2.0);
     vec3 col = v_color.rgb * light * (1.0 + (chk - 0.5) * 0.045 * u_gridk);
@@ -354,8 +421,10 @@ void main() {
     col = mix(col, ink, max(minor * 0.38, major * 0.85) * u_gridk);
 
     // Far parts fade a little into the sky.
-    col = mix(col, u_fog.rgb, u_fog.a * smoothstep(140.0, 1500.0, distance(u_eye, v_wpos)));
-    o_color = vec4(col, v_color.a);
+    float far = distance(u_eye, v_wpos);
+    col = mix(col, u_fog.rgb, u_fog.a * smoothstep(140.0, 1500.0, far));
+    col = mix(grade(col), u_air.rgb, haze(far));
+    o_color = vec4(col, v_color.a * u_alpha);
 }
 "#;
 
@@ -404,12 +473,14 @@ void main() {
     if (ax.y > 0.0) { col = mix(col, vec3(0.90, 0.30, 0.32), ax.y); a = max(a, ax.y * 0.75); }
     if (ax.x > 0.0) { col = mix(col, vec3(0.30, 0.52, 0.95), ax.x); a = max(a, ax.x * 0.75); }
     a *= 1.0 - smoothstep(0.25, 1.0, length(v_local));
+    float clear = 1.0 - haze(distance(u_eye, v_w));
+    a *= clear;
 
     // The ground has no surface of its own: it only shows the shadows the
     // parts cast on it and the shade where they touch it.
     float dark = 0.0;
     if (dot(u_up, u_up) > 0.5) {
-        dark = 1.0 - (1.0 - 0.40 * (1.0 - sun_light(v_w + u_up * 0.03))) * sky_light();
+        dark = (1.0 - (1.0 - 0.40 * (1.0 - sun_light(v_w + u_up * 0.03))) * sky_light()) * clear;
     }
     float cover = 1.0 - (1.0 - a) * (1.0 - dark);
     o_color = vec4(col * a / max(cover, 1e-4), cover);
@@ -464,6 +535,92 @@ const LINE_FS: &str = r#"
 in vec4 v_color;
 out vec4 o_color;
 void main() { o_color = v_color; }
+"#;
+
+/// The sky, one ray per pixel: a color above, one below and a short passage
+/// at the horizon.
+const SKY_FS: &str = r#"
+uniform mat4 u_inv_vp;
+uniform vec3 u_eye;
+uniform vec3 u_sky[4];
+uniform vec3 u_sun;
+uniform vec3 u_sun_color;
+uniform float u_amount;
+in vec2 v_uv;
+out vec4 o_color;
+void main() {
+    vec4 w = u_inv_vp * vec4(v_uv * 2.0 - 1.0, 0.9, 1.0);
+    vec3 dir = normalize(w.xyz / w.w - u_eye);
+    // Height of the ray: 0 at the horizon, 1 straight up or down.
+    float h = asin(clamp(dir.y, -1.0, 1.0)) / 1.5707963;
+    vec3 col = h >= 0.0 ? mix(u_sky[0], u_sky[1], pow(1.0 - h, 8.33)) : mix(u_sky[3], u_sky[2], pow(1.0 + h, 16.7));
+    // A soft glow where the light comes from.
+    float s = max(dot(dir, u_sun), 0.0);
+    col += u_sun_color * (pow(s, 24.0) * 0.16 + pow(s, 400.0) * 0.35);
+    // A pinch of noise so the gradient has no bands.
+    float n = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
+    o_color = vec4(grade(col) + (n - 0.5) / 255.0, u_amount);
+}
+"#;
+
+/// Ink around the shapes for the cel mode. Depth is a straight line across a
+/// flat face, so whatever bends it is an edge.
+const INK_FS: &str = r#"
+uniform sampler2D u_scene;
+uniform vec2 u_texel;
+uniform float u_px_per_stud;
+uniform float u_far;
+uniform vec3 u_ink;
+in vec2 v_uv;
+out vec4 o_color;
+void main() {
+    float d = texture(u_scene, v_uv).r;
+    float l = texture(u_scene, v_uv - vec2(u_texel.x, 0.0)).r;
+    float r = texture(u_scene, v_uv + vec2(u_texel.x, 0.0)).r;
+    float b = texture(u_scene, v_uv - vec2(0.0, u_texel.y)).r;
+    float t = texture(u_scene, v_uv + vec2(0.0, u_texel.y)).r;
+    float bend = max(abs(l + r - 2.0 * d), abs(b + t - 2.0 * d));
+    float near = 1.0 - min(d, min(min(l, r), min(b, t)));
+    if (near <= 0.0) discard;
+    float e = smoothstep(0.55, 1.3, bend / near * u_px_per_stud);
+    // Far away the lines would run together.
+    o_color = vec4(u_ink, e * 0.62 * smoothstep(u_far, u_far * 3.0, near));
+}
+"#;
+
+const VIGNETTE_FS: &str = r#"
+uniform vec4 u_color;
+uniform vec2 u_band;
+in vec2 v_uv;
+out vec4 o_color;
+void main() {
+    float d = length((v_uv - 0.5) * vec2(1.0, 0.8)) * 1.45;
+    o_color = vec4(u_color.rgb, u_color.a * smoothstep(u_band.x, u_band.y, d));
+}
+"#;
+
+const FX_VS: &str = r#"
+uniform mat4 u_vp;
+in vec3 a_pos;
+in vec2 a_uv;
+in vec4 a_color;
+out vec2 v_uv;
+out vec4 v_color;
+void main() {
+    v_uv = a_uv;
+    v_color = a_color;
+    gl_Position = u_vp * vec4(a_pos, 1.0);
+}
+"#;
+
+const FX_FS: &str = r#"
+in vec2 v_uv;
+in vec4 v_color;
+out vec4 o_color;
+void main() {
+    float k = max(1.0 - dot(v_uv, v_uv), 0.0);
+    o_color = vec4(v_color.rgb, v_color.a * k * k);
+}
 "#;
 
 const DEPTH_VS: &str = r#"
@@ -552,12 +709,16 @@ impl Target {
 
 impl Gl {
     unsafe fn new(gl: &glow::Context) -> Result<Gl, String> {
-        let mesh_prog = compile(gl, MESH_VS, &format!("{SHADE}{MESH_FS}"), &["a_pos", "a_grid", "a_color"])?;
-        let grid_prog = compile(gl, GRID_VS, &format!("{SHADE}{GRID_FS}"), &[])?;
+        let mesh_prog = compile(gl, MESH_VS, &format!("{SHADE}{AIR}{MESH_FS}"), &["a_pos", "a_grid", "a_color"])?;
+        let grid_prog = compile(gl, GRID_VS, &format!("{SHADE}{AIR}{GRID_FS}"), &[])?;
         let line_prog = compile(gl, LINE_VS, LINE_FS, &["a_a", "a_b", "a_width", "a_color"])?;
         let depth_prog = compile(gl, DEPTH_VS, DEPTH_FS, &["a_pos"])?;
         let ground_prog = compile(gl, GRID_VS, DEPTH_FS, &[])?;
         let ao_prog = compile(gl, AO_VS, AO_FS, &[])?;
+        let sky_prog = compile(gl, AO_VS, &format!("{AIR}{SKY_FS}"), &[])?;
+        let ink_prog = compile(gl, AO_VS, INK_FS, &[])?;
+        let vignette_prog = compile(gl, AO_VS, VIGNETTE_FS, &[])?;
+        let fx_prog = compile(gl, FX_VS, FX_FS, &["a_pos", "a_uv", "a_color"])?;
         let make_mesh = || -> Result<GpuMesh, String> {
             let vao = gl.create_vertex_array()?;
             let vbo = gl.create_buffer()?;
@@ -574,7 +735,14 @@ impl Gl {
             gl.vertex_attrib_pointer_f32(2, 4, glow::UNSIGNED_BYTE, true, stride, 24);
             Ok(GpuMesh { vao, vbo, ebo, count: 0 })
         };
-        let meshes = [make_mesh()?, make_mesh()?, make_mesh()?, make_mesh()?];
+        let meshes = [make_mesh()?, make_mesh()?, make_mesh()?, make_mesh()?, make_mesh()?];
+        let fx = GpuLines { vao: gl.create_vertex_array()?, vbo: gl.create_buffer()?, count: 0 };
+        gl.bind_vertex_array(Some(fx.vao));
+        gl.bind_buffer(glow::ARRAY_BUFFER, Some(fx.vbo));
+        for (i, (n, ty, norm, off)) in [(3, glow::FLOAT, false, 0), (2, glow::FLOAT, false, 12), (4, glow::UNSIGNED_BYTE, true, 20)].into_iter().enumerate() {
+            gl.enable_vertex_attrib_array(i as u32);
+            gl.vertex_attrib_pointer_f32(i as u32, n, ty, norm, std::mem::size_of::<FxVtx>() as i32, off);
+        }
         let grid_vao = gl.create_vertex_array()?;
         // One instance per segment; the four corners come from gl_VertexID.
         let make_lines = || -> Result<GpuLines, String> {
@@ -602,7 +770,30 @@ impl Gl {
         if !soft_ok {
             eprintln!("greybox: depth targets are not supported here, shadows are off");
         }
-        Ok(Gl { mesh_prog, grid_prog, line_prog, depth_prog, ground_prog, ao_prog, meshes, grid_vao, lines, shadow, scene, ao, shadow_stale: true, shadow_light: None, soft_ok })
+        Ok(Gl {
+            mesh_prog,
+            grid_prog,
+            line_prog,
+            depth_prog,
+            ground_prog,
+            ao_prog,
+            sky_prog,
+            ink_prog,
+            vignette_prog,
+            fx_prog,
+            meshes,
+            fx,
+            grid_vao,
+            lines,
+            shadow,
+            scene,
+            ao,
+            shadow_stale: true,
+            shadow_light: None,
+            scene_key: None,
+            ao_ready: false,
+            soft_ok,
+        })
     }
 }
 
@@ -636,8 +827,18 @@ impl Renderer {
                     gl.buffer_data_u8_slice(glow::ELEMENT_ARRAY_BUFFER, bytes(&buf.idx), glow::DYNAMIC_DRAW);
                     m.count = buf.idx.len() as i32;
                     // Only solid parts cast shadows.
-                    g.shadow_stale |= i == STATIC_OPAQUE || i == DYN_OPAQUE;
+                    if i == STATIC_OPAQUE || i == DYN_OPAQUE {
+                        g.shadow_stale = true;
+                        g.scene_key = None;
+                    }
                 }
+            }
+            if let Some(fx) = self.pending_fx.take() {
+                if !fx.is_empty() {
+                    gl.bind_buffer(glow::ARRAY_BUFFER, Some(g.fx.vbo));
+                    gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, bytes(&fx), glow::DYNAMIC_DRAW);
+                }
+                g.fx.count = fx.len() as i32;
             }
             let [wire_static, wire_dyn] = &mut self.pending_wire;
             for (i, slot) in [(LINES, &mut self.pending_lines), (WIRE_STATIC, wire_static), (WIRE_DYN, wire_dyn)] {
@@ -651,7 +852,7 @@ impl Renderer {
             let vp = p.view_proj.to_cols_array();
             let ortho = if p.ortho { 1.0 } else { 0.0 };
             let uni = |prog, name: &str| gl.get_uniform_location(prog, name);
-            let draw_solids = |gl: &glow::Context, meshes: &[GpuMesh; 4]| {
+            let draw_solids = |gl: &glow::Context, meshes: &[GpuMesh; BATCHES]| {
                 for i in [STATIC_OPAQUE, DYN_OPAQUE] {
                     if meshes[i].count > 0 {
                         gl.bind_vertex_array(Some(meshes[i].vao));
@@ -679,9 +880,13 @@ impl Renderer {
 
             // ---- offscreen: the scene seen from the sun, its depth from the
             // camera and the ambient occlusion worked out from that depth
-            let mut light = p.light.filter(|_| g.soft_ok && !p.ortho && view[2] > 0 && view[3] > 0);
+            let offscreen = g.soft_ok && !p.ortho && view[2] > 0 && view[3] > 0;
+            let mut light = p.light.filter(|_| offscreen && matches!(p.shade, Shade::Normal | Shade::Cel));
+            let mut ink = offscreen && p.shade == Shade::Cel;
             let catches = light.is_some() && p.eye.y > 0.0;
-            if let Some(l) = light {
+            // In flat bands of light the soft shade of the corners only makes noise.
+            let want_ao = light.is_some() && !ink;
+            if light.is_some() || ink {
                 let target = gl.get_parameter_framebuffer(glow::DRAW_FRAMEBUFFER_BINDING);
                 let scissor = gl.is_enabled(glow::SCISSOR_TEST);
                 gl.disable(glow::SCISSOR_TEST);
@@ -690,30 +895,33 @@ impl Renderer {
                 gl.use_program(Some(g.depth_prog));
                 let u_vp = uni(g.depth_prog, "u_vp");
 
-                // Large scenes get a finer map so the shadows stay sharp.
-                let side = (if l.extent > 360.0 { 4096 } else { 2048 }).min(gl.get_parameter_i32(glow::MAX_TEXTURE_SIZE));
                 let mut ok = true;
-                if g.shadow.size != [side, side] {
-                    ok &= g.shadow.resize(gl, [side, side], TargetKind::Shadow);
-                    g.shadow_stale = true;
-                }
-                if ok && (g.shadow_stale || g.shadow_light != Some(l)) {
-                    gl.bind_framebuffer(glow::FRAMEBUFFER, Some(g.shadow.fbo));
-                    gl.viewport(0, 0, side, side);
-                    gl.clear(glow::DEPTH_BUFFER_BIT);
-                    // The faces turned away from the sun are the ones drawn, so
-                    // a lit face never shadows itself.
-                    gl.cull_face(glow::FRONT);
-                    gl.uniform_matrix_4_f32_slice(u_vp.as_ref(), false, &l.view_proj.to_cols_array());
-                    draw_solids(gl, &g.meshes);
-                    g.shadow_stale = false;
-                    g.shadow_light = Some(l);
+                if let Some(l) = light {
+                    // Large scenes get a finer map so the shadows stay sharp.
+                    let side = (if l.extent > 360.0 { 4096 } else { 2048 }).min(gl.get_parameter_i32(glow::MAX_TEXTURE_SIZE));
+                    if g.shadow.size != [side, side] {
+                        ok &= g.shadow.resize(gl, [side, side], TargetKind::Shadow);
+                        g.shadow_stale = true;
+                    }
+                    if ok && (g.shadow_stale || g.shadow_light != Some(l)) {
+                        gl.bind_framebuffer(glow::FRAMEBUFFER, Some(g.shadow.fbo));
+                        gl.viewport(0, 0, side, side);
+                        gl.clear(glow::DEPTH_BUFFER_BIT);
+                        // The faces turned away from the sun are the ones drawn, so
+                        // a lit face never shadows itself.
+                        gl.cull_face(glow::FRONT);
+                        gl.uniform_matrix_4_f32_slice(u_vp.as_ref(), false, &l.view_proj.to_cols_array());
+                        draw_solids(gl, &g.meshes);
+                        g.shadow_stale = false;
+                        g.shadow_light = Some(l);
+                    }
                 }
                 let size = [view[2], view[3]];
                 if ok && g.scene.size != size {
                     ok &= g.scene.resize(gl, size, TargetKind::Depth) && g.ao.resize(gl, size, TargetKind::Gray);
+                    g.scene_key = None;
                 }
-                if ok {
+                if ok && g.scene_key != Some((p.view_proj, catches)) {
                     gl.bind_framebuffer(glow::FRAMEBUFFER, Some(g.scene.fbo));
                     gl.viewport(0, 0, size[0], size[1]);
                     gl.clear(glow::DEPTH_BUFFER_BIT);
@@ -731,8 +939,12 @@ impl Renderer {
                         gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
                         gl.disable(glow::POLYGON_OFFSET_FILL);
                     }
-
+                    g.scene_key = Some((p.view_proj, catches));
+                    g.ao_ready = false;
+                }
+                if ok && want_ao && !g.ao_ready {
                     gl.bind_framebuffer(glow::FRAMEBUFFER, Some(g.ao.fbo));
+                    gl.viewport(0, 0, size[0], size[1]);
                     gl.disable(glow::DEPTH_TEST);
                     gl.disable(glow::CULL_FACE);
                     gl.use_program(Some(g.ao_prog));
@@ -749,10 +961,13 @@ impl Renderer {
                     gl.bind_vertex_array(Some(g.grid_vao));
                     gl.draw_arrays(glow::TRIANGLES, 0, 3);
                     gl.enable(glow::DEPTH_TEST);
-                } else {
+                    g.ao_ready = true;
+                }
+                if !ok {
                     eprintln!("greybox: offscreen targets failed, shadows are off");
                     g.soft_ok = false;
                     light = None;
+                    ink = false;
                 }
                 gl.bind_framebuffer(glow::FRAMEBUFFER, target);
                 gl.viewport(view[0], view[1], view[2], view[3]);
@@ -770,6 +985,37 @@ impl Renderer {
             gl.bind_texture(glow::TEXTURE_2D, Some(g.ao.tex));
             gl.active_texture(glow::TEXTURE0);
 
+            // Weather: saturation, contrast and fog.
+            let look = &p.look;
+            let air_setup = |gl: &glow::Context, prog: glow::Program| {
+                let [r, gr, b] = look.fog.to_array();
+                gl.uniform_4_f32(uni(prog, "u_air").as_ref(), r, gr, b, if p.ortho { 0.0 } else { look.haze });
+                gl.uniform_2_f32(uni(prog, "u_range").as_ref(), p.fog_range.0, p.fog_range.1);
+                gl.uniform_2_f32(uni(prog, "u_grade").as_ref(), look.saturation, look.contrast);
+            };
+            // One triangle over the whole view, under a program already set up.
+            let cover = |gl: &glow::Context| {
+                gl.enable(glow::BLEND);
+                gl.disable(glow::DEPTH_TEST);
+                gl.disable(glow::CULL_FACE);
+                gl.bind_vertex_array(Some(g.grid_vao));
+                gl.draw_arrays(glow::TRIANGLES, 0, 3);
+                gl.enable(glow::DEPTH_TEST);
+            };
+            if look.sky_a > 0.0 && !p.ortho {
+                let prog = g.sky_prog;
+                gl.use_program(Some(prog));
+                air_setup(gl, prog);
+                gl.uniform_matrix_4_f32_slice(uni(prog, "u_inv_vp").as_ref(), false, &p.view_proj.inverse().to_cols_array());
+                gl.uniform_3_f32_slice(uni(prog, "u_eye").as_ref(), &p.eye.to_array());
+                let sky: Vec<f32> = look.sky.iter().flat_map(|c| c.to_array()).collect();
+                gl.uniform_3_f32_slice(uni(prog, "u_sky").as_ref(), &sky);
+                gl.uniform_3_f32_slice(uni(prog, "u_sun").as_ref(), &sun().to_array());
+                gl.uniform_3_f32_slice(uni(prog, "u_sun_color").as_ref(), &look.sun.to_array());
+                gl.uniform_1_f32(uni(prog, "u_amount").as_ref(), look.sky_a);
+                cover(gl);
+            }
+
             // What the parts and the ground need to know about the light.
             let to_uv = Mat4::from_translation(Vec3::splat(0.5)) * Mat4::from_scale(Vec3::splat(0.5));
             let shade_setup = |gl: &glow::Context, prog: glow::Program| {
@@ -782,7 +1028,7 @@ impl Renderer {
                 match light {
                     Some(l) => {
                         gl.uniform_matrix_4_f32_slice(uni(prog, "u_light").as_ref(), false, &(to_uv * l.view_proj).to_cols_array());
-                        gl.uniform_4_f32(uni(prog, "u_soft").as_ref(), 1.0, 1.0 / g.shadow.size[0].max(1) as f32, 0.02 / l.range, 1.0);
+                        gl.uniform_4_f32(uni(prog, "u_soft").as_ref(), 1.0, 1.0 / g.shadow.size[0].max(1) as f32, 0.02 / l.range, if want_ao { 1.0 } else { 0.0 });
                     }
                     None => gl.uniform_4_f32(uni(prog, "u_soft").as_ref(), 0.0, 0.0, 0.0, 0.0),
                 }
@@ -791,6 +1037,7 @@ impl Renderer {
             let draw_grid = |gl: &glow::Context, origin: Vec3, lines: bool, up: Vec3| {
                 gl.use_program(Some(g.grid_prog));
                 shade_setup(gl, g.grid_prog);
+                air_setup(gl, g.grid_prog);
                 ground_setup(gl, g.grid_prog, origin);
                 gl.uniform_3_f32_slice(uni(g.grid_prog, "u_up").as_ref(), &up.to_array());
                 let [r, gr, b, a] = p.grid_color;
@@ -810,9 +1057,20 @@ impl Renderer {
                 gl.enable(glow::DEPTH_TEST);
             }
 
-            let mesh_setup = |gl: &glow::Context| {
+            let mode = match p.shade {
+                Shade::Cel => 1,
+                Shade::Flat => 2,
+                _ => 0,
+            };
+            let mesh_setup = |gl: &glow::Context, mode: i32, alpha: f32| {
                 gl.use_program(Some(g.mesh_prog));
                 shade_setup(gl, g.mesh_prog);
+                air_setup(gl, g.mesh_prog);
+                gl.uniform_1_i32(uni(g.mesh_prog, "u_mode").as_ref(), mode);
+                gl.uniform_1_f32(uni(g.mesh_prog, "u_alpha").as_ref(), alpha);
+                gl.uniform_3_f32_slice(uni(g.mesh_prog, "u_ambient").as_ref(), &look.ambient.to_array());
+                gl.uniform_3_f32_slice(uni(g.mesh_prog, "u_sun_color").as_ref(), &look.sun.to_array());
+                gl.uniform_3_f32_slice(uni(g.mesh_prog, "u_fill").as_ref(), &look.fill.to_array());
                 gl.uniform_matrix_4_f32_slice(uni(g.mesh_prog, "u_vp").as_ref(), false, &vp);
                 gl.uniform_1_f32(uni(g.mesh_prog, "u_gridk").as_ref(), if p.tex_grid { 1.0 } else { 0.0 });
                 gl.uniform_3_f32_slice(uni(g.mesh_prog, "u_depth").as_ref(), &p.depth);
@@ -829,10 +1087,17 @@ impl Renderer {
                 }
             };
 
-            mesh_setup(gl);
-            gl.disable(glow::BLEND);
+            if p.shade == Shade::XRay {
+                mesh_setup(gl, mode, 0.4);
+                gl.enable(glow::BLEND);
+                gl.depth_mask(false);
+            } else {
+                mesh_setup(gl, mode, 1.0);
+                gl.disable(glow::BLEND);
+            }
             draw_mesh(gl, STATIC_OPAQUE);
             draw_mesh(gl, DYN_OPAQUE);
+            gl.depth_mask(true);
 
             // The ground: the shadows on it and the grid lines. They share one
             // draw when the grid lies on the ground (it rises while a floor is drawn).
@@ -849,14 +1114,60 @@ impl Renderer {
                 }
             }
 
+            if ink {
+                let prog = g.ink_prog;
+                gl.use_program(Some(prog));
+                gl.active_texture(glow::TEXTURE2);
+                gl.bind_texture(glow::TEXTURE_2D, Some(g.scene.tex));
+                gl.active_texture(glow::TEXTURE0);
+                gl.uniform_1_i32(uni(prog, "u_scene").as_ref(), 2);
+                gl.uniform_2_f32(uni(prog, "u_texel").as_ref(), 1.0 / view[2] as f32, 1.0 / view[3] as f32);
+                gl.uniform_1_f32(uni(prog, "u_px_per_stud").as_ref(), p.px_per_stud);
+                // Gone before the edge of the ground, which is no edge at all.
+                let far = p.view_proj.project_point3(p.eye + p.fwd * p.grid_extent * 0.6).z * 0.5 + 0.5;
+                gl.uniform_1_f32(uni(prog, "u_far").as_ref(), (1.0 - far).max(1e-7));
+                gl.uniform_3_f32(uni(prog, "u_ink").as_ref(), 0.05, 0.04, 0.09);
+                cover(gl);
+            }
+
+            gl.enable(glow::BLEND);
+            gl.depth_mask(false);
             if g.meshes[STATIC_ALPHA].count > 0 || g.meshes[DYN_ALPHA].count > 0 {
-                mesh_setup(gl);
-                gl.enable(glow::BLEND);
-                gl.depth_mask(false);
+                mesh_setup(gl, mode, 1.0);
                 draw_mesh(gl, STATIC_ALPHA);
                 draw_mesh(gl, DYN_ALPHA);
-                gl.depth_mask(true);
             }
+            if g.meshes[PREVIEW].count > 0 {
+                mesh_setup(gl, 2, 1.0);
+                gl.uniform_1_f32(uni(g.mesh_prog, "u_gridk").as_ref(), 0.0);
+                draw_mesh(gl, PREVIEW);
+                // The part of it hidden behind others still shows, fainter.
+                gl.uniform_1_f32(uni(g.mesh_prog, "u_alpha").as_ref(), 0.5);
+                gl.depth_func(glow::GREATER);
+                draw_mesh(gl, PREVIEW);
+                gl.depth_func(glow::LEQUAL);
+            }
+            if g.fx.count > 0 {
+                gl.use_program(Some(g.fx_prog));
+                gl.uniform_matrix_4_f32_slice(uni(g.fx_prog, "u_vp").as_ref(), false, &vp);
+                gl.disable(glow::CULL_FACE);
+                gl.bind_vertex_array(Some(g.fx.vao));
+                gl.draw_arrays(glow::TRIANGLES, 0, g.fx.count);
+            }
+            let vignette = |gl: &glow::Context, c: [f32; 4], from: f32, to: f32| {
+                if c[3] > 0.0 {
+                    gl.use_program(Some(g.vignette_prog));
+                    gl.uniform_4_f32_slice(uni(g.vignette_prog, "u_color").as_ref(), &c);
+                    gl.uniform_2_f32(uni(g.vignette_prog, "u_band").as_ref(), from, to);
+                    cover(gl);
+                }
+            };
+            if !p.ortho {
+                let [r, gr, b] = look.vignette.to_array();
+                vignette(gl, [r, gr, b, look.vignette_k * look.haze], 0.55, 1.05);
+            }
+            vignette(gl, p.edge_glow, 0.70, 1.0);
+            gl.depth_mask(true);
 
             gl.use_program(Some(g.line_prog));
             gl.uniform_matrix_4_f32_slice(uni(g.line_prog, "u_vp").as_ref(), false, &vp);

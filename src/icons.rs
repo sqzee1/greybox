@@ -1,6 +1,6 @@
 //! Vector icons drawn with the painter (no images or extra fonts).
 
-use eframe::egui::{self, pos2, Color32, Rect, Shape, Stroke};
+use eframe::egui::{self, pos2, Color32, Pos2, Rect, Shape, Stroke};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Icon {
@@ -32,6 +32,31 @@ pub enum Icon {
     Search,
     Plus,
     Export,
+    Menu,
+    List,
+    Star,
+    Library,
+    Wheel,
+    Close,
+    Back,
+    Focus,
+    Front,
+    Side,
+    Shade,
+    Cel,
+    Flat,
+    XRay,
+    Shadow,
+    Sun,
+    Dusk,
+    Moon,
+    Off,
+    Note,
+    Speaker,
+    Play,
+    Pause,
+    Next,
+    Prev,
 }
 
 pub fn paint(p: &egui::Painter, r: Rect, icon: Icon, color: Color32) {
@@ -170,6 +195,141 @@ pub fn paint(p: &egui::Painter, r: Rect, icon: Icon, color: Color32) {
             line(&[(0.5, 0.64), (0.5, 0.08)]);
             line(&[(0.28, 0.3), (0.5, 0.08), (0.72, 0.3)]);
             line(&[(0.1, 0.56), (0.1, 0.9), (0.9, 0.9), (0.9, 0.56)]);
+        }
+        Icon::Menu => {
+            for y in [0.22, 0.5, 0.78] {
+                line(&[(0.1, y), (0.9, y)]);
+            }
+        }
+        Icon::List => {
+            for (y, x) in [(0.18, 0.08), (0.5, 0.3), (0.82, 0.3)] {
+                p.circle_filled(at(x + 0.04, y), r.width() * 0.07, color);
+                line(&[(x + 0.24, y), (0.94, y)]);
+            }
+        }
+        Icon::Star => {
+            let pts: Vec<Pos2> = (0..10)
+                .map(|i| {
+                    let (a, k) = ((i as f32 * 36.0 - 90.0).to_radians(), if i % 2 == 0 { 0.5 } else { 0.21 });
+                    at(0.5 + k * a.cos(), 0.53 + k * a.sin())
+                })
+                .collect();
+            // Filled as five kites around the center, since a star is not convex.
+            for i in 0..5 {
+                p.add(Shape::convex_polygon(vec![at(0.5, 0.53), pts[(i * 2 + 9) % 10], pts[i * 2], pts[i * 2 + 1]], color, Stroke::NONE));
+            }
+        }
+        Icon::Library => {
+            rect(0.08, 0.08, 0.43, 0.43);
+            rect(0.57, 0.08, 0.92, 0.43);
+            rect(0.08, 0.57, 0.43, 0.92);
+            line(&[(0.745, 0.57), (0.745, 0.92)]);
+            line(&[(0.57, 0.745), (0.92, 0.745)]);
+        }
+        Icon::Wheel => {
+            for i in 0..8 {
+                let a = (i as f32 * 45.0).to_radians();
+                p.circle_filled(at(0.5 + 0.38 * a.cos(), 0.5 + 0.38 * a.sin()), r.width() * 0.085, color);
+            }
+            line(&[(0.5, 0.36), (0.5, 0.64)]);
+            line(&[(0.36, 0.5), (0.64, 0.5)]);
+        }
+        Icon::Close => {
+            line(&[(0.18, 0.18), (0.82, 0.82)]);
+            line(&[(0.82, 0.18), (0.18, 0.82)]);
+        }
+        Icon::Back => {
+            line(&[(0.9, 0.5), (0.1, 0.5)]);
+            line(&[(0.45, 0.14), (0.1, 0.5), (0.45, 0.86)]);
+        }
+        Icon::Focus => {
+            for (x, y) in [(0.08, 0.08), (0.92, 0.08), (0.92, 0.92), (0.08, 0.92)] {
+                let (dx, dy) = (if x < 0.5 { 0.24 } else { -0.24 }, if y < 0.5 { 0.24 } else { -0.24 });
+                line(&[(x + dx, y), (x, y), (x, y + dy)]);
+            }
+            p.circle_filled(at(0.5, 0.5), r.width() * 0.13, color);
+        }
+        Icon::Front | Icon::Side => {
+            // The cube with the face that is looked at filled in.
+            let face: [(f32, f32); 4] = if icon == Icon::Front { [(0.08, 0.27), (0.5, 0.48), (0.5, 0.94), (0.08, 0.73)] } else { [(0.5, 0.48), (0.92, 0.27), (0.92, 0.73), (0.5, 0.94)] };
+            p.add(Shape::convex_polygon(face.iter().map(|(x, y)| at(*x, *y)).collect(), color.gamma_multiply(0.45), Stroke::NONE));
+            closed(&[(0.5, 0.06), (0.92, 0.27), (0.92, 0.73), (0.5, 0.94), (0.08, 0.73), (0.08, 0.27)]);
+            line(&[(0.08, 0.27), (0.5, 0.48), (0.92, 0.27)]);
+            line(&[(0.5, 0.48), (0.5, 0.94)]);
+        }
+        Icon::Shade | Icon::Cel | Icon::Flat | Icon::XRay => {
+            // A ball lit the way each mode lights the parts.
+            let ball = arc(0.5, 0.5, 0.42, 0.42, 0.0, 360.0);
+            let part = |from: f32, to: f32, k: f32| {
+                let pts = arc(0.5, 0.5, 0.42, 0.42, from, to).iter().map(|(x, y)| at(*x, *y)).collect();
+                p.add(Shape::convex_polygon(pts, color.gamma_multiply(k), Stroke::NONE));
+            };
+            match icon {
+                Icon::Shade => {
+                    for i in 0..5 {
+                        part(45.0 - 82.0 + i as f32 * 12.0, 45.0 + 82.0 - i as f32 * 12.0, 0.2);
+                    }
+                }
+                Icon::Cel => {
+                    part(-45.0, 135.0, 0.45);
+                    part(-5.0, 95.0, 0.6);
+                }
+                Icon::Flat => part(0.0, 360.0, 0.55),
+                _ => {
+                    line(&arc(0.5, 0.5, 0.42, 0.15, 0.0, 360.0));
+                    line(&arc(0.5, 0.5, 0.15, 0.42, 0.0, 360.0));
+                }
+            }
+            closed(&ball);
+        }
+        Icon::Shadow => {
+            rect(0.2, 0.08, 0.66, 0.6);
+            p.add(Shape::convex_polygon([(0.2, 0.6), (0.66, 0.6), (0.94, 0.88), (0.48, 0.88)].iter().map(|(x, y)| at(*x, *y)).collect(), color.gamma_multiply(0.5), Stroke::NONE));
+        }
+        Icon::Sun | Icon::Dusk => {
+            let (cy, rays) = if icon == Icon::Sun { (0.5, 0..8) } else { (0.66, 4..9) };
+            let around = if icon == Icon::Sun { arc(0.5, cy, 0.2, 0.2, 0.0, 360.0) } else { arc(0.5, cy, 0.22, 0.22, 180.0, 360.0) };
+            line(&around);
+            for i in rays {
+                let a = (i as f32 * 45.0).to_radians();
+                line(&[(0.5 + 0.33 * a.cos(), cy + 0.33 * a.sin()), (0.5 + 0.46 * a.cos(), cy + 0.46 * a.sin())]);
+            }
+            if icon == Icon::Dusk {
+                line(&[(0.04, 0.68), (0.96, 0.68)]);
+                line(&[(0.26, 0.86), (0.74, 0.86)]);
+            }
+        }
+        Icon::Moon => {
+            let mut pts = arc(0.5, 0.5, 0.4, 0.4, 7.9, 267.6);
+            // The inner edge: a smaller circle biting the big one.
+            pts.extend(arc(0.72, 0.3, 0.31, 0.31, 220.1, 55.3));
+            closed(&pts);
+        }
+        Icon::Off => {
+            closed(&arc(0.5, 0.5, 0.4, 0.4, 0.0, 360.0));
+            line(&[(0.22, 0.78), (0.78, 0.22)]);
+        }
+        Icon::Note => {
+            line(&[(0.36, 0.78), (0.36, 0.16), (0.86, 0.06), (0.86, 0.68)]);
+            p.circle_filled(at(0.24, 0.79), r.width() * 0.14, color);
+            p.circle_filled(at(0.74, 0.69), r.width() * 0.14, color);
+        }
+        Icon::Speaker => {
+            closed(&[(0.06, 0.36), (0.24, 0.36), (0.48, 0.14), (0.48, 0.86), (0.24, 0.64), (0.06, 0.64)]);
+            line(&arc(0.5, 0.5, 0.2, 0.22, -50.0, 50.0));
+            line(&arc(0.5, 0.5, 0.42, 0.42, -50.0, 50.0));
+        }
+        Icon::Play => {
+            p.add(Shape::convex_polygon(vec![at(0.24, 0.08), at(0.92, 0.5), at(0.24, 0.92)], color, Stroke::NONE));
+        }
+        Icon::Pause => {
+            p.rect_filled(Rect::from_min_max(at(0.16, 0.1), at(0.4, 0.9)), 1.5, color);
+            p.rect_filled(Rect::from_min_max(at(0.6, 0.1), at(0.84, 0.9)), 1.5, color);
+        }
+        Icon::Next | Icon::Prev => {
+            let x = |v: f32| if icon == Icon::Next { v } else { 1.0 - v };
+            p.add(Shape::convex_polygon(vec![at(x(0.1), 0.12), at(x(0.74), 0.5), at(x(0.1), 0.88)], color, Stroke::NONE));
+            line(&[(x(0.86), 0.12), (x(0.86), 0.88)]);
         }
         Icon::Wire => {
             // A cube seen from a corner, all edges showing.

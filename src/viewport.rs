@@ -10,7 +10,7 @@ use crate::mesh::PolyMesh;
 use crate::render::{self, push_seg, FrameParams, Seg, MeshBuf, Vtx};
 use crate::scene::*;
 use eframe::egui::{self, pos2, vec2, Align2, Color32, FontId, Pos2, Rect, Sense, Stroke};
-use glam::{Mat4, Quat, Vec2, Vec3};
+use glam::{Affine3A, Mat4, Quat, Vec2, Vec3};
 
 /// Range of the fly speed (units per second), shared with the settings window.
 pub const CAM_SPEED_MIN: f32 = 4.0;
@@ -85,6 +85,15 @@ pub enum Drag {
     /// the opening still in place and `off` keeps it from jumping under the mouse.
     /// `tilted`: it follows a turned part, and keeps doing so wherever it goes.
     Opening { before: Scene, name: String, neg: Part, door: bool, off: Vec2, tilted: bool },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
+pub enum Handling {
+    #[default]
+    None,
+    Move,
+    Stretch,
+    Turn,
 }
 
 struct In {
@@ -200,13 +209,17 @@ fn col(c: Color32, a: u8) -> [u8; 4] {
     [c.r(), c.g(), c.b(), a]
 }
 
-fn push_part(part: &Part, color: [u8; 4], buf: &mut MeshBuf) {
+/// `xf` moves the part from where it is, while it is being animated.
+fn push_part(part: &Part, color: [u8; 4], xf: Option<Affine3A>, buf: &mut MeshBuf) {
     let mesh = part.shape.mesh();
     let base = buf.verts.len() as u32;
     let goff = part.rot.inverse() * part.pos;
     for v in &mesh.verts {
         let l = *v * part.size;
-        let w = part.pos + part.rot * l;
+        let mut w = part.pos + part.rot * l;
+        if let Some(m) = &xf {
+            w = m.transform_point3(w);
+        }
         buf.verts.push(Vtx { pos: w.to_array(), grid: (l + goff).to_array(), color });
     }
     for f in &mesh.faces {
@@ -225,6 +238,28 @@ fn push_wire(part: &Part, out: &mut Vec<Seg>) {
     let wv = part.world_verts();
     for (a, b) in part.shape.mesh().edges() {
         push_seg(out, wv[a as usize], wv[b as usize], color, 1.15);
+    }
+}
+
+/// Moves the segments added since `from` along with an animated part.
+fn move_segs(out: &mut [Seg], from: usize, xf: Option<Affine3A>) {
+    if let Some(m) = xf {
+        for s in &mut out[from..] {
+            s.a = m.transform_point3(Vec3::from(s.a)).to_array();
+            s.b = m.transform_point3(Vec3::from(s.b)).to_array();
+        }
+    }
+}
+
+/// Short thick strokes at the corners of a box, like the marks around a photo.
+fn push_corners(out: &mut Vec<Seg>, c: Vec3, axes: [Vec3; 3], half: Vec3, color: [u8; 4], w: f32) {
+    for i in 0..8 {
+        let s = Vec3::new(if i & 1 != 0 { 1.0 } else { -1.0 }, if i & 2 != 0 { 1.0 } else { -1.0 }, if i & 4 != 0 { 1.0 } else { -1.0 });
+        let p = c + axes[0] * (half.x * s.x) + axes[1] * (half.y * s.y) + axes[2] * (half.z * s.z);
+        for k in 0..3 {
+            let len = (half[k] * 0.44).min(1.25);
+            push_seg(out, p, p - axes[k] * (s[k] * len), color, w);
+        }
     }
 }
 
@@ -757,6 +792,9 @@ impl App {
                     let placed = spot.and_then(|(tid, o)| self.add_opening(tid, &name, o).ok().map(|idx| (tid, idx)));
                     match placed {
                         Some((tid, idx)) => {
+                            if let Some(p) = self.openings(tid).into_iter().find(|(i, _)| *i == idx).map(|(_, p)| p) {
+                                self.opening_cut(tid, &p, now);
+                            }
                             self.scene_changed_from(before);
                             let target = self.click_target(tid, false);
                             self.sel = vec![target];
@@ -816,13 +854,30 @@ impl App {
         self.set_sel(sel);
     }
 
-    fn create_tree(&mut self, t: &Tree) -> Id {
+    /// Adds what was just drawn. `up` points away from the surface it was drawn on.
+    fn create_tree(&mut self, t: &Tree, up: Vec3, now: f64) -> Id {
         self.push_undo();
         let parent = self.insert_parent();
         let id = self.scene.insert_tree(parent, None, t);
         self.set_sel(vec![id]);
         self.touch();
+        self.piece_placed(id, up, now);
         id
+    }
+
+    /// What the mouse is doing to the parts, for the sounds.
+    pub fn handling(&self) -> Handling {
+        match &self.drag {
+            Drag::Free { pushed: true, .. } | Drag::Opening { .. } | Drag::EditMove { pushed: true, .. } => Handling::Move,
+            Drag::Axis(d) if d.pushed => match d.kind {
+                AxisKind::Move => Handling::Move,
+                AxisKind::Scale => Handling::Stretch,
+                AxisKind::Rotate => Handling::Turn,
+            },
+            Drag::Draw { .. } => Handling::Stretch,
+            _ if self.wall_from.is_some() && !self.preview.is_empty() => Handling::Stretch,
+            _ => Handling::None,
+        }
     }
 
     // ---- input -------------------------------------------------------------
@@ -903,7 +958,7 @@ impl App {
             }
         }
 
-        if ctx.wants_keyboard_input() || inp.mods.command || inp.mods.ctrl || inp.mods.alt {
+        if ctx.wants_keyboard_input() || self.wheel.busy() || inp.mods.command || inp.mods.ctrl || inp.mods.alt {
             return;
         }
         let (fwd, side, vert) = ctx.input(|i| {
@@ -1078,8 +1133,9 @@ impl App {
             let Some(neg) = layout::opening(part, h.point, n, w, hh, sill, step, inp.align) else { return };
             if inp.p_pressed {
                 let before = self.scene.clone();
-                match self.add_opening(h.id, name, neg) {
+                match self.add_opening(h.id, name, neg.clone()) {
                     Ok(idx) => {
+                        self.opening_cut(h.id, &neg, now);
                         self.scene_changed_from(before);
                         let target = self.click_target(h.id, false);
                         self.set_sel(vec![target]);
@@ -1135,7 +1191,8 @@ impl App {
                 f.apply(&mut tree);
             }
             if inp.p_pressed {
-                let id = self.create_tree(&tree);
+                let up = hover_frame.as_ref().map_or(normal, |(_, f)| f.rot * Vec3::Y);
+                let id = self.create_tree(&tree, up, now);
                 self.expanded.remove(&id);
                 self.reroll_stamp();
             } else {
@@ -1156,6 +1213,7 @@ impl App {
             }
         };
         self.cursor_frame = frame;
+        let frame_up = frame.map_or(Vec3::Y, |f| f.rot * Vec3::Y);
         // In a frame everything below happens in its own space: the face is the ground there.
         let (ro, rd) = frame.map_or((ro, rd), |f| (f.local(ro), f.local_dir(rd)));
         // The block can be drawn on any face: walls, ceilings and ramps.
@@ -1238,7 +1296,7 @@ impl App {
                     if inp.p_pressed && over {
                         match &wall {
                             Some(t) => {
-                                self.create_tree(t);
+                                self.create_tree(t, frame_up, now);
                                 self.wall_from = Some((pt, y, frame));
                                 self.lift = None;
                             }
@@ -1281,7 +1339,7 @@ impl App {
                         self.drag = Drag::None;
                         self.lift = None;
                         if let Some(t) = &tree {
-                            let id = self.create_tree(t);
+                            let id = self.create_tree(t, plane.as_ref().map_or(frame_up, |pl| pl.n), now);
                             self.expanded.remove(&id);
                         }
                     } else if let Some(t) = &tree {
@@ -1456,43 +1514,54 @@ impl App {
             self.flat = flat;
             self.walk_root = self.edit_root;
         }
+        // A part being animated is drawn with the selected ones, every frame.
+        self.dirty |= std::mem::take(&mut self.fx.started);
         let do_static = self.dirty;
-        let do_dyn = self.dirty || self.dirty_dyn || !self.preview.is_empty() || self.preview_drawn;
+        let do_dyn = self.dirty || self.dirty_dyn || self.fx.moving() || !self.preview.is_empty() || self.preview_drawn;
         if !do_static && !do_dyn {
             return;
         }
         let t = self.theme();
-        let mut bufs: [MeshBuf; 4] = Default::default();
+        let mut bufs: [MeshBuf; render::BATCHES] = Default::default();
         // Polygon edges of the static and of the selected parts.
         let wire_on = self.cfg.wireframe;
         let mut wire: [Vec<Seg>; 2] = Default::default();
         for f in &self.flat {
-            if (f.selected && !do_dyn) || (!f.selected && !do_static) {
+            let xf = self.fx.xf(f.id, now);
+            let moves = f.selected || xf.is_some();
+            if (moves && !do_dyn) || (!moves && !do_static) {
                 continue;
             }
             let Some(p) = self.scene.part(f.id) else { continue };
-            let base = if f.selected { render::DYN_OPAQUE } else { render::STATIC_OPAQUE };
+            let base = if moves { render::DYN_OPAQUE } else { render::STATIC_OPAQUE };
             if wire_on {
-                push_wire(p, &mut wire[f.selected as usize]);
+                let out = &mut wire[moves as usize];
+                let from = out.len();
+                push_wire(p, out);
+                move_segs(out, from, xf);
             }
             if p.negative {
-                push_part(p, [255, 84, 84, if f.dim { 50 } else { 105 }], &mut bufs[base + 1]);
+                push_part(p, [255, 84, 84, if f.dim { 50 } else { 105 }], xf, &mut bufs[base + 1]);
             } else if f.dim {
                 // Outside the model being edited: faded toward the background color.
                 let bg = t.sky_bottom;
                 let mix = |a: u8, b: u8| ((a as u16 * 2 + b as u16 * 3) / 5) as u8;
-                push_part(p, [mix(p.color[0], bg.r()), mix(p.color[1], bg.g()), mix(p.color[2], bg.b()), 255], &mut bufs[base]);
+                push_part(p, [mix(p.color[0], bg.r()), mix(p.color[1], bg.g()), mix(p.color[2], bg.b()), 255], xf, &mut bufs[base]);
             } else {
-                push_part(p, rgba(p.color, 255), &mut bufs[base]);
+                push_part(p, rgba(p.color, 255), xf, &mut bufs[base]);
             }
         }
         if do_dyn {
             for p in &self.preview {
-                let c = if p.negative { [255, 84, 84, 120] } else { col(t.accent, 110) };
-                push_part(p, c, &mut bufs[render::DYN_ALPHA]);
+                let c = if p.negative { [255, 84, 84, 96] } else { col(t.accent, 54) };
+                push_part(p, c, None, &mut bufs[render::PREVIEW]);
+            }
+            for (p, m) in self.fx.ghosts(now) {
+                let (c, i) = if p.negative { ([255, 84, 84, 105], render::DYN_ALPHA) } else { (rgba(p.color, 255), render::DYN_OPAQUE) };
+                push_part(p, c, Some(m), &mut bufs[i]);
             }
         }
-        let [so, sa, d_o, da] = bufs;
+        let [so, sa, d_o, da, pre] = bufs;
         let [wire_static, wire_dyn] = wire;
         if let Ok(mut r) = self.renderer.lock() {
             if do_static {
@@ -1503,6 +1572,7 @@ impl App {
             if do_dyn {
                 r.pending[render::DYN_OPAQUE] = Some(d_o);
                 r.pending[render::DYN_ALPHA] = Some(da);
+                r.pending[render::PREVIEW] = Some(pre);
                 r.pending_wire[1] = Some(wire_dyn);
             }
         }
@@ -1514,7 +1584,7 @@ impl App {
         self.dirty_dyn = false;
     }
 
-    fn build_lines(&self, v: &Vp) -> Vec<Seg> {
+    fn build_lines(&self, v: &Vp, now: f64) -> Vec<Seg> {
         let t = self.theme();
         let mut out = Vec::new();
         let accent = col(t.accent, 255);
@@ -1531,7 +1601,9 @@ impl App {
                 match &n.kind {
                     Kind::Part(p) => {
                         if editing != Some(*id) {
+                            let from = out.len();
                             push_outline(&mut out, p, accent, 2.0);
+                            move_segs(&mut out, from, self.fx.xf(*id, now));
                         }
                     }
                     _ => {
@@ -1566,8 +1638,18 @@ impl App {
                 push_box(&mut out, (lo + hi) * 0.5, [Vec3::X, Vec3::Y, Vec3::Z], (hi - lo) * 0.5 + Vec3::splat(0.15), col(t.accent, 110), 1.2);
             }
         }
+        // The piece about to be placed: thin edges and marks at its corners.
         for p in &self.preview {
-            push_outline(&mut out, p, if p.negative { [255, 84, 84, 255] } else { accent }, 1.6);
+            let c = if p.negative { [255, 84, 84, 255] } else { accent };
+            push_outline(&mut out, p, c, 1.25);
+            if self.preview.len() == 1 {
+                push_corners(&mut out, p.pos, p.axes(), p.size * 0.5, c, 2.8);
+            }
+        }
+        if self.preview.len() > 1 {
+            if let Some((lo, hi)) = self.preview.iter().map(Part::aabb).reduce(|a, b| (a.0.min(b.0), a.1.max(b.1))) {
+                push_corners(&mut out, (lo + hi) * 0.5, [Vec3::X, Vec3::Y, Vec3::Z], (hi - lo) * 0.5, accent, 2.8);
+            }
         }
         // Doors and windows: the one under the mouse and the selected one.
         if let Some(p) = &self.hover_open {
@@ -1635,7 +1717,7 @@ impl App {
                 i.time,
             )
         });
-        let over = resp.hovered() && inp.pos.map_or(false, |p| rect.contains(p) && !self.overlay_rects.iter().any(|r| r.contains(p)));
+        let over = resp.hovered() && !self.wheel.busy() && inp.pos.map_or(false, |p| rect.contains(p) && !self.overlay_rects.iter().any(|r| r.contains(p)));
 
         let aspect = rect.width() / rect.height();
         let pre = Vp { rect, aspect, m: self.cam.view_proj(aspect) };
@@ -1677,11 +1759,34 @@ impl App {
             });
         }
 
+        let (moving, rested) = self.fx.tick(now);
+        // What has come to rest goes back to the batch it belongs to.
+        self.dirty |= rested;
         self.build_batches(now);
-        let lines = self.build_lines(&v);
+        let lines = self.build_lines(&v, now);
+
+        // Air: the weather fading in or out, the dust in it and the effects.
+        let (look, fading) = self.air.update(&self.cfg.weather, self.cfg.weather_on, self.shade, now);
+        let mut bits = Vec::new();
+        self.fx.draw(now, t.accent, &mut bits);
+        let focused = ui.input(|i| i.focused);
+        let floating = !self.cam.is_ortho() && {
+            if now - self.look_dist.1 > 0.2 {
+                self.look_dist = (self.scene_dist(self.cam.pos, self.cam.forward()).clamp(6.0, 600.0), now);
+            }
+            let (eye, fwd, r, u) = (self.cam.pos, self.cam.forward(), self.cam.right(), self.cam.up());
+            self.air.dust(&look, self.cfg.particles, eye, fwd, self.look_dist.0, r, u, now, &mut bits)
+        };
+        if moving || fading {
+            ui.ctx().request_repaint();
+        } else if floating && focused {
+            // Slow dust does not need more than this.
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
+        }
         let error = match self.renderer.lock() {
             Ok(mut r) => {
                 r.pending_lines = Some(lines);
+                r.pending_fx = Some(bits);
                 r.error.clone()
             }
             Err(_) => None,
@@ -1717,18 +1822,31 @@ impl App {
             tex_grid: self.cfg.tex_grid && !self.cfg.wireframe,
             wire: self.cfg.wireframe,
             light: self.light.filter(|_| self.cfg.shadows && !self.cam.is_ortho()),
+            shade: self.shade,
+            look,
+            fog_range: self.air.fog_range(look.haze),
+            edge_glow: {
+                let k = ui.ctx().animate_bool_with_time(egui::Id::new("mesh_edit_glow"), self.edit.is_some(), 0.25);
+                [0.95, 0.635, 0.36, 0.34 * k]
+            },
             px_per_stud: {
                 let h = rect.height() * ui.ctx().pixels_per_point();
                 if self.cam.is_ortho() { h / self.cam.ortho_h } else { h * 0.5 / (self.cam.fov * 0.5).tan() }
             },
             fog: {
                 let c = |a: u8, b: u8| (a as f32 + b as f32) / 510.0;
-                [c(t.sky_top.r(), t.sky_bottom.r()), c(t.sky_top.g(), t.sky_bottom.g()), c(t.sky_top.b(), t.sky_bottom.b()), if self.cam.is_ortho() { 0.0 } else { 0.28 }]
+                [c(t.sky_top.r(), t.sky_bottom.r()), c(t.sky_top.g(), t.sky_bottom.g()), c(t.sky_top.b(), t.sky_bottom.b()), if self.cam.is_ortho() { 0.0 } else { 0.28 * (1.0 - look.sky_a) }]
             },
             grid_origin,
             grid_u,
             grid_v,
-            grid_color: [t.grid.r() as f32 / 255.0, t.grid.g() as f32 / 255.0, t.grid.b() as f32 / 255.0, 0.42],
+            grid_color: {
+                // Over the sky of the weather the lines are a pale tint of its light.
+                let k = if self.cam.is_ortho() { 0.0 } else { look.sky_a };
+                let own = Vec3::new(t.grid.r() as f32, t.grid.g() as f32, t.grid.b() as f32) / 255.0;
+                let c = own.lerp(look.sky[1].lerp(Vec3::ONE, 0.35), k);
+                [c.x, c.y, c.z, 0.42]
+            },
             depth,
             grid_extent: if self.cam.is_ortho() { self.cam.ortho_h * aspect.max(1.0) * 1.6 } else { 900.0 },
         };
@@ -1868,58 +1986,8 @@ impl App {
         let glass = t.panel.gamma_multiply(0.94);
         let frame = egui::Frame::new().fill(glass).stroke(Stroke::new(1.0_f32, t.border)).corner_radius(10);
 
-        // The viewport is an island too: round its corners over the 3D image.
-        round_corners(ui.painter(), rect, panels::ISLAND_R as f32, t.backdrop(), t.border);
-
-        let r = Rect::from_min_size(rect.left_top() + vec2(10.0, 10.0), vec2(rect.width() - 20.0, 32.0));
-        let out = ui.allocate_new_ui(egui::UiBuilder::new().max_rect(r), |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                let views = frame
-                    .show(ui, |ui| {
-                        let views = [(View::Persp, "3D"), (View::Top, tr!("Plan", "Planta")), (View::Front, tr!("Front", "Frente")), (View::Side, tr!("Side", "Lado"))];
-                        if let Some(view) = panels::segmented(ui, t, "views", &views, self.cam.view, false, Color32::TRANSPARENT) {
-                            self.acts.push(Act::View(view));
-                        }
-                    })
-                    .response
-                    .rect;
-                // Next to the views: the polygon edges on and off.
-                let tip = self.tip(tr!("Wireframe: show the edges of every polygon", "Wireframe: mostrar as arestas de todos os polígonos"), Cmd::Wireframe);
-                let wire = frame
-                    .show(ui, |ui| {
-                        let mut on = self.cfg.wireframe;
-                        if panels::toggle_btn(ui, t, crate::icons::Icon::Wire, None, &mut on, &tip) {
-                            self.run_cmd(Cmd::Wireframe);
-                        }
-                    })
-                    .response
-                    .rect;
-                // And what a click on a model picks: the whole model or the part under the mouse.
-                let tip = self.tip(
-                    tr!(
-                        "Model parts: a click selects the part inside a model instead of the whole model. Alt + click does the opposite.",
-                        "Peças do modelo: o clique seleciona a peça dentro do modelo, e não o modelo inteiro. Alt + clique faz o contrário."
-                    ),
-                    Cmd::PickParts,
-                );
-                let pick = frame
-                    .show(ui, |ui| {
-                        let mut on = self.cfg.pick_parts;
-                        if panels::toggle_btn(ui, t, crate::icons::Icon::PickPart, None, &mut on, &tip) {
-                            self.run_cmd(Cmd::PickParts);
-                        }
-                    })
-                    .response
-                    .rect;
-                [views, wire, pick]
-            })
-            .inner
-        });
-        rects.extend(out.inner);
-
         // Centered at the top: what is being edited, with the way out.
-        let mut top = rect.top() + 10.0;
+        let mut top = self.shell.top;
         let pill = frame.inner_margin(egui::Margin::symmetric(8, 4));
         if self.edit_root != ROOT && self.scene.exists(self.edit_root) && rect.width() > 560.0 {
             let node = self.scene.node(self.edit_root);
@@ -1974,7 +2042,7 @@ impl App {
         if self.tool.is_layout() && !matches!(self.tool, Tool::Door | Tool::Window | Tool::Stamp) && matches!(self.cam.view, View::Front | View::Side) {
             let p = ui.painter_at(rect);
             let galley = p.layout_no_wrap(tr!("Draw in the 3D view or the Plan view", "Desenhe na vista 3D ou na Planta").to_string(), FontId::proportional(12.5), t.text);
-            let r = Rect::from_center_size(pos2(rect.center().x, rect.bottom() - 28.0), galley.size() + vec2(24.0, 12.0));
+            let r = Rect::from_center_size(pos2(rect.center().x, self.shell.stack_top - 28.0), galley.size() + vec2(24.0, 12.0));
             p.rect_filled(r, 9.0, glass);
             p.rect_stroke(r, 9.0, Stroke::new(1.0_f32, t.border), egui::StrokeKind::Inside);
             p.galley(r.center() - galley.size() * 0.5, galley, t.text);
@@ -1986,7 +2054,8 @@ impl App {
     /// that axis; clicking it again goes back to the 3D view.
     fn axis_gizmo(&mut self, ui: &mut egui::Ui, rect: Rect) -> Rect {
         let t = self.theme();
-        let c = rect.right_top() + vec2(-48.0, 48.0);
+        let side = if self.shell.right_open { crate::shell::PROPS_W + 8.0 } else { 0.0 };
+        let c = pos2(rect.right() - 50.0 - side, self.shell.top + 38.0);
         let area = Rect::from_center_size(c, vec2(76.0, 76.0));
         if rect.width() < 420.0 || rect.height() < 220.0 {
             return Rect::NOTHING;
@@ -2044,7 +2113,7 @@ fn centered_pill(ui: &mut egui::Ui, rect: Rect, frame: egui::Frame, key: &str, t
 
 /// Covers the four corners of `rect` with the backdrop color, leaving a
 /// rounded rectangle, and outlines it.
-fn round_corners(p: &egui::Painter, rect: Rect, r: f32, bg: Color32, border: Color32) {
+pub fn round_corners(p: &egui::Painter, rect: Rect, r: f32, bg: Color32, border: Color32) {
     let mut m = egui::Mesh::default();
     for (corner, sx, sy) in [(rect.left_top(), 1.0, 1.0), (rect.right_top(), -1.0, 1.0), (rect.right_bottom(), -1.0, -1.0), (rect.left_bottom(), 1.0, -1.0)] {
         let center = corner + vec2(sx * r, sy * r);

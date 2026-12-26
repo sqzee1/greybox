@@ -1,0 +1,2 @@
+elastico.ogg and elastico_solta.ogg in this folder are NOT covered by the MIT license.
+Non-commercial use only; do not redistribute separately.

@@ -7,6 +7,7 @@ use crate::presets::{self, Preset};
 use crate::render::Renderer;
 use crate::scene::*;
 use crate::viewport::Drag;
+use crate::weather::{Air, Shade, WEATHERS};
 use crate::{csg, export, layout, theme};
 use eframe::egui;
 use glam::{Quat, Vec3};
@@ -42,8 +43,8 @@ impl Tool {
     pub fn hint(self) -> &'static str {
         match self {
             Tool::Select => tr!(
-                "Click to select · drag a part to move it over surfaces ({align}: take the rotation of the part under it) · drag on empty space for box selection · double-click enters the model",
-                "Clique para selecionar · arraste uma peça para movê-la sobre as superfícies ({align}: pega a rotação da peça embaixo) · arraste no vazio para seleção em caixa · duplo clique entra no modelo",
+                "Click to select · drag a part to move it over surfaces · {align} while dragging takes the rotation of the part under it · drag on empty space for box selection · double-click enters the model",
+                "Clique para selecionar · arraste uma peça para movê-la sobre as superfícies · {align} ao arrastar pega a rotação da peça embaixo · arraste no vazio para seleção em caixa · duplo clique entra no modelo",
             ),
             Tool::Move => tr!("Drag the arrows to move along an axis · Shift/Ctrl+click adds to the selection", "Arraste as setas para mover no eixo · Shift/Ctrl+clique soma à seleção"),
             Tool::Scale => tr!(
@@ -148,12 +149,12 @@ pub enum Act {
     SavePreset,
     /// Picks a preset and activates the place-preset tool.
     Stamp(usize),
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum LeftTab {
-    Create,
-    Presets,
+    Shade(Shade),
+    /// Index in the list of weathers, or none to turn it off.
+    Weather(Option<usize>),
+    /// Weather and music window, at one of its tabs.
+    Ambience(usize),
+    Library,
 }
 
 /// Settings window (open tab and shortcut being recorded).
@@ -270,13 +271,31 @@ pub struct App {
 
     pub keys: Keymap,
     pub settings: Option<SettingsDlg>,
-    pub left_tab: LeftTab,
     pub presets: Vec<Preset>,
     pub preset_sel: Option<usize>,
     pub stamp_seed: u64,
     pub stamp_yaw: i32,
     /// Height adjustment in progress: locked point and height before snapping.
     pub lift: Option<(Vec3, f32)>,
+
+    pub audio: crate::audio::Audio,
+    pub albums: Vec<crate::audio::Album>,
+    pub fx: crate::fx::Fx,
+    pub air: Air,
+    pub shade: Shade,
+    /// Distance from the camera to what is in the middle of the view, and
+    /// when it was last measured.
+    pub look_dist: (f32, f64),
+    pub feel: crate::feel::Feel,
+    pub wheel: crate::wheel::Wheel,
+    /// Preset library open, and the tab of the weather and music window.
+    pub library: bool,
+    pub ambience: Option<usize>,
+    pub shell: crate::shell::Shell,
+    /// Rows listed in the explorer, which is as tall as them.
+    pub explorer_rows: usize,
+    /// Thumbnails of the presets, by what they look like.
+    pub thumbs: std::cell::RefCell<std::collections::HashMap<u64, Rc<crate::art::Thumb>>>,
 
     script: Option<crate::devscript::Script>,
 }
@@ -288,6 +307,11 @@ impl App {
         theme::install_fonts(&cc.egui_ctx);
         theme::apply(&cc.egui_ctx, &theme::THEMES[theme]);
         let keys = Keymap::load(&cfg.keys);
+        let shade = Shade::from_id(&cfg.shade);
+        let air = Air::new(&cfg.weather, cfg.weather_on, shade);
+        let fx = crate::fx::Fx::new(cfg.effects);
+        // Scripted tests are silent.
+        let audio = crate::audio::Audio::new(std::env::var_os("GREYBOX_SCRIPT").is_some());
         let mut app = App {
             scene: Scene::new(),
             undo: Vec::new(),
@@ -340,12 +364,24 @@ impl App {
             acts: Vec::new(),
             keys,
             settings: None,
-            left_tab: LeftTab::Create,
             presets: presets::load(),
             preset_sel: None,
             stamp_seed: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(7, |d| d.as_nanos() as u64),
             stamp_yaw: 0,
             lift: None,
+            audio,
+            albums: crate::audio::albums(),
+            fx,
+            air,
+            shade,
+            look_dist: (40.0, f64::NEG_INFINITY),
+            feel: Default::default(),
+            wheel: Default::default(),
+            library: false,
+            ambience: None,
+            shell: Default::default(),
+            explorer_rows: 0,
+            thumbs: Default::default(),
             script: std::env::var("GREYBOX_SCRIPT").ok().and_then(|p| crate::devscript::Script::load(&p)),
         };
         if let Some(p) = open {
@@ -353,6 +389,7 @@ impl App {
         } else if std::env::var_os("GREYBOX_DEMO").is_some() {
             app.load_demo();
         }
+        app.start_music();
         app
     }
 
@@ -436,7 +473,7 @@ impl App {
         self.touch();
     }
 
-    fn undo(&mut self) {
+    pub fn undo(&mut self) {
         while let Some(s) = self.undo.pop() {
             if s.same_as(&self.scene) {
                 continue;
@@ -961,6 +998,8 @@ impl App {
     pub fn escape(&mut self) {
         if self.settings.is_some() {
             self.settings = None;
+        } else if self.ambience.is_some() {
+            self.ambience = None;
         } else if self.show_help {
             self.show_help = false;
         } else if self.export_dlg.is_some() {
@@ -975,6 +1014,8 @@ impl App {
             self.exit_edit();
         } else if self.tool != Tool::Select {
             self.tool = Tool::Select;
+        } else if self.library {
+            self.library = false;
         } else if !self.sel.is_empty() {
             self.set_sel(Vec::new());
         } else if self.edit_root != ROOT {
@@ -1015,12 +1056,12 @@ impl App {
             Some(p) => {
                 self.presets.push(p);
                 self.preset_sel = Some(self.presets.len() - 1);
-                self.left_tab = LeftTab::Presets;
+                self.library = true;
                 presets::save(&self.presets);
                 self.say(
                     trf!(
-                        "Preset \"{name}\" saved · pick it in the Presets tab and click in the scene to place it",
-                        "Preset \"{name}\" salvo · escolha-o na aba Presets e clique na cena para colocar"
+                        "Preset \"{name}\" saved · pick it in the library and click in the scene to place it",
+                        "Preset \"{name}\" salvo · escolha-o na biblioteca e clique na cena para colocar"
                     ),
                     false,
                     now,
@@ -1101,6 +1142,8 @@ impl App {
         self.expanded.clear();
         self.after_restore();
         self.modified = false;
+        self.fx.clear();
+        self.feel.settle();
     }
 
     fn load_demo(&mut self) {
@@ -1299,8 +1342,14 @@ impl App {
         }
     }
 
-    pub fn act(&mut self, a: Act, ctx: &egui::Context) {
+    fn act(&mut self, a: Act, ctx: &egui::Context) {
         let now = ctx.input(|i| i.time);
+        let before = self.scene.clone();
+        self.act_now(a, ctx, now);
+        self.answer(a, &before, now);
+    }
+
+    fn act_now(&mut self, a: Act, ctx: &egui::Context, now: f64) {
         match a {
             Act::New => self.guarded(Confirm::New, ctx),
             Act::Open => self.guarded(Confirm::Open, ctx),
@@ -1375,6 +1424,26 @@ impl App {
                     self.set_tool(Tool::Stamp);
                 }
             }
+            Act::Shade(s) => {
+                self.shade = s;
+                self.cfg.shade = s.id().into();
+                self.cfg.save();
+            }
+            Act::Weather(w) => {
+                self.cfg.weather_on = w.is_some();
+                if let Some(w) = w.and_then(|i| WEATHERS.get(i)) {
+                    self.cfg.weather = w.id.into();
+                }
+                self.cfg.save();
+            }
+            Act::Ambience(tab) => {
+                self.ambience = if self.ambience == Some(tab) { None } else { Some(tab) };
+                if self.ambience.is_some() {
+                    // The folder may have new files in it.
+                    self.refresh_music();
+                }
+            }
+            Act::Library => self.library = !self.library,
         }
     }
 
@@ -1443,6 +1512,15 @@ impl App {
             Cmd::ToggleView => Act::View(if self.cam.view == View::Top { View::Persp } else { View::Top }),
             Cmd::ViewFront => Act::View(View::Front),
             Cmd::ViewSide => Act::View(View::Side),
+            // The wheels open while the key is held (see wheel.rs).
+            Cmd::BuildWheel => return,
+            Cmd::Library => Act::Library,
+            Cmd::Ambience => Act::Ambience(self.ambience.unwrap_or(0)),
+            Cmd::Explorer => {
+                self.cfg.show_explorer = !self.cfg.show_explorer;
+                self.cfg.save();
+                return;
+            }
             Cmd::Wireframe => {
                 self.cfg.wireframe = !self.cfg.wireframe;
                 self.cfg.save();
@@ -1469,7 +1547,9 @@ impl App {
 
     fn shortcuts(&mut self, ctx: &egui::Context) {
         // Typing in a field or recording a new shortcut: nothing fires.
-        if ctx.wants_keyboard_input() || self.settings.as_ref().map_or(false, |s| s.capture.is_some()) {
+        let busy = ctx.wants_keyboard_input() || self.settings.as_ref().map_or(false, |s| s.capture.is_some());
+        // The keys that open a wheel, and every key while one is open, are its own.
+        if self.wheel_keys(ctx, busy) || busy {
             return;
         }
         let mut cmds = Vec::new();
@@ -1479,7 +1559,10 @@ impl App {
                 match e {
                     egui::Event::Key { key, pressed: true, modifiers, .. } => {
                         if let Some(c) = self.keys.find(Combo::from_event(*key, *modifiers)) {
-                            cmds.push(c);
+                            // A tap of this one is only known when the key goes up.
+                            if c != Cmd::Wireframe || modifiers.any() {
+                                cmds.push(c);
+                            }
                         }
                     }
                     egui::Event::Copy => acts.push(Act::Copy),
@@ -1540,6 +1623,9 @@ impl App {
             let _ = std::fs::write(path, out);
         }
         if script.quit && script.shots.is_empty() {
+            if !self.allow_close {
+                println!("sounds: {:?}", self.audio.log);
+            }
             self.allow_close = true;
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
@@ -1559,13 +1645,12 @@ impl eframe::App for App {
 
         self.shortcuts(ctx);
         self.drop_files(ctx, now);
-        self.top_panel(ctx);
-        self.status_bar(ctx);
-        self.left_panel(ctx);
-        self.right_panel(ctx);
-        let backdrop = self.theme().backdrop();
-        egui::CentralPanel::default().frame(egui::Frame::new().fill(backdrop)).show(ctx, |ui| self.viewport(ui));
+        self.shell_metrics(ctx);
+        egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| self.viewport(ui));
+        self.shell(ctx);
         self.windows(ctx);
+        self.ambience_window(ctx);
+        self.wheel_ui(ctx);
 
         let acts = std::mem::take(&mut self.acts);
         if !acts.is_empty() {
@@ -1577,6 +1662,8 @@ impl eframe::App for App {
         if !ctx.is_using_pointer() && !ctx.wants_keyboard_input() {
             self.prop_session = false;
         }
+        let mouse_down = ctx.input(|i| i.pointer.any_down());
+        self.feedback(now, mouse_down);
         self.update_title(ctx);
         self.script_hook(ctx);
     }
@@ -1588,6 +1675,7 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.keep_track();
         self.cfg.save();
     }
 }

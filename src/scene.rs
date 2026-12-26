@@ -394,6 +394,22 @@ impl Scene {
         Scene { nodes: vec![Some(Rc::new(root))] }
     }
 
+    /// Visible parts that came, went and changed since `old`.
+    pub fn diff(&self, old: &Scene) -> (Vec<Id>, Vec<Id>, Vec<Id>) {
+        let (mut came, mut went, mut changed) = (Vec::new(), Vec::new(), Vec::new());
+        for i in 0..self.nodes.len().max(old.nodes.len()) {
+            let (a, b) = (old.nodes.get(i).and_then(Option::as_ref), self.nodes.get(i).and_then(Option::as_ref));
+            let part = |n: Option<&Rc<Node>>| n.map_or(false, |n| n.visible && matches!(n.kind, Kind::Part(_)));
+            match (part(a), part(b)) {
+                (false, true) => came.push(i as Id),
+                (true, false) => went.push(i as Id),
+                (true, true) if !Rc::ptr_eq(a.unwrap(), b.unwrap()) => changed.push(i as Id),
+                _ => {}
+            }
+        }
+        (came, went, changed)
+    }
+
     pub fn exists(&self, id: Id) -> bool {
         self.nodes.get(id as usize).map_or(false, |n| n.is_some())
     }

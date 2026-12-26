@@ -33,6 +33,26 @@ pub struct Config {
     pub language: String,
     /// Roblox asset id of the grid image, put on the parts of an .rbxm export.
     pub rbx_texture: String,
+    /// Sky, light and air over the scene; off keeps the plain colors of the theme.
+    pub weather_on: bool,
+    pub weather: String,
+    /// Dust floating in the air of the weather.
+    pub particles: bool,
+    /// How the parts are drawn (see `weather::Shade`).
+    pub shade: String,
+    /// Pieces drop in, throw dust and shrink away.
+    pub effects: bool,
+    pub sfx_on: bool,
+    pub sfx_volume: f32,
+    pub music_on: bool,
+    pub music_volume: f32,
+    pub music_album: String,
+    pub music_track: usize,
+    /// Pieces kept in the favorites of the build wheel, and the last one used.
+    pub favorites: Vec<String>,
+    pub last_piece: String,
+    pub show_explorer: bool,
+    pub explorer_w: f32,
 }
 
 impl Default for Config {
@@ -55,6 +75,21 @@ impl Default for Config {
             keys: BTreeMap::new(),
             language: "en".into(),
             rbx_texture: String::new(),
+            weather_on: true,
+            weather: "day".into(),
+            particles: true,
+            shade: "normal".into(),
+            effects: true,
+            sfx_on: true,
+            sfx_volume: 0.6,
+            music_on: true,
+            music_volume: 0.5,
+            music_album: crate::audio::AUTUMN.into(),
+            music_track: 0,
+            favorites: Vec::new(),
+            last_piece: "block".into(),
+            show_explorer: true,
+            explorer_w: 248.0,
         }
     }
 }

@@ -1,20 +1,17 @@
-//! Interface panels: menus, toolbar, the piece palette, explorer,
-//! properties, status bar and windows.
+//! Interface: shared widgets, menus, the explorer, properties and windows.
+//! Where the panels go is decided in `shell.rs`.
 
-use crate::app::{Act, App, LeftTab, Tool};
+use crate::app::{Act, App, Tool};
 use crate::camera::View;
 use crate::export::Format;
 use crate::icons::{self, Icon};
 use crate::keys::{self, Cmd, Combo, CMDS};
-use crate::presets::{self, Rand};
 use crate::scene::*;
 use crate::theme::{self, mix, semibold, Theme};
 use eframe::egui::{self, pos2, vec2, Align2, Color32, FontId, Rect, Sense, Stroke, StrokeKind};
 use glam::{EulerRot, Quat, Vec3};
 
-const ROW_H: f32 = 24.0;
-/// Gap between the islands (panels) and around the window edge.
-pub const GAP: i8 = 6;
+pub const ROW_H: f32 = 24.0;
 /// Corner radius of the islands.
 pub const ISLAND_R: u8 = 10;
 
@@ -37,7 +34,7 @@ pub const PALETTE: [[u8; 3]; 16] = [
     [60, 120, 80],
 ];
 
-fn rgb(c: [u8; 3]) -> Color32 {
+pub fn rgb(c: [u8; 3]) -> Color32 {
     Color32::from_rgb(c[0], c[1], c[2])
 }
 
@@ -46,12 +43,7 @@ pub fn semi(text: impl Into<String>, size: f32) -> egui::RichText {
     egui::RichText::new(text).font(FontId::new(size, semibold()))
 }
 
-/// A panel: a rounded card in the panel color, sitting on the backdrop.
-pub fn island(t: &Theme) -> egui::Frame {
-    egui::Frame::new().fill(t.panel).corner_radius(ISLAND_R).inner_margin(egui::Margin::same(9))
-}
-
-fn item(ui: &mut egui::Ui, label: &str, shortcut: &str, enabled: bool) -> bool {
+pub fn item(ui: &mut egui::Ui, label: &str, shortcut: &str, enabled: bool) -> bool {
     let clicked = ui.add_enabled(enabled, egui::Button::new(label).shortcut_text(shortcut)).clicked();
     if clicked {
         ui.close_menu();
@@ -74,7 +66,7 @@ fn label_galley(ui: &egui::Ui, label: Option<&str>) -> Option<std::sync::Arc<egu
 }
 
 /// Toolbar button: an icon, a label when there is room, filled with the accent color when selected.
-fn tool_btn(ui: &mut egui::Ui, t: &Theme, icon: Icon, label: Option<&str>, selected: bool, tip: &str) -> bool {
+pub fn tool_btn(ui: &mut egui::Ui, t: &Theme, icon: Icon, label: Option<&str>, selected: bool, tip: &str) -> bool {
     let galley = label_galley(ui, label);
     let w = galley.as_ref().map_or(30.0, |g| g.size().x + 36.0);
     let (rect, resp) = ui.allocate_exact_size(vec2(w, 30.0), Sense::click());
@@ -86,7 +78,7 @@ fn tool_btn(ui: &mut egui::Ui, t: &Theme, icon: Icon, label: Option<&str>, selec
 
 /// Toolbar action: greyed out while the selection gives it nothing to do
 /// (the tooltip then says what to select).
-fn action_btn(ui: &mut egui::Ui, t: &Theme, icon: Icon, label: Option<&str>, enabled: bool, tip: &str) -> bool {
+pub fn action_btn(ui: &mut egui::Ui, t: &Theme, icon: Icon, label: Option<&str>, enabled: bool, tip: &str) -> bool {
     let galley = label_galley(ui, label);
     let w = galley.as_ref().map_or(30.0, |g| g.size().x + 36.0);
     let (rect, resp) = ui.allocate_exact_size(vec2(w, 30.0), Sense::click());
@@ -140,22 +132,6 @@ pub fn accent_btn(ui: &mut egui::Ui, t: &Theme, icon: Option<Icon>, label: &str)
     resp
 }
 
-/// One group of toolbar buttons, on its own island.
-fn bar_group<R>(ui: &mut egui::Ui, t: &Theme, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
-    egui::Frame::new()
-        .fill(t.panel)
-        .corner_radius(ISLAND_R)
-        .inner_margin(egui::Margin::same(3))
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 2.0;
-                add(ui)
-            })
-            .inner
-        })
-        .inner
-}
-
 /// Segmented control: one pill where the current choice is filled with the
 /// accent color. `fill` stretches it over the available width.
 pub fn segmented<T: Copy + PartialEq>(ui: &mut egui::Ui, t: &Theme, salt: &str, items: &[(T, &str)], current: T, fill: bool, bg: Color32) -> Option<T> {
@@ -189,7 +165,7 @@ pub fn segmented<T: Copy + PartialEq>(ui: &mut egui::Ui, t: &Theme, salt: &str, 
     picked
 }
 
-fn sep(ui: &mut egui::Ui, t: &Theme) {
+pub fn sep(ui: &mut egui::Ui, t: &Theme) {
     let (rect, _) = ui.allocate_exact_size(vec2(7.0, 30.0), Sense::hover());
     ui.painter().line_segment([pos2(rect.center().x, rect.top() + 7.0), pos2(rect.center().x, rect.bottom() - 7.0)], Stroke::new(1.0_f32, t.border));
 }
@@ -231,7 +207,7 @@ pub fn parse_color(text: &str) -> Option<[u8; 3]> {
 }
 
 /// Text box with the color as hex; paste or type a color and press Enter to apply it.
-fn color_field(ui: &mut egui::Ui, salt: &str, current: [u8; 3]) -> Option<[u8; 3]> {
+pub fn color_field(ui: &mut egui::Ui, salt: &str, current: [u8; 3]) -> Option<[u8; 3]> {
     let id = ui.make_persistent_id(salt);
     let shown = format!("#{:02X}{:02X}{:02X}", current[0], current[1], current[2]);
     let mut text = ui.data_mut(|d| d.get_temp::<String>(id)).unwrap_or_else(|| shown.clone());
@@ -257,7 +233,7 @@ fn color_field(ui: &mut egui::Ui, salt: &str, current: [u8; 3]) -> Option<[u8; 3
 }
 
 /// The quick colors, eight per row, sized to the width available.
-fn palette_grid(ui: &mut egui::Ui, t: &Theme, current: [u8; 3]) -> Option<[u8; 3]> {
+pub fn palette_grid(ui: &mut egui::Ui, t: &Theme, current: [u8; 3]) -> Option<[u8; 3]> {
     let gap = 4.0;
     let size = ((ui.available_width() - gap * 7.0) / 8.0).floor().clamp(14.0, 24.0);
     let mut picked = None;
@@ -286,28 +262,55 @@ fn swatch(ui: &mut egui::Ui, t: &Theme, c: [u8; 3], current: bool, size: f32) ->
 }
 
 /// Row with three numbers (X, Y, Z) underlined in the axis colors.
-fn xyz_row(ui: &mut egui::Ui, label: &str, v: &mut [f32; 3], range: std::ops::RangeInclusive<f32>, speed: f32, suffix: &str) -> bool {
+/// Height of a number field.
+pub const FIELD_H: f32 = 27.0;
+
+/// A row as tall as a number field from the start, so labels and fields share
+/// the same center line.
+pub fn row<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    ui.scope(|ui| {
+        ui.spacing_mut().interact_size.y = FIELD_H;
+        ui.horizontal(add).inner
+    })
+    .inner
+}
+
+/// Text centered on the line of the fields next to it. `width` is the column
+/// it takes, or none for as much as it needs.
+pub fn field_label(ui: &mut egui::Ui, text: egui::RichText, width: Option<f32>, color: Color32) {
+    let galley = egui::WidgetText::from(text.color(color)).into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, egui::TextStyle::Body);
+    let (r, _) = ui.allocate_exact_size(vec2(width.unwrap_or(galley.size().x), FIELD_H), Sense::hover());
+    ui.painter().galley(pos2(r.left(), r.center().y - galley.size().y * 0.5), galley, color);
+}
+
+pub fn xyz_row(ui: &mut egui::Ui, label: &str, v: &mut [f32; 3], range: std::ops::RangeInclusive<f32>, speed: f32, suffix: &str) -> bool {
+    xyz_fields(ui, label, 80.0, v, range, speed, suffix, 2)
+}
+
+/// Name and three number fields. `left` is the width of the name's column.
+#[allow(clippy::too_many_arguments)]
+fn xyz_fields(ui: &mut egui::Ui, label: &str, left: f32, v: &mut [f32; 3], range: std::ops::RangeInclusive<f32>, speed: f32, suffix: &str, decimals: usize) -> bool {
     let mut changed = false;
-    ui.horizontal(|ui| {
-        ui.add_sized([74.0, 20.0], egui::Label::new(egui::RichText::new(label).size(12.5)).halign(egui::Align::LEFT));
-        let w = ((ui.available_width() - 12.0) / 3.0).max(36.0);
-        for (i, c) in [(0, Color32::from_rgb(229, 72, 77)), (1, Color32::from_rgb(70, 167, 88)), (2, Color32::from_rgb(62, 139, 255))] {
-            let r = ui.add_sized([w, 20.0], egui::DragValue::new(&mut v[i]).speed(speed).range(range.clone()).suffix(suffix).max_decimals(2));
-            ui.painter().line_segment([r.rect.left_bottom() + vec2(3.0, 0.0), r.rect.right_bottom() - vec2(3.0, 0.0)], Stroke::new(1.5_f32, c));
-            changed |= r.changed();
-        }
-    });
+    let (all, _) = ui.allocate_exact_size(vec2(ui.available_width(), FIELD_H), Sense::hover());
+    ui.painter().text(pos2(all.left(), all.center().y), Align2::LEFT_CENTER, label, FontId::proportional(12.5), ui.visuals().text_color());
+    let w = ((all.width() - left - 12.0) / 3.0).max(36.0);
+    for (i, c) in [(0, Color32::from_rgb(229, 72, 77)), (1, Color32::from_rgb(70, 167, 88)), (2, Color32::from_rgb(62, 139, 255))] {
+        let at = Rect::from_min_size(pos2(all.left() + left + i as f32 * (w + 6.0), all.top()), vec2(w, FIELD_H - 2.0));
+        let r = ui.put(at, egui::DragValue::new(&mut v[i]).speed(speed).range(range.clone()).suffix(suffix).max_decimals(decimals));
+        ui.painter().line_segment([at.left_bottom() + vec2(4.0, 0.0), at.right_bottom() - vec2(4.0, 0.0)], Stroke::new(1.5_f32, c));
+        changed |= r.changed();
+    }
     changed
 }
 
-fn section(ui: &mut egui::Ui, t: &Theme, title: &str) {
+pub fn section(ui: &mut egui::Ui, t: &Theme, title: &str) {
     ui.add_space(8.0);
     ui.label(semi(title, 10.5).color(t.text_dim).extra_letter_spacing(0.7));
     ui.add_space(2.0);
 }
 
 /// Header of a panel: its title and, on the right, whatever `add` puts there.
-fn panel_title(ui: &mut egui::Ui, t: &Theme, title: &str, add: impl FnOnce(&mut egui::Ui)) {
+pub fn panel_title(ui: &mut egui::Ui, t: &Theme, title: &str, add: impl FnOnce(&mut egui::Ui)) {
     ui.horizontal(|ui| {
         ui.set_min_height(22.0);
         ui.label(semi(title, 13.0).color(t.text));
@@ -315,39 +318,14 @@ fn panel_title(ui: &mut egui::Ui, t: &Theme, title: &str, add: impl FnOnce(&mut 
     });
 }
 
-/// One piece in the palette: icon on top, name below.
-struct Tile {
-    icon: Icon,
-    label: &'static str,
-    tip: &'static str,
-    tool: Tool,
-    cmd: Option<Cmd>,
-    active: bool,
-}
-
-fn tile(ui: &mut egui::Ui, t: &Theme, tl: &Tile, w: f32, tip: &str) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(vec2(w, 62.0), Sense::click());
-    let hov = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), 0.12);
-    let (bg, fg, sub) = if tl.active { (t.accent, t.on_accent, t.on_accent) } else { (mix(t.card(), t.hover, hov), t.text, mix(t.text_dim, t.text, hov)) };
-    let p = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
-    p.rect_filled(rect, 9.0, bg);
-    if !tl.active {
-        let edge = if t.dark { mix(Color32::TRANSPARENT, t.accent, hov * 0.7) } else { mix(t.border, t.accent, hov) };
-        p.rect_stroke(rect, 9.0, Stroke::new(1.0_f32, edge), StrokeKind::Inside);
-    }
-    icons::paint(&p, Rect::from_center_size(pos2(rect.center().x, rect.top() + 24.0), vec2(24.0, 24.0)), tl.icon, fg);
-    p.text(pos2(rect.center().x, rect.bottom() - 12.0), Align2::CENTER_CENTER, tl.label, FontId::proportional(11.5), sub);
-    resp.on_hover_text(tip)
-}
-
 /// Content of a scrolling panel, leaving a strip on the right for the
 /// scroll bar so it never covers a control.
-fn scroll_body(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
+pub fn scroll_body(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
     egui::Frame::new().inner_margin(egui::Margin { left: 0, right: 7, top: 0, bottom: 0 }).show(ui, add);
 }
 
 /// Small square icon button for panel headers.
-fn mini_btn(ui: &mut egui::Ui, t: &Theme, icon: Icon, tip: &str) -> bool {
+pub fn mini_btn(ui: &mut egui::Ui, t: &Theme, icon: Icon, tip: &str) -> bool {
     let (rect, resp) = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::click());
     let (bg, fg) = if resp.hovered() { (t.hover, t.text) } else { (Color32::TRANSPARENT, t.text_dim) };
     ui.painter().rect_filled(rect, 6.0, bg);
@@ -356,48 +334,6 @@ fn mini_btn(ui: &mut egui::Ui, t: &Theme, icon: Icon, tip: &str) -> bool {
 }
 
 impl App {
-    // ---- top ---------------------------------------------------------------
-
-    pub fn top_panel(&mut self, ctx: &egui::Context) {
-        let t = self.theme();
-        egui::TopBottomPanel::top("top")
-            .show_separator_line(false)
-            .frame(egui::Frame::new().fill(t.backdrop()).inner_margin(egui::Margin { left: GAP + 2, right: GAP, top: 5, bottom: GAP }))
-            .show(ctx, |ui| {
-                egui::menu::bar(ui, |ui| self.menu_row(ui));
-                ui.add_space(3.0);
-                // A fixed row height keeps the groups on both sides level.
-                ui.allocate_ui_with_layout(vec2(ui.available_width(), 36.0), egui::Layout::right_to_left(egui::Align::Center), |ui| self.toolbar(ui));
-            });
-    }
-
-    /// Brand, menus and, on the right, the open file and the export button.
-    fn menu_row(&mut self, ui: &mut egui::Ui) {
-        let t = self.theme();
-        let (mark, _) = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::hover());
-        ui.painter().rect_filled(mark.shrink(1.0), 6.0, t.accent);
-        icons::paint(ui.painter(), mark.shrink(5.0), Icon::Block, t.on_accent);
-        ui.label(semi("Greybox", 13.5).color(t.text));
-        ui.add_space(8.0);
-        self.menus(ui);
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let tip = self.tip(tr!("Export the scene to FBX, glTF, OBJ or Roblox (.rbxm)", "Exportar a cena para FBX, glTF, OBJ ou Roblox (.rbxm)"), Cmd::Export);
-            if accent_btn(ui, t, Some(Icon::Export), tr!("Export", "Exportar")).on_hover_text(tip).clicked() {
-                self.run_cmd(Cmd::Export);
-            }
-            ui.add_space(6.0);
-            let name = self
-                .path
-                .as_ref()
-                .and_then(|p| p.file_name().map(|s| s.to_string_lossy().to_string()))
-                .unwrap_or_else(|| tr!("Untitled", "Sem título").to_string());
-            if self.modified {
-                ui.label(egui::RichText::new("●").size(9.0).color(t.accent)).on_hover_text(tr!("Unsaved changes", "Alterações não salvas"));
-            }
-            ui.add(egui::Label::new(egui::RichText::new(name).size(12.5).color(t.text_dim)).truncate());
-        });
-    }
-
     /// Menu item bound to a command: shows the current shortcut and runs it on click.
     fn mi(&mut self, ui: &mut egui::Ui, label: &str, cmd: Cmd, enabled: bool) {
         let key = self.keys.text(cmd);
@@ -406,7 +342,7 @@ impl App {
         }
     }
 
-    fn menus(&mut self, ui: &mut egui::Ui) {
+    pub fn menus(&mut self, ui: &mut egui::Ui) {
         let has_sel = !self.sel.is_empty();
         ui.menu_button(tr!("File", "Arquivo"), |ui| {
             ui.set_min_width(240.0);
@@ -476,23 +412,12 @@ impl App {
             ui.separator();
             self.mi(ui, tr!("Focus on Selection", "Focar na seleção"), Cmd::Focus, true);
             ui.separator();
-            let wire = self.tip(tr!("Wireframe", "Wireframe"), Cmd::Wireframe);
-            let shadows = self.tip(tr!("Shadows and soft shading", "Sombras e sombreado suave"), Cmd::Shadows);
-            let mut changed = false;
-            if ui.checkbox(&mut self.cfg.wireframe, wire).on_hover_text(tr!("Shows the edges of every polygon over the parts", "Mostra as arestas de todos os polígonos sobre as peças")).changed() {
-                // The edges are built together with the parts.
-                self.dirty = true;
-                changed = true;
-            }
-            changed |= ui
-                .checkbox(&mut self.cfg.shadows, shadows)
-                .on_hover_text(tr!("Sun shadows and soft shade where parts meet. Turn off on slow computers.", "Sombras do sol e sombreado suave onde as peças se encontram. Desligue em computadores lentos."))
-                .changed();
-            changed |= ui.checkbox(&mut self.cfg.show_grid, tr!("Ground grid", "Grade do chão")).changed();
-            changed |= ui.checkbox(&mut self.cfg.tex_grid, tr!("Grid texture on parts", "Textura de grade nas peças")).changed();
-            if changed {
-                self.cfg.save();
-            }
+            self.mi(ui, tr!("Explorer", "Explorador"), Cmd::Explorer, true);
+            self.mi(ui, tr!("Weather and Music…", "Clima e música…"), Cmd::Ambience, true);
+            ui.menu_button(tr!("View Mode", "Modo de vista"), |ui| {
+                ui.set_min_width(220.0);
+                self.shade_items(ui);
+            });
             ui.separator();
             ui.menu_button(tr!("Theme", "Tema"), |ui| {
                 for (i, th) in theme::THEMES.iter().enumerate() {
@@ -568,7 +493,11 @@ impl App {
 
     /// Icon and name of the current tool.
     pub fn tool_face(&self) -> (Icon, &'static str) {
-        match self.tool {
+        Self::face_of(self.tool)
+    }
+
+    pub fn face_of(tool: Tool) -> (Icon, &'static str) {
+        match tool {
             Tool::Select => (Icon::Select, tr!("Select", "Selecionar")),
             Tool::Move => (Icon::Move, tr!("Move", "Mover")),
             Tool::Scale => (Icon::Scale, tr!("Scale", "Escala")),
@@ -583,423 +512,6 @@ impl App {
             Tool::Window => (Icon::Window, tr!("Window", "Janela")),
             Tool::Stamp => (Icon::Preset, "Preset"),
         }
-    }
-
-    fn toolbar(&mut self, ui: &mut egui::Ui) {
-        let t = self.theme();
-        let editing = self.edit.is_some();
-        let tools: [(Tool, Icon, &str, &str, Cmd); 4] = [
-            (Tool::Select, Icon::Select, tr!("Select", "Selecionar"), tr!("Select and drag parts", "Selecionar e arrastar peças"), Cmd::ToolSelect),
-            (Tool::Move, Icon::Move, tr!("Move", "Mover"), tr!("Move along the axes", "Mover nos eixos"), Cmd::ToolMove),
-            (Tool::Scale, Icon::Scale, tr!("Scale", "Escala"), tr!("Resize", "Redimensionar"), Cmd::ToolScale),
-            (Tool::Rotate, Icon::Rotate, tr!("Rotate", "Girar"), tr!("Rotate", "Girar"), Cmd::ToolRotate),
-        ];
-        // What the selection allows, so each action can say what it needs.
-        let parts = self.selected_parts();
-        let unions = parts.iter().any(|id| self.scene.part(*id).map_or(false, |p| p.merged.is_some()));
-        let groups = self.sel.iter().any(|id| self.scene.get(*id).map_or(false, |n| n.is_container()));
-        let has_sel = !self.sel.is_empty();
-        let actions: [(Icon, &str, &str, &str, Cmd, bool); 6] = [
-            (
-                Icon::Union,
-                tr!("Union", "Unir"),
-                tr!("Joins the selected parts into a single part", "Junta as peças selecionadas numa peça só"),
-                tr!("Select two or more parts to join", "Selecione duas ou mais peças para unir"),
-                Cmd::Union,
-                parts.len() >= 2,
-            ),
-            (
-                Icon::Subtract,
-                tr!("Subtract", "Recortar"),
-                tr!(
-                    "The selected part cuts its shape out of every part it runs into, and goes away.\nWith several selected, the last one picked cuts the others.",
-                    "A peça selecionada abre um buraco com o formato dela em tudo que atravessa, e some.\nCom várias selecionadas, a última escolhida recorta as outras."
-                ),
-                tr!("Put a part across the one you want to cut and select it", "Coloque uma peça atravessando a que quer recortar e selecione-a"),
-                Cmd::Subtract,
-                !parts.is_empty(),
-            ),
-            (
-                Icon::Separate,
-                tr!("Separate", "Separar"),
-                tr!(
-                    "Takes a union or a cut apart, bringing back the original parts.\nTo only change it, double-click the part instead.",
-                    "Desmonta uma união ou um recorte, devolvendo as peças originais.\nPara só alterar, dê duplo clique na peça."
-                ),
-                tr!("Select a part made with Union or Subtract", "Selecione uma peça feita com Unir ou Recortar"),
-                Cmd::Separate,
-                unions,
-            ),
-            (Icon::Model, tr!("Model", "Modelo"), tr!("Groups the selection into a model", "Agrupa a seleção num modelo"), tr!("Select what should go into the model", "Selecione o que vai entrar no modelo"), Cmd::GroupModel, has_sel),
-            (Icon::Folder, tr!("Folder", "Pasta"), tr!("Groups the selection into a folder", "Agrupa a seleção numa pasta"), tr!("Select what should go into the folder", "Selecione o que vai entrar na pasta"), Cmd::GroupFolder, has_sel),
-            (Icon::Ungroup, tr!("Ungroup", "Desagrupar"), tr!("Undoes the model or folder", "Desfaz o modelo ou a pasta"), tr!("Select a model or a folder", "Selecione um modelo ou uma pasta"), Cmd::Ungroup, groups),
-        ];
-        let mesh_label = tr!("Edit Mesh", "Editar malha");
-        let snaps = [tr!("Grid", "Grade"), tr!("Angle", "Ângulo"), tr!("Collide", "Encostar")];
-
-        // Names next to the icons only when the whole bar fits.
-        let text_w = |s: &str| ui.painter().layout_no_wrap(s.to_string(), FontId::proportional(12.5), Color32::PLACEHOLDER).size().x + 6.0;
-        let labels: f32 = tools.iter().map(|x| text_w(x.2)).chain(actions.iter().map(|x| text_w(x.1))).chain(snaps.iter().map(|s| text_w(s))).sum::<f32>() + text_w(mesh_label);
-        let compact = ui.available_width() < 690.0 + labels;
-        let name = |s: &'static str| if compact { None } else { Some(s) };
-
-        {
-            // Snapping, right-aligned (laid out from the right, so in reverse).
-            let mut cfg_changed = false;
-            egui::Frame::new().fill(t.panel).corner_radius(ISLAND_R).inner_margin(egui::Margin::same(3)).show(ui, |ui| {
-                ui.spacing_mut().item_spacing.x = 2.0;
-                cfg_changed |= toggle_btn(
-                    ui,
-                    t,
-                    Icon::Collide,
-                    name(snaps[2]),
-                    &mut self.cfg.collide,
-                    tr!(
-                        "While dragging, the part stops flush against its neighbours (walls, sides, ground) instead of passing through them",
-                        "Ao arrastar, a peça para rente às vizinhas (paredes, laterais, chão) em vez de atravessá-las"
-                    ),
-                );
-                sep(ui, t);
-                cfg_changed |= ui
-                    .add_sized([52.0, 24.0], egui::DragValue::new(&mut self.cfg.rot_snap).range(1.0..=90.0).speed(0.5).suffix("°"))
-                    .on_hover_text(tr!("Rotation step", "Passo das rotações"))
-                    .changed();
-                cfg_changed |= toggle_btn(ui, t, Icon::Angle, name(snaps[1]), &mut self.cfg.rot_snap_on, tr!("Snap rotations", "Encaixar rotações"));
-                sep(ui, t);
-                cfg_changed |= ui
-                    .add_sized([52.0, 24.0], egui::DragValue::new(&mut self.cfg.move_snap).range(0.05..=64.0).speed(0.05).max_decimals(2))
-                    .on_hover_text(tr!("Grid size, in studs", "Tamanho da grade, em studs"))
-                    .changed();
-                cfg_changed |= toggle_btn(ui, t, Icon::Grid, name(snaps[0]), &mut self.cfg.move_snap_on, tr!("Snap movement to the grid", "Encaixar movimentos na grade"));
-            });
-            if cfg_changed {
-                self.cfg.save();
-            }
-
-            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                bar_group(ui, t, |ui| {
-                    for (tool, icon, label, tip, cmd) in tools {
-                        if tool_btn(ui, t, icon, name(label), self.tool == tool && !editing, &self.tip(tip, cmd)) {
-                            self.exit_edit();
-                            self.acts.push(Act::Tool(tool));
-                        }
-                    }
-                });
-                for group in actions.chunks(3) {
-                    bar_group(ui, t, |ui| {
-                        for (icon, label, tip, needs, cmd, enabled) in group {
-                            let tip = if *enabled { self.tip(tip, *cmd) } else { format!("{}\n\n{}", self.tip(tip, *cmd), needs) };
-                            if action_btn(ui, t, *icon, name(label), *enabled, &tip) {
-                                self.run_cmd(*cmd);
-                            }
-                        }
-                    });
-                }
-                bar_group(ui, t, |ui| {
-                    let tip = self.tip(tr!("Move the part's vertices, edges and faces", "Mover vértices, arestas e faces da peça"), Cmd::EditMesh);
-                    if tool_btn(ui, t, Icon::Mesh, name(mesh_label), editing, &tip) {
-                        self.acts.push(Act::EditMesh);
-                    }
-                });
-            });
-        }
-    }
-
-    // ---- left: pieces and their options -------------------------------------
-
-    pub fn left_panel(&mut self, ctx: &egui::Context) {
-        let t = self.theme();
-        egui::SidePanel::left("create")
-            .resizable(true)
-            .show_separator_line(false)
-            .default_width(238.0)
-            .width_range(208.0..=400.0)
-            .frame(egui::Frame::new().fill(t.backdrop()).inner_margin(egui::Margin { left: GAP, right: GAP, top: 0, bottom: 0 }))
-            .show(ctx, |ui| {
-                island(t).show(ui, |ui| {
-                    ui.set_min_height(ui.available_height());
-                    let tabs = [(LeftTab::Create, tr!("Create", "Criar")), (LeftTab::Presets, "Presets")];
-                    if let Some(tab) = segmented(ui, t, "left_tabs", &tabs, self.left_tab, true, t.field) {
-                        self.left_tab = tab;
-                    }
-                    ui.add_space(2.0);
-                    match self.left_tab {
-                        LeftTab::Create => {
-                            egui::ScrollArea::vertical().id_salt("create").auto_shrink([false, false]).show(ui, |ui| scroll_body(ui, |ui| self.create_tab(ui)));
-                        }
-                        LeftTab::Presets => self.presets_tab(ui),
-                    }
-                });
-            });
-    }
-
-    /// The palette: every piece that can be drawn, grouped, with the options
-    /// of the chosen one below.
-    fn create_tab(&mut self, ui: &mut egui::Ui) {
-        let t = self.theme();
-        let tl = |icon, label, tip, tool, cmd| Tile { icon, label, tip, tool, cmd: Some(cmd), active: self.tool == tool };
-        let shapes = [
-            tl(Icon::Block, tr!("Block", "Bloco"), tr!("Draw a block on the ground, on top of a part or on a wall", "Desenhar um bloco no chão, sobre uma peça ou numa parede"), Tool::Block, Cmd::ToolBlock),
-            tl(Icon::Ramp, tr!("Ramp", "Rampa"), tr!("Draw a ramp", "Desenhar uma rampa"), Tool::Ramp, Cmd::ToolRamp),
-        ];
-        let structure = [
-            tl(Icon::Wall, tr!("Wall", "Parede"), tr!("Draw walls point by point", "Desenhar paredes ponto a ponto"), Tool::Wall, Cmd::ToolWall),
-            tl(Icon::Room, tr!("Room", "Sala"), tr!("Draw a room with four walls", "Desenhar uma sala com quatro paredes"), Tool::Room, Cmd::ToolRoom),
-            tl(Icon::Floor, tr!("Floor", "Piso"), tr!("Draw a floor", "Desenhar um piso"), Tool::Floor, Cmd::ToolFloor),
-            tl(Icon::Stairs, tr!("Stairs", "Escada"), tr!("Draw stairs", "Desenhar uma escada"), Tool::Stairs, Cmd::ToolStairs),
-        ];
-        let openings = [
-            tl(
-                Icon::Door,
-                tr!("Door", "Porta"),
-                tr!("Cut a door in a wall. Drag an existing door to move it.", "Abrir uma porta numa parede. Arraste uma porta existente para movê-la."),
-                Tool::Door,
-                Cmd::ToolDoor,
-            ),
-            tl(
-                Icon::Window,
-                tr!("Window", "Janela"),
-                tr!(
-                    "Cut a window anywhere on a wall, floor or ceiling. Drag an existing window to move it.",
-                    "Abrir uma janela em qualquer ponto de uma parede, piso ou teto. Arraste uma janela existente para movê-la."
-                ),
-                Tool::Window,
-                Cmd::ToolWindow,
-            ),
-        ];
-        for (title, tiles) in [(tr!("SHAPES", "FORMAS"), &shapes[..]), (tr!("STRUCTURE", "ESTRUTURA"), &structure[..]), (tr!("OPENINGS", "ABERTURAS"), &openings[..])] {
-            section(ui, t, title);
-            self.tile_grid(ui, tiles);
-        }
-        self.tool_options(ui);
-        ui.add_space(4.0);
-    }
-
-    fn tile_grid(&mut self, ui: &mut egui::Ui, tiles: &[Tile]) {
-        let t = self.theme();
-        let gap = 6.0;
-        let avail = ui.available_width();
-        let cols = (((avail + gap) / 66.0).floor() as usize).clamp(2, 6);
-        let w = ((avail - gap * (cols - 1) as f32) / cols as f32).floor();
-        for row in tiles.chunks(cols) {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = gap;
-                for tl in row {
-                    let tip = match tl.cmd {
-                        Some(cmd) => self.tip(tl.tip, cmd),
-                        None => tl.tip.to_string(),
-                    };
-                    if !tile(ui, t, tl, w, &tip).clicked() {
-                        continue;
-                    }
-                    if tl.active {
-                        // Clicking the piece in use puts it away.
-                        self.acts.push(Act::Tool(Tool::Select));
-                        continue;
-                    }
-                    self.acts.push(Act::Tool(tl.tool));
-                }
-            });
-            ui.add_space(1.0);
-        }
-    }
-
-    /// Options of the piece being drawn.
-    fn tool_options(&mut self, ui: &mut egui::Ui) {
-        let t = self.theme();
-        let tool = self.tool;
-        section(ui, t, tr!("OPTIONS", "OPÇÕES"));
-        if !tool.is_layout() {
-            ui.label(
-                egui::RichText::new(tr!(
-                    "Pick a piece above and drag in the scene to draw it. Its options show up here.",
-                    "Escolha uma peça acima e arraste na cena para desenhá-la. As opções dela aparecem aqui."
-                ))
-                .size(12.0)
-                .color(t.text_dim),
-            );
-            return;
-        }
-        let (icon, name) = self.tool_face();
-        let rotate_key = self.keys.text(Cmd::RotateY);
-        let preset = self.preset_sel.and_then(|i| self.presets.get(i)).map_or(String::new(), |p| p.name.clone());
-        let (mut turn, mut reroll) = (false, false);
-        let p = &mut self.params;
-        egui::Frame::new().stroke(Stroke::new(1.0_f32, t.border)).corner_radius(9).inner_margin(egui::Margin::same(9)).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.spacing_mut().item_spacing.y = 6.0;
-            ui.horizontal(|ui| {
-                let (r, _) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::hover());
-                icons::paint(ui.painter(), r.shrink(1.0), icon, t.accent);
-                ui.label(semi(if tool == Tool::Stamp { preset.as_str() } else { name }, 13.0).color(t.text));
-            });
-            if matches!(tool, Tool::Block | Tool::Wall | Tool::Room | Tool::Stairs | Tool::Ramp) {
-                opt_num(ui, t, tr!("Height", "Altura"), &mut p.height, 0.1..=500.0, 0.25);
-            }
-            if matches!(tool, Tool::Wall | Tool::Room) {
-                opt_num(ui, t, tr!("Thickness", "Espessura"), &mut p.thickness, 0.1..=50.0, 0.1);
-            }
-            match tool {
-                Tool::Wall => {
-                    ui.checkbox(&mut p.extend, tr!("Close corners", "Fechar cantos"));
-                }
-                Tool::Room => {
-                    ui.horizontal(|ui| {
-                        ui.checkbox(&mut p.room_floor, tr!("Floor", "Piso"));
-                        ui.checkbox(&mut p.room_ceiling, tr!("Ceiling", "Teto"));
-                    });
-                }
-                Tool::Stairs => {
-                    opt_num(ui, t, tr!("Step", "Degrau"), &mut p.step, 0.1..=20.0, 0.05);
-                }
-                Tool::Door => {
-                    opt_num(ui, t, tr!("Width", "Largura"), &mut p.door_w, 0.5..=100.0, 0.25);
-                    opt_num(ui, t, tr!("Height", "Altura"), &mut p.door_h, 0.5..=100.0, 0.25);
-                }
-                Tool::Window => {
-                    opt_num(ui, t, tr!("Width", "Largura"), &mut p.win_w, 0.5..=100.0, 0.25);
-                    opt_num(ui, t, tr!("Height", "Altura"), &mut p.win_h, 0.5..=100.0, 0.25);
-                    ui.checkbox(&mut p.win_fixed, tr!("Fixed sill", "Peitoril fixo")).on_hover_text(tr!(
-                        "Off: the window goes where you click. On: always at the sill height.",
-                        "Desligado: a janela fica onde você clicar. Ligado: sempre na altura do peitoril."
-                    ));
-                    if p.win_fixed {
-                        opt_num(ui, t, tr!("Sill", "Peitoril"), &mut p.win_sill, 0.0..=100.0, 0.25);
-                    }
-                }
-                Tool::Stamp => {
-                    ui.horizontal_wrapped(|ui| {
-                        turn = ui.button(tr!("Rotate 90°", "Girar 90°")).on_hover_text(&rotate_key).clicked();
-                        reroll = ui
-                            .button(tr!("Reroll", "Sortear de novo"))
-                            .on_hover_text(tr!("Rolls another combination of rotation, size and color", "Sorteia outra combinação de rotação, tamanho e cor"))
-                            .clicked();
-                    });
-                }
-                _ => {}
-            }
-            if matches!(tool, Tool::Floor) || (tool == Tool::Room && (p.room_floor || p.room_ceiling)) {
-                opt_num(ui, t, tr!("Floor thickness", "Espessura do piso"), &mut p.floor, 0.1..=50.0, 0.1);
-            }
-            if matches!(tool, Tool::Door | Tool::Window) {
-                ui.label(
-                    egui::RichText::new(tr!(
-                        "Click a wall to cut it. Drag a door or window that already exists to move it, even onto another wall.",
-                        "Clique numa parede para abrir. Arraste uma porta ou janela que já existe para movê-la, até para outra parede."
-                    ))
-                    .size(11.5)
-                    .color(t.text_dim),
-                );
-                return;
-            }
-            opt_num(ui, t, tr!("Level Y", "Nível Y"), &mut p.base_y, -1000.0..=1000.0, 0.5).on_hover_text(tr!(
-                "Height at which the floor plan is drawn. In the 3D view, drawing on top of a part uses its height.",
-                "Altura em que a planta é desenhada. Na vista 3D, desenhar sobre o topo de uma peça usa a altura dela."
-            ));
-            if tool != Tool::Stamp {
-                opt_row(ui, t, tr!("Color", "Cor"), |ui| {
-                    ui.color_edit_button_srgb(&mut p.color);
-                    if let Some(c) = color_field(ui, "tool_color_hex", p.color) {
-                        p.color = c;
-                    }
-                });
-                if let Some(c) = palette_grid(ui, t, p.color) {
-                    p.color = c;
-                }
-            }
-        });
-        if turn {
-            self.stamp_yaw = (self.stamp_yaw + 1) % 4;
-        }
-        if reroll {
-            self.stamp_seed = presets::next_seed(self.stamp_seed);
-        }
-    }
-
-    // ---- status bar --------------------------------------------------------
-
-    pub fn status_bar(&mut self, ctx: &egui::Context) {
-        let t = self.theme();
-        egui::TopBottomPanel::bottom("status")
-            .show_separator_line(false)
-            .frame(egui::Frame::new().fill(t.backdrop()).inner_margin(egui::Margin { left: GAP + 2, right: GAP + 6, top: 5, bottom: 5 }))
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let total = self.flat.len();
-                        let sel = self.flat.iter().filter(|f| f.selected).count();
-                        let plural = |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
-                        let text = format!(
-                            "{} · {}",
-                            plural(total, tr!("part", "peça"), tr!("parts", "peças")),
-                            plural(sel, tr!("selected", "selecionada"), tr!("selected", "selecionadas"))
-                        );
-                        ui.label(egui::RichText::new(text).size(12.0).color(t.text_dim));
-                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                            let (icon, name) = if self.edit.is_some() { (Icon::Mesh, tr!("Edit Mesh", "Editar malha")) } else { self.tool_face() };
-                            let galley = ui.painter().layout_no_wrap(name.to_string(), FontId::new(11.5, semibold()), t.text);
-                            let (chip, _) = ui.allocate_exact_size(vec2(galley.size().x + 34.0, 21.0), Sense::hover());
-                            ui.painter().rect_filled(chip, 6.0, t.panel);
-                            icons::paint(ui.painter(), Rect::from_center_size(pos2(chip.left() + 13.0, chip.center().y), vec2(12.0, 12.0)), icon, t.accent);
-                            ui.painter().galley(pos2(chip.left() + 25.0, chip.center().y - galley.size().y * 0.5), galley, t.text);
-                            let carrying = matches!(self.tool, Tool::Select | Tool::Door | Tool::Window) && (self.hover_open.is_some() || self.selected_opening().is_some());
-                            let hint = if self.edit.is_some() {
-                                tr!(
-                                    "Click vertices, edges or faces and drag the arrows to shape the part · Shift adds · Esc finishes",
-                                    "Clique em vértices, arestas ou faces e arraste as setas para moldar a peça · Shift soma · Esc conclui"
-                                )
-                                .to_string()
-                            } else if carrying {
-                                tr!(
-                                    "Drag the door or window to move it along the wall or onto another wall · click selects it · Del removes it · Alt ignores it",
-                                    "Arraste a porta ou janela para movê-la pela parede ou para outra parede · clique seleciona · Del remove · Alt ignora"
-                                )
-                                .to_string()
-                            } else {
-                                let align = self.keys.text(Cmd::Align);
-                                let align = if align.is_empty() { tr!("the align key", "a tecla de alinhar").to_string() } else { align };
-                                self.tool.hint().replace("{key}", &self.cfg.lift_key).replace("{align}", &align)
-                            };
-                            ui.add(egui::Label::new(egui::RichText::new(hint).size(12.0).color(t.text_dim)).truncate());
-                        });
-                    });
-                });
-            });
-    }
-
-    // ---- right: explorer and properties --------------------------------------
-
-    pub fn right_panel(&mut self, ctx: &egui::Context) {
-        let t = self.theme();
-        let bg = t.backdrop();
-        egui::SidePanel::right("side")
-            .resizable(true)
-            .show_separator_line(false)
-            .default_width(266.0)
-            .width_range(224.0..=460.0)
-            .frame(egui::Frame::new().fill(bg).inner_margin(egui::Margin { left: GAP, right: GAP, top: 0, bottom: 0 }))
-            .show(ctx, |ui| {
-                let h = ui.available_height();
-                egui::TopBottomPanel::top("explorer")
-                    .resizable(true)
-                    .show_separator_line(false)
-                    .default_height((h * 0.44).round())
-                    .height_range(110.0..=(h - 150.0).max(110.0))
-                    .frame(egui::Frame::new().fill(bg).inner_margin(egui::Margin { left: 0, right: 0, top: 0, bottom: GAP }))
-                    .show_inside(ui, |ui| {
-                        island(t).show(ui, |ui| {
-                            ui.set_min_height(ui.available_height());
-                            self.explorer(ui);
-                        });
-                    });
-                egui::CentralPanel::default().frame(egui::Frame::new().fill(bg)).show_inside(ui, |ui| {
-                    island(t).show(ui, |ui| {
-                        ui.set_min_height(ui.available_height());
-                        panel_title(ui, t, tr!("Properties", "Propriedades"), |_| {});
-                        egui::ScrollArea::vertical().id_salt("props").auto_shrink([false, false]).show(ui, |ui| scroll_body(ui, |ui| self.properties(ui)));
-                    });
-                });
-            });
     }
 
     fn collect_rows(&self, id: Id, depth: usize, out: &mut Vec<(Id, usize)>) {
@@ -1020,7 +532,7 @@ impl App {
         }
     }
 
-    fn explorer(&mut self, ui: &mut egui::Ui) {
+    pub fn explorer(&mut self, ui: &mut egui::Ui) {
         let t = self.theme();
         let mut add_folder = false;
         panel_title(ui, t, tr!("Explorer", "Explorador"), |ui| {
@@ -1061,6 +573,7 @@ impl App {
                 self.collect_rows(ROOT, 0, &mut rows);
             }
         }
+        self.explorer_rows = rows.len();
         ui.spacing_mut().item_spacing.y = 1.0;
         let mut area = egui::ScrollArea::vertical().id_salt("tree").auto_shrink([false, false]);
         if let Some(i) = pending.and_then(|rid| rows.iter().position(|(id, _)| *id == rid)) {
@@ -1083,7 +596,7 @@ impl App {
                 ui.add_space(8.0);
                 ui.label(
                     egui::RichText::new(if needle.is_empty() {
-                        tr!("Empty scene. Pick a piece on the left and draw in the viewport.", "Cena vazia. Escolha uma peça à esquerda e desenhe na viewport.")
+                        tr!("Empty scene. Pick a piece in the bar below and draw in the scene.", "Cena vazia. Escolha uma peça na barra de baixo e desenhe na cena.")
                     } else {
                         tr!("Nothing found.", "Nada encontrado.")
                     })
@@ -1103,210 +616,6 @@ impl App {
             if let Some(p) = resp.dnd_release_payload::<Id>() {
                 self.drop_nodes(*p, ROOT);
             }
-        }
-    }
-
-    // ---- presets -----------------------------------------------------------
-
-    fn presets_tab(&mut self, ui: &mut egui::Ui) {
-        let t = self.theme();
-        let now = ui.input(|i| i.time);
-        let has_sel = !self.sel.is_empty();
-        if ui
-            .add_enabled(has_sel, egui::Button::new(tr!("+ Save selection as preset", "+ Salvar seleção como preset")).min_size(vec2(ui.available_width(), 26.0)))
-            .on_hover_text(self.tip(
-                tr!(
-                    "Saves the selected parts or model so they can be placed again with one click",
-                    "Guarda as peças ou o modelo selecionado para colocar de novo com um clique"
-                ),
-                Cmd::SavePreset,
-            ))
-            .on_disabled_hover_text(tr!("Select parts or a model in the scene first", "Selecione peças ou um modelo na cena primeiro"))
-            .clicked()
-        {
-            self.acts.push(Act::SavePreset);
-        }
-        ui.add_space(3.0);
-
-        let (mut delete, mut update, mut dup) = (None, None, None);
-        let list_h = if self.preset_sel.is_some() { (ui.available_height() * 0.42).max(96.0) } else { ui.available_height() };
-        egui::ScrollArea::vertical().id_salt("preset_list").max_height(list_h).auto_shrink([false, true]).show(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = 2.0;
-            for i in 0..self.presets.len() {
-                let p = &self.presets[i];
-                let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 36.0), Sense::click());
-                let chosen = self.preset_sel == Some(i);
-                let active = chosen && self.tool == Tool::Stamp;
-                let pt = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
-                let (bg, fg, dim) = if active {
-                    (t.accent, t.on_accent, t.on_accent.gamma_multiply(0.8))
-                } else if resp.hovered() || chosen {
-                    (t.hover, t.text, t.text_dim)
-                } else {
-                    (t.widget, t.text, t.text_dim)
-                };
-                pt.rect_filled(rect, 8.0, bg);
-                if chosen && !active {
-                    pt.rect_stroke(rect, 8.0, Stroke::new(1.0_f32, t.accent), StrokeKind::Inside);
-                }
-                let chip = Rect::from_min_size(pos2(rect.left() + 8.0, rect.center().y - 9.0), vec2(18.0, 18.0));
-                pt.rect_filled(chip, 4.0, rgb(p.color()));
-                pt.rect_stroke(chip, 4.0, Stroke::new(1.0_f32, Color32::from_black_alpha(90)), StrokeKind::Inside);
-                let size = p.size();
-                let n = p.count();
-                let mut info = trf!(
-                    "{} part{} · {:.0}×{:.0}×{:.0}",
-                    "{} peça{} · {:.0}×{:.0}×{:.0}",
-                    n,
-                    if n == 1 { "" } else { "s" },
-                    size.x,
-                    size.y,
-                    size.z
-                );
-                if p.rand != Rand::default() {
-                    info += tr!(" · varies", " · varia");
-                }
-                pt.text(pos2(rect.left() + 34.0, rect.top() + 11.0), Align2::LEFT_CENTER, &p.name, FontId::proportional(13.0), fg);
-                pt.text(pos2(rect.left() + 34.0, rect.top() + 26.0), Align2::LEFT_CENTER, info, FontId::proportional(11.0), dim);
-                if resp.clicked() {
-                    self.acts.push(Act::Stamp(i));
-                }
-                resp.on_hover_text(tr!("Click to pick it, then click in the scene to place it", "Clique para escolher e depois clique na cena para colocar")).context_menu(|ui| {
-                    ui.set_min_width(200.0);
-                    if item(ui, tr!("Place in Scene", "Colocar na cena"), "", true) {
-                        self.acts.push(Act::Stamp(i));
-                    }
-                    if item(ui, tr!("Update with Selection", "Atualizar com a seleção"), "", has_sel) {
-                        update = Some(i);
-                    }
-                    if item(ui, tr!("Duplicate", "Duplicar"), "", true) {
-                        dup = Some(i);
-                    }
-                    if item(ui, tr!("Delete", "Excluir"), "", true) {
-                        delete = Some(i);
-                    }
-                });
-            }
-            if self.presets.is_empty() {
-                ui.add_space(8.0);
-                ui.label(
-                    egui::RichText::new(tr!(
-                        "No presets yet. Select a part or a model in the scene and click \"Save selection as preset\".",
-                        "Nenhum preset ainda. Selecione uma peça ou um modelo na cena e clique em \"Salvar seleção como preset\"."
-                    ))
-                        .color(t.text_dim),
-                );
-            }
-        });
-        if let Some(i) = update {
-            self.update_preset(i, now);
-        }
-        if let Some(i) = dup {
-            let mut copy = self.presets[i].clone();
-            copy.name += tr!(" (copy)", " (cópia)");
-            self.presets.insert(i + 1, copy);
-            self.preset_sel = Some(i + 1);
-            presets::save(&self.presets);
-        }
-        if let Some(i) = delete {
-            self.delete_preset(i);
-        }
-
-        let Some(i) = self.preset_sel.filter(|i| *i < self.presets.len()) else { return };
-        ui.separator();
-        let mut changed = false;
-        let mut place = false;
-        let mut reroll = false;
-        egui::ScrollArea::vertical().id_salt("preset_props").auto_shrink([false, false]).show(ui, |ui| {
-            let p = &mut self.presets[i];
-            section(ui, t, tr!("NAME", "NOME"));
-            changed |= ui.add(egui::TextEdit::singleline(&mut p.name).desired_width(f32::INFINITY)).changed();
-
-            let r = &mut p.rand;
-            section(ui, t, tr!("RANDOM ROTATION", "ROTAÇÃO SORTEADA"));
-            changed |= xyz_row(ui, tr!("Up to ±", "Até ±"), &mut r.rot, 0.0..=180.0, 1.0, "°");
-            ui.horizontal(|ui| {
-                ui.add_sized([74.0, 20.0], egui::Label::new(egui::RichText::new(tr!("Step", "Passo")).size(12.5)).halign(egui::Align::LEFT));
-                changed |= ui
-                    .add(egui::DragValue::new(&mut r.rot_step).range(0.0..=180.0).speed(1.0).suffix("°"))
-                    .on_hover_text(tr!(
-                        "0 = any angle. 90 = only 90° turns, 45 = only 45° turns, and so on.",
-                        "0 = qualquer ângulo. 90 = só giros de 90°, 45 = só de 45°, e assim por diante."
-                    ))
-                    .changed();
-            });
-
-            section(ui, t, tr!("RANDOM SIZE (×)", "TAMANHO SORTEADO (×)"));
-            changed |= ui.checkbox(&mut r.uniform, tr!("Same ratio on all three axes", "Mesma proporção nos três eixos")).changed();
-            if r.uniform {
-                ui.horizontal(|ui| {
-                    ui.add_sized([74.0, 20.0], egui::Label::new(egui::RichText::new(tr!("From / to", "De / até")).size(12.5)).halign(egui::Align::LEFT));
-                    changed |= ui.add(egui::DragValue::new(&mut r.size_min[0]).range(0.05..=20.0).speed(0.01).max_decimals(2)).changed();
-                    changed |= ui.add(egui::DragValue::new(&mut r.size_max[0]).range(0.05..=20.0).speed(0.01).max_decimals(2)).changed();
-                });
-            } else {
-                changed |= xyz_row(ui, tr!("Minimum", "Mínimo"), &mut r.size_min, 0.05..=20.0, 0.01, "");
-                changed |= xyz_row(ui, tr!("Maximum", "Máximo"), &mut r.size_max, 0.05..=20.0, 0.01, "");
-            }
-
-            section(ui, t, tr!("RANDOM COLOR", "COR SORTEADA"));
-            for (label, v, max, speed, suffix, tip) in [
-                (
-                    tr!("Hue ±", "Matiz ±"),
-                    &mut r.hue,
-                    180.0,
-                    1.0,
-                    "°",
-                    tr!(
-                        "How far the color can turn around the color wheel (180° = any color)",
-                        "Quanto a cor pode girar no círculo de cores (180° = qualquer cor)"
-                    ),
-                ),
-                (
-                    tr!("Saturation ±", "Saturação ±"),
-                    &mut r.sat,
-                    1.0,
-                    0.005,
-                    "",
-                    tr!("From 0 to 1: how much more vivid or duller the color can get", "De 0 a 1: quanto a cor pode ficar mais viva ou mais apagada"),
-                ),
-                (
-                    tr!("Brightness ±", "Brilho ±"),
-                    &mut r.light,
-                    1.0,
-                    0.005,
-                    "",
-                    tr!("From 0 to 1: how much lighter or darker the color can get", "De 0 a 1: quanto a cor pode clarear ou escurecer"),
-                ),
-            ] {
-                ui.horizontal(|ui| {
-                    ui.add_sized([74.0, 20.0], egui::Label::new(egui::RichText::new(label).size(12.5)).halign(egui::Align::LEFT));
-                    changed |= ui.add(egui::DragValue::new(v).range(0.0..=max).speed(speed).suffix(suffix).max_decimals(2)).on_hover_text(tip).changed();
-                });
-            }
-
-            ui.add_space(8.0);
-            ui.horizontal_wrapped(|ui| {
-                if accent_btn(ui, t, None, tr!("Place in scene", "Colocar na cena")).clicked() {
-                    place = true;
-                }
-                if ui.button(tr!("Reroll", "Sortear de novo")).clicked() {
-                    reroll = true;
-                }
-                if ui.add_enabled(*r != Rand::default(), egui::Button::new(tr!("Reset variations", "Zerar variações"))).clicked() {
-                    *r = Rand::default();
-                    changed = true;
-                }
-            });
-        });
-        if changed {
-            presets::save(&self.presets);
-        }
-        if reroll {
-            self.reroll_stamp();
-        }
-        if place {
-            self.acts.push(Act::Stamp(i));
         }
     }
 
@@ -1564,7 +873,7 @@ impl App {
         }
     }
 
-    fn properties(&mut self, ui: &mut egui::Ui) {
+    pub fn properties(&mut self, ui: &mut egui::Ui) {
         let t = self.theme();
         let sel: Vec<Id> = self.sel.iter().copied().filter(|id| self.scene.exists(*id)).collect();
         if sel.is_empty() {
@@ -1573,8 +882,8 @@ impl App {
             ui.add_space(4.0);
             ui.label(
                 egui::RichText::new(tr!(
-                    "Pick a piece on the left and draw it in the scene. Then select it to adjust its name, color, position, size and shape.",
-                    "Escolha uma peça à esquerda e desenhe na cena. Depois selecione-a para ajustar nome, cor, posição, tamanho e forma.",
+                    "Pick a piece in the bar below and draw it in the scene. Then select it to adjust its name, color, position, size and shape.",
+                    "Escolha uma peça na barra de baixo e desenhe na cena. Depois selecione-a para ajustar nome, cor, posição, tamanho e forma.",
                 ))
                 .color(t.text_dim)
                 .size(12.0),
@@ -1648,20 +957,11 @@ impl App {
         // Transform
         let step = if self.cfg.move_snap_on { self.cfg.move_snap } else { 0.1 };
         let vec3_row = |ui: &mut egui::Ui, label: &str, v: &mut Vec3, speed: f32, min: f32| -> bool {
-            let mut changed = false;
-            ui.horizontal(|ui| {
-                ui.add_sized([58.0, 20.0], egui::Label::new(egui::RichText::new(label).size(12.5)).halign(egui::Align::LEFT));
-                let w = ((ui.available_width() - 12.0) / 3.0).max(40.0);
-                for (i, c) in [(0, Color32::from_rgb(229, 72, 77)), (1, Color32::from_rgb(70, 167, 88)), (2, Color32::from_rgb(62, 139, 255))] {
-                    let mut x = v[i];
-                    let r = ui.add_sized([w, 20.0], egui::DragValue::new(&mut x).speed(speed).range(min..=f32::MAX).max_decimals(3));
-                    ui.painter().line_segment([r.rect.left_bottom() + vec2(3.0, 0.0), r.rect.right_bottom() - vec2(3.0, 0.0)], Stroke::new(1.5_f32, c));
-                    if r.changed() {
-                        v[i] = x;
-                        changed = true;
-                    }
-                }
-            });
+            let mut a = v.to_array();
+            let changed = xyz_fields(ui, label, 64.0, &mut a, min..=f32::MAX, speed, "", 3);
+            if changed {
+                *v = Vec3::from_array(a);
+            }
             changed
         };
 
@@ -1935,11 +1235,16 @@ impl App {
                             (k(Cmd::Focus), tr!("Focus on selection", "Focar na seleção")),
                             (k(Cmd::ToggleView), tr!("Toggle 3D / floor plan", "Alternar 3D / planta")),
                             (k(Cmd::Wireframe), tr!("Wireframe: the edges of every polygon", "Wireframe: as arestas de todos os polígonos")),
+                            (trf!("Hold {}", "Segurar {}", k(Cmd::Wireframe)), tr!("View wheel: shading, views and weather", "Roda de vista: sombreamento, vistas e clima")),
+                            (k(Cmd::Ambience), tr!("Weather and music", "Clima e música")),
                         ],
                     ),
                     (
                         tr!("DRAWING", "DESENHO"),
                         vec![
+                            (trf!("Hold {}", "Segurar {}", k(Cmd::BuildWheel)), tr!("Build wheel: point at a piece and let go. Right-click keeps it in the favorites", "Roda de construir: aponte para a peça e solte. Botão direito põe nos favoritos")),
+                            (trf!("Tap {}", "Tocar {}", k(Cmd::BuildWheel)), tr!("Pick the last piece again", "Pegar de novo a última peça")),
+                            (k(Cmd::Library), tr!("Preset library", "Biblioteca de presets")),
                             (tr!("Drag", "Arrastar").into(), tr!("Block, room, floor, stairs, ramp", "Bloco, sala, piso, escada, rampa")),
                             (trf!("Hold {lift} while drawing", "Segurar {lift} ao desenhar"), tr!("Pull the height with the mouse", "Puxar a altura com o mouse")),
                             (tr!("Block on a wall", "Bloco sobre uma parede").into(), tr!("The block grows out of it", "O bloco nasce saindo dela")),
@@ -2006,7 +1311,7 @@ impl App {
             if now - at > life {
                 self.toast = None;
             } else {
-                egui::Area::new(egui::Id::new("toast")).anchor(Align2::CENTER_BOTTOM, [0.0, -40.0]).interactable(false).show(ctx, |ui| {
+                egui::Area::new(egui::Id::new("toast")).order(egui::Order::Foreground).anchor(Align2::CENTER_BOTTOM, [0.0, self.shell.stack_top - ctx.screen_rect().bottom() - 10.0]).interactable(false).show(ctx, |ui| {
                     egui::Frame::new()
                         .fill(t.window)
                         .stroke(Stroke::new(1.0_f32, if error { Color32::from_rgb(220, 90, 90) } else { t.border }))
@@ -2122,6 +1427,22 @@ impl App {
                         "Smoothing takes effect the next time the app starts. Off is the lightest option.",
                         "A suavização vale a partir da próxima abertura. Desligada é a opção mais leve."
                     )).size(12.0).color(t.text_dim));
+
+                    section(ui, t, tr!("ATMOSPHERE", "AMBIENTE"));
+                    ui.horizontal(|ui| {
+                        if ui.checkbox(&mut self.cfg.effects, tr!("Placing animations", "Animações ao colocar")).changed() {
+                            self.fx.on = self.cfg.effects;
+                            cfg_changed = true;
+                        }
+                        cfg_changed |= ui.checkbox(&mut self.cfg.particles, tr!("Dust in the air", "Poeira no ar")).changed();
+                        if ui.checkbox(&mut self.cfg.sfx_on, tr!("Interface sounds", "Sons da interface")).changed() {
+                            self.audio.set_sfx(self.cfg.sfx_on, self.cfg.sfx_volume);
+                            cfg_changed = true;
+                        }
+                    });
+                    if ui.button(tr!("Weather, shading and music…", "Clima, sombreamento e música…")).clicked() {
+                        self.acts.push(Act::Ambience(0));
+                    }
 
                     section(ui, t, tr!("CAMERA AND EDITING", "CÂMERA E EDIÇÃO"));
                     ui.horizontal(|ui| {

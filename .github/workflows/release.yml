@@ -52,7 +52,8 @@ jobs:
         run: |
           cargo build --release
           mkdir -p "out/$APP"
-          cp "target/release/$APP" README.md "out/$APP/"
+          cp "target/release/$APP" README.md README.pt-BR.md "out/$APP/"
+          cp assets/LICENSE-pentagon-builder.txt assets/music/LICENSE-MUSIC.txt assets/sounds/LICENSE-SFX.txt "out/$APP/"
           cp "$ICON" "out/$APP/$APP.png"
           tar -C out -czf "$APP-linux-x86_64.tar.gz" "$APP"
 
@@ -78,6 +79,7 @@ jobs:
           done
           sips -z 512 512 "$ICON" --out icon.iconset/icon_512x512.png >/dev/null
           iconutil -c icns icon.iconset -o "$C/Resources/AppIcon.icns"
+          cp assets/LICENSE-pentagon-builder.txt assets/music/LICENSE-MUSIC.txt assets/sounds/LICENSE-SFX.txt "$C/Resources/"
           VERSION=$(grep -m1 '^version' Cargo.toml | cut -d '"' -f2)
           cat > "$C/Info.plist" <<PLIST
           <?xml version="1.0" encoding="UTF-8"?>

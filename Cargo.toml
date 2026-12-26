@@ -24,3 +24,7 @@ lto = "fat"
 codegen-units = 1
 panic = "abort"
 strip = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# same winit eframe uses; only for choosing the X11 backend (file drop)
+winit = { version = "0.30", default-features = false, features = ["x11"] }

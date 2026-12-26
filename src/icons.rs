@@ -24,6 +24,7 @@ pub enum Icon {
     Ungroup,
     Mesh,
     Wire,
+    PickPart,
     Preset,
     Grid,
     Angle,
@@ -175,6 +176,13 @@ pub fn paint(p: &egui::Painter, r: Rect, icon: Icon, color: Color32) {
             closed(&[(0.5, 0.06), (0.9, 0.28), (0.9, 0.72), (0.5, 0.94), (0.1, 0.72), (0.1, 0.28)]);
             line(&[(0.1, 0.28), (0.5, 0.5), (0.9, 0.28)]);
             line(&[(0.5, 0.5), (0.5, 0.94)]);
+        }
+        Icon::PickPart => {
+            // A model (the outer frame) with one of its parts picked out.
+            rect(0.08, 0.08, 0.92, 0.92);
+            tint(&[(0.3, 0.4), (0.66, 0.4), (0.66, 0.76), (0.3, 0.76)]);
+            tint(&[(0.3, 0.4), (0.66, 0.4), (0.66, 0.76), (0.3, 0.76)]);
+            rect(0.3, 0.4, 0.66, 0.76);
         }
         Icon::Mesh => {
             rect(0.18, 0.18, 0.82, 0.82);

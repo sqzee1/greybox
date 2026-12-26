@@ -108,6 +108,10 @@ picked.
 Every tool is a tile in the palette on the left; the keys above are just shortcuts.
 The tiles without a default key can get one in the settings.
 
+**Scale:** dragging a sphere resizes only that axis, with one part or with many
+selected. Hold **Ctrl** to grow both sides at once and **Shift** to keep the
+proportions (the whole selection grows or shrinks).
+
 **Height with the mouse:** while drawing a block, room, floor, stairs, ramp or wall,
 hold **Ctrl** and move the mouse: the base stays locked and the mouse pulls the height
 instead. Release Ctrl to go back to adjusting the base. The key can be changed to Shift
@@ -153,6 +157,8 @@ the key and the next piece is straight again. The key can be changed in the sett
 | Open a union to change its parts and cuts | double-click it, Esc to finish |
 | Edit mesh (vertices, edges, faces) | M |
 | Enter a model to edit one part | double-click the model, Esc to leave |
+| Select one part of a model without entering it | Alt + click |
+| Model parts mode: every click selects the part, not the model | G (or the button next to Wireframe); Alt + click then picks the whole model |
 | Delete | Del |
 | Save / open / new / export | Ctrl+S / Ctrl+O / Ctrl+N / Ctrl+E |
 | Save the selection as a preset | Ctrl+P |
@@ -226,12 +232,23 @@ the map goes into Roblox 1:1, and each Greybox unit is 1 stud.
 | FBX | binary 7.4, hierarchy, UVs, one material per color |
 | GLB / glTF | glTF 2.0, hierarchy, UVs, one material per color |
 | OBJ | geometry + an `.mtl` file |
-| RBXM | a Model with anchored Parts and WedgeParts, with names, colors and folders |
+| RBXM | a Model with anchored Parts and WedgeParts, with names, colors, folders and, optionally, the grid texture |
+
+In RBXM, a union whose cuts are blocks lined up with the blocks they cut comes out
+already cut: the solid is split into plain Parts around each hole, so a doorway, a
+window or a stairwell is open as soon as you insert the file.
+
+**Grid texture.** Roblox only shows images that were uploaded to Roblox, so the
+texture cannot travel inside the file. Export once: `greybox-grid.png` is saved next
+to the `.rbxm`. Upload it in Studio (Asset Manager → Images), copy its id and paste
+it in **Grid texture (asset id)** in the export window. From then on every face
+gets a `Texture` named `Grid`, 8 studs per tile, and the id stays saved.
 
 RBXM limitations, because Roblox does not accept free-form meshes in this format:
 
-- unions come out as a Model with the source parts (negative ones are red and
-  translucent, with "(negative)" in the name), so you can redo the union in Studio;
+- unions with a ramp or with a cut that is rotated against the part it cuts come
+  out as a Model with the source parts (negative ones are red and translucent, with
+  "(negative)" in the name), so you can redo the union in Studio;
 - parts with an edited mesh come out as a Part the size of their bounding box.
 
 It also works without opening the window:
@@ -239,6 +256,7 @@ It also works without opening the window:
 ```sh
 greybox --export map.greybox map.fbx        # the format comes from the extension
 greybox --export map.greybox map.glb 0.28   # third argument = scale (ignored for .rbxm)
+greybox --export map.greybox map.rbxm --texture 123456789   # Roblox id of the grid image
 ```
 
 ## Themes

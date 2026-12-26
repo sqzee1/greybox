@@ -46,7 +46,10 @@ impl Tool {
                 "Clique para selecionar · arraste uma peça para movê-la sobre as superfícies ({align}: pega a rotação da peça embaixo) · arraste no vazio para seleção em caixa · duplo clique entra no modelo",
             ),
             Tool::Move => tr!("Drag the arrows to move along an axis · Shift/Ctrl+click adds to the selection", "Arraste as setas para mover no eixo · Shift/Ctrl+clique soma à seleção"),
-            Tool::Scale => tr!("Drag the spheres to resize · Ctrl resizes from both sides", "Arraste as esferas para redimensionar · Ctrl redimensiona dos dois lados"),
+            Tool::Scale => tr!(
+                "Drag the spheres to resize that axis · Ctrl resizes from both sides · Shift keeps the proportions",
+                "Arraste as esferas para redimensionar só aquele eixo · Ctrl redimensiona dos dois lados · Shift mantém a proporção"
+            ),
             Tool::Rotate => tr!("Drag the rings to rotate around an axis", "Arraste os anéis para girar em torno do eixo"),
             Tool::Block => tr!(
                 "Drag a rectangle on the ground, on top of a part or on a wall · hold {key} and move to pull the height · hold {align} over a part to follow its rotation",
@@ -184,7 +187,10 @@ pub struct ExportDlg {
 }
 
 pub struct Rename {
+    /// Row that shows the text field.
     pub id: Id,
+    /// Every node that gets the new name (the whole selection when the row is selected).
+    pub ids: Vec<Id>,
     pub text: String,
     pub focus: bool,
 }
@@ -224,6 +230,9 @@ pub struct App {
     pub light: Option<crate::render::Light>,
 
     pub drag: Drag,
+    /// Camera look/pan, kept apart from `drag` so the camera can move while a
+    /// block is being drawn or a part dragged.
+    pub cam_drag: Drag,
     /// The wheel changed the camera speed during the current right-button hold,
     /// so releasing the button is not a right-click.
     pub speed_scrolled: bool,
@@ -301,6 +310,7 @@ impl App {
             walk_root: ROOT,
             light: None,
             drag: Drag::None,
+            cam_drag: Drag::None,
             speed_scrolled: false,
             speed_scroll_t: f64::NEG_INFINITY,
             hover: None,
@@ -415,6 +425,7 @@ impl App {
             }
         }
         self.drag = Drag::None;
+        self.cam_drag = Drag::None;
         self.wall_from = None;
         self.renaming = None;
         self.hover = None;
@@ -1123,6 +1134,59 @@ impl App {
         }
     }
 
+    /// Files dropped on the window: into an empty scene the first one opens as
+    /// the project; otherwise each one is added to the scene as a folder.
+    fn drop_files(&mut self, ctx: &egui::Context, now: f64) {
+        let (dropped, hovering) = ctx.input(|i| (i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect::<Vec<_>>(), !i.raw.hovered_files.is_empty()));
+        if hovering {
+            let rect = ctx.screen_rect();
+            let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("drop_overlay")));
+            p.rect_filled(rect, 0.0, egui::Color32::from_black_alpha(140));
+            p.text(rect.center(), egui::Align2::CENTER_CENTER, tr!("Drop .greybox files to add them to the scene", "Solte arquivos .greybox para montar na cena"), egui::FontId::proportional(22.0), egui::Color32::WHITE);
+        }
+        if dropped.is_empty() {
+            return;
+        }
+        let (maps, others): (Vec<_>, Vec<_>) = dropped.into_iter().partition(|p| p.extension().map_or(false, |e| e.eq_ignore_ascii_case("greybox")));
+        if !others.is_empty() {
+            self.say(tr!("Only .greybox files can be dropped here", "Só dá para soltar arquivos .greybox aqui"), true, now);
+        }
+        let mut maps = maps.into_iter();
+        if self.scene.count_parts() == 0 && !self.modified {
+            if let Some(first) = maps.next() {
+                self.load(&first, now);
+            }
+        }
+        let mut added = Vec::new();
+        for path in maps {
+            let res = std::fs::read(&path)
+                .map_err(|e| e.to_string())
+                .and_then(|b| serde_json::from_slice::<FileDoc>(&b).map_err(|e| e.to_string()));
+            match res {
+                Ok(doc) => {
+                    if added.is_empty() {
+                        self.push_undo();
+                    }
+                    let name = path.file_stem().map_or_else(|| "Map".to_string(), |s| s.to_string_lossy().to_string());
+                    let folder = self.scene.add(ROOT, None, &name, Kind::Folder);
+                    for t in &doc.root {
+                        self.scene.insert_tree(folder, None, t);
+                    }
+                    added.push(folder);
+                }
+                Err(e) => self.say(trf!("Could not open the file: {e}", "Não foi possível abrir o arquivo: {e}"), true, now),
+            }
+        }
+        if !added.is_empty() {
+            let n = added.len();
+            self.set_sel(added);
+            self.touch();
+            self.focus();
+            self.say(trf!("{n} map(s) added to the scene", "{n} mapa(s) montado(s) na cena"), false, now);
+        }
+        ctx.request_repaint();
+    }
+
     fn save(&mut self, path: &Path, now: f64) {
         let doc = FileDoc { greybox: 1, root: self.scene.to_tree(ROOT).children };
         let res = serde_json::to_vec(&doc).map_err(|e| e.to_string()).and_then(|b| std::fs::write(path, b).map_err(|e| e.to_string()));
@@ -1193,7 +1257,7 @@ impl App {
                     path.set_extension(fmt.ext());
                 }
                 let trees = std::mem::take(&mut self.export_trees);
-                match export::export(&trees, &path, fmt, self.export_scale) {
+                match export::export(&trees, &path, fmt, self.export_scale, &self.cfg.rbx_texture) {
                     Ok(msg) => self.say(trf!("Exported to {} · {msg}", "Exportado para {} · {msg}", path.display()), false, now),
                     Err(e) => self.say(e, true, now),
                 }
@@ -1277,7 +1341,12 @@ impl App {
             Act::Rename(id) => {
                 if self.scene.exists(id) && id != ROOT {
                     self.reveal(id);
-                    self.renaming = Some(Rename { id, text: self.scene.node(id).name.clone(), focus: true });
+                    let ids = if self.sel.contains(&id) {
+                        self.sel.iter().copied().filter(|s| *s != ROOT && self.scene.exists(*s)).collect()
+                    } else {
+                        vec![id]
+                    };
+                    self.renaming = Some(Rename { id, ids, text: self.scene.node(id).name.clone(), focus: true });
                 }
             }
             Act::RotateY => self.rotate_sel(Quat::from_rotation_y(std::f32::consts::FRAC_PI_2)),
@@ -1323,9 +1392,9 @@ impl App {
             Cmd::Duplicate => Act::Duplicate,
             Cmd::Delete => Act::Delete,
             Cmd::SelectAll => Act::SelectAll,
-            Cmd::Rename => match self.sel.as_slice() {
-                [id] => Act::Rename(*id),
-                _ => return,
+            Cmd::Rename => match self.sel.first() {
+                Some(id) => Act::Rename(*id),
+                None => return,
             },
             Cmd::Confirm => {
                 if self.wall_from.is_some() {
@@ -1386,6 +1455,11 @@ impl App {
                 self.cfg.save();
                 return;
             }
+            Cmd::PickParts => {
+                self.cfg.pick_parts = !self.cfg.pick_parts;
+                self.cfg.save();
+                return;
+            }
             Cmd::Help => Act::Help,
             // Camera keys act while held down (see camera_input).
             Cmd::CamForward | Cmd::CamBack | Cmd::CamLeft | Cmd::CamRight | Cmd::CamUp | Cmd::CamDown | Cmd::Align => return,
@@ -1443,6 +1517,11 @@ impl App {
             self.cam.yaw = yaw.to_radians();
             self.cam.pitch = pitch.to_radians();
         }
+        if let Some([x, z, h]) = script.plan.take() {
+            self.cam.view = View::Top;
+            self.cam.center = Vec3::new(x, 0.0, z);
+            self.cam.ortho_h = h.max(2.0);
+        }
         if std::mem::take(&mut script.want_shot) {
             ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(Default::default()));
         }
@@ -1479,6 +1558,7 @@ impl eframe::App for App {
         }
 
         self.shortcuts(ctx);
+        self.drop_files(ctx, now);
         self.top_panel(ctx);
         self.status_bar(ctx);
         self.left_panel(ctx);
@@ -1565,13 +1645,35 @@ pub fn merge_trees(trees: &[Tree]) -> Result<Part, &'static str> {
     })
 }
 
+/// Joins the open unions of a file (models marked `fused`), as the app does
+/// when it opens one. Files written by scripts use them for doors and windows.
+fn bake(trees: Vec<Tree>) -> Vec<Tree> {
+    trees
+        .into_iter()
+        .map(|mut t| {
+            t.children = bake(std::mem::take(&mut t.children));
+            if !t.fused || !matches!(t.kind, Kind::Model) {
+                return t;
+            }
+            let part = match t.children.as_slice() {
+                [Tree { kind: Kind::Part(p), .. }] if !p.negative => Ok(p.clone()),
+                _ => merge_trees(&t.children),
+            };
+            match part {
+                Ok(p) => Tree { kind: Kind::Part(p), children: Vec::new(), fused: false, ..t },
+                Err(_) => Tree { fused: false, ..t },
+            }
+        })
+        .collect()
+}
+
 /// Headless conversion: `greybox --export input.greybox output.fbx [scale]`.
-pub fn export_cli(input: &str, output: &str, scale: f32) -> Result<String, String> {
+pub fn export_cli(input: &str, output: &str, scale: f32, rbx_texture: &str) -> Result<String, String> {
     let trees = if input == "--demo" {
         layout::demo()
     } else {
         let bytes = std::fs::read(input).map_err(|e| format!("{input}: {e}"))?;
-        serde_json::from_slice::<FileDoc>(&bytes).map_err(|e| format!("{input}: {e}"))?.root
+        bake(serde_json::from_slice::<FileDoc>(&bytes).map_err(|e| format!("{input}: {e}"))?.root)
     };
     let out = Path::new(output);
     let fmt = out
@@ -1581,5 +1683,5 @@ pub fn export_cli(input: &str, output: &str, scale: f32) -> Result<String, Strin
             "Unknown output format (use .fbx, .glb, .gltf, .obj or .rbxm)",
             "Formato de saída desconhecido (use .fbx, .glb, .gltf, .obj ou .rbxm)",
         ))?;
-    export::export(&trees, out, fmt, scale)
+    export::export(&trees, out, fmt, scale, rbx_texture)
 }

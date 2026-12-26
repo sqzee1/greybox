@@ -166,13 +166,30 @@ fn count(nodes: &[ExNode]) -> (usize, usize) {
     (parts, tris)
 }
 
-/// Exports the given trees. Returns a summary to show the user.
-pub fn export(trees: &[Tree], path: &Path, fmt: Format, scale: f32) -> Result<String, String> {
+/// The prototype grid of the app as an image, to upload to Roblox once: one
+/// tile is 8 x 8 studs, with a transparent background so the color of the
+/// part shows through.
+pub const GRID_PNG: &[u8] = include_bytes!("../../assets/grid-texture.png");
+pub const GRID_PNG_NAME: &str = "greybox-grid.png";
+
+/// Turns what the user typed (a number, a link or "rbxassetid://...") into a
+/// Roblox content id. `None` when there is no number in it.
+pub fn rbx_asset(id: &str) -> Option<String> {
+    // A link carries the id as its longest run of digits; a bare id is all digits.
+    let digits = id.split(|c: char| !c.is_ascii_digit()).max_by_key(|s| s.len()).filter(|s| !s.is_empty())?;
+    Some(format!("rbxassetid://{digits}"))
+}
+
+/// Exports the given trees. Returns a summary to show the user. `rbx_texture`
+/// is the Roblox asset id of the grid image (only used by .rbxm; empty = no
+/// texture, and the image is written next to the file, ready to upload).
+pub fn export(trees: &[Tree], path: &Path, fmt: Format, scale: f32, rbx_texture: &str) -> Result<String, String> {
     let io = |e: std::io::Error| trf!("Could not write the file: {e}", "Não foi possível gravar o arquivo: {e}");
     if fmt == Format::Rbxm {
         // In Roblox the unit is the stud: the map always comes out 1:1, unscaled.
         let _ = scale;
-        let (bytes, stats) = rbxm::write(trees, 1.0);
+        let texture = rbx_asset(rbx_texture);
+        let (bytes, stats) = rbxm::write(trees, 1.0, texture.as_deref());
         if stats.instances == 0 {
             return Err(tr!("There are no visible parts to export.", "Não há peças visíveis para exportar.").into());
         }
@@ -181,8 +198,22 @@ pub fn export(trees: &[Tree], path: &Path, fmt: Format, scale: f32) -> Result<St
         if stats.approx > 0 {
             msg += &trf!(" · {} edited mesh(es) became approximate blocks", " · {} malha(s) editada(s) viraram blocos aproximados", stats.approx);
         }
+        if stats.cut > 0 {
+            msg += &trf!(" · {} union(s) exported already cut", " · {} união(ões) exportadas já cortadas", stats.cut);
+        }
         if stats.unions > 0 {
             msg += &trf!(" · {} union(s) exported as a model with the source parts", " · {} união(ões) exportadas como modelo com as peças de origem", stats.unions);
+        }
+        if texture.is_some() {
+            msg += &trf!(" · grid texture on {} faces", " · textura de grade em {} faces", stats.textures);
+        } else {
+            let png = path.with_file_name(GRID_PNG_NAME);
+            std::fs::write(&png, GRID_PNG).map_err(io)?;
+            msg += &trf!(
+                " · no texture: upload {} to Roblox and type its asset id in the export options",
+                " · sem textura: envie {} para o Roblox e digite o id do asset nas opções de exportação",
+                png.display()
+            );
         }
         return Ok(msg);
     }
@@ -204,7 +235,12 @@ pub fn export(trees: &[Tree], path: &Path, fmt: Format, scale: f32) -> Result<St
 
 #[cfg(test)]
 pub(crate) fn rbxm_bytes(trees: &[Tree]) -> Vec<u8> {
-    rbxm::write(trees, 1.0).0
+    rbxm::write(trees, 1.0, None).0
+}
+
+#[cfg(test)]
+pub(crate) fn rbxm_textured(trees: &[Tree], id: &str) -> Vec<u8> {
+    rbxm::write(trees, 1.0, rbx_asset(id).as_deref()).0
 }
 
 #[cfg(test)]
@@ -276,14 +312,70 @@ mod tests {
     }
 
     /// RBXM always comes out 1:1 in studs, whatever scale is requested.
+    /// A slab with a hole cut through it comes out as the blocks around the
+    /// hole, with nothing left where the hole is.
+    #[test]
+    fn rbxm_cuts_block_unions() {
+        use crate::scene::Part;
+        use glam::Vec3;
+        let tree = |name: &str, p: Part| Tree { name: name.into(), kind: Kind::Part(p), children: Vec::new(), visible: true, locked: false, fused: false };
+        let slab = Part::block(Vec3::new(0.0, -1.0, 0.0), Vec3::new(20.0, 2.0, 12.0), [200, 200, 200]);
+        let mut hole = Part::block(Vec3::new(3.0, -1.0, 1.0), Vec3::new(4.0, 6.0, 5.0), [255, 0, 0]);
+        hole.negative = true;
+        let union = crate::app::merge_trees(&[tree("Ground", slab), tree("Well", hole)]).unwrap();
+        let bytes = rbxm_bytes(&[tree("Ground", union)]);
+        let dom = rbx_binary::from_reader(bytes.as_slice()).expect("invalid rbxm");
+        let mut volume = 0.0;
+        let mut parts = 0;
+        for inst in dom.descendants().filter(|i| i.class.as_str() == "Part") {
+            let (Some(Variant::Vector3(s)), Some(Variant::CFrame(cf)), Some(Variant::Float32(tr))) =
+                (inst.properties.get(&"Size".into()), inst.properties.get(&"CFrame".into()), inst.properties.get(&"Transparency".into()))
+            else {
+                panic!("part without size, cframe or transparency");
+            };
+            assert_eq!(*tr, 0.0, "no translucent negative part is left");
+            // No piece reaches into the hole (x 1..5, z -1.5..3.5).
+            let (lo, hi) = (cf.position.x - s.x / 2.0, cf.position.x + s.x / 2.0);
+            let (lz, hz) = (cf.position.z - s.z / 2.0, cf.position.z + s.z / 2.0);
+            assert!(hi <= 1.001 || lo >= 4.999 || hz <= -1.499 || lz >= 3.499, "a piece covers the hole");
+            volume += s.x * s.y * s.z;
+            parts += 1;
+        }
+        assert_eq!(parts, 4);
+        assert!((volume - (20.0 * 2.0 * 12.0 - 4.0 * 2.0 * 5.0)).abs() < 1e-2, "volume {volume}");
+    }
+
+    /// With an asset id, each face of a block gets a Texture with the grid.
+    #[test]
+    fn rbxm_grid_texture() {
+        use crate::scene::Part;
+        use glam::Vec3;
+        let block = Part::block(Vec3::new(0.0, 4.0, 0.0), Vec3::new(8.0, 8.0, 0.5), [200, 200, 200]);
+        let trees = [Tree { name: "Wall".into(), kind: Kind::Part(block), children: Vec::new(), visible: true, locked: false, fused: false }];
+        assert_eq!(rbx_asset("https://create.roblox.com/store/asset/123456789/grid").as_deref(), Some("rbxassetid://123456789"));
+        assert_eq!(rbx_asset("  "), None);
+        let dom = rbx_binary::from_reader(rbxm_textured(&trees, "123456789").as_slice()).expect("invalid rbxm");
+        let tex: Vec<_> = dom.descendants().filter(|i| i.class.as_str() == "Texture").collect();
+        // Only the two 8 x 8 faces: the others are half a stud wide.
+        assert_eq!(tex.len(), 2);
+        for t in tex {
+            assert_eq!(dom.get_by_ref(t.parent()).unwrap().class.as_str(), "Part");
+            assert!(matches!(t.properties.get(&"StudsPerTileU".into()), Some(Variant::Float32(v)) if *v == 8.0));
+            let content = format!("{:?}", t.properties.get(&"Texture".into()).or(t.properties.get(&"TextureContent".into())));
+            assert!(content.contains("rbxassetid://123456789"), "{content}");
+            assert!(t.properties.get(&"Face".into()).is_some());
+        }
+        assert!(rbx_binary::from_reader(rbxm_bytes(&trees).as_slice()).unwrap().descendants().all(|i| i.class.as_str() != "Texture"));
+    }
+
     #[test]
     fn rbxm_ignores_scale() {
         let dir = std::env::temp_dir().join(format!("greybox_rbxm_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let trees = layout::demo();
         let (a, b) = (dir.join("a.rbxm"), dir.join("b.rbxm"));
-        export(&trees, &a, Format::Rbxm, 1.0).unwrap();
-        export(&trees, &b, Format::Rbxm, 0.28).unwrap();
+        export(&trees, &a, Format::Rbxm, 1.0, "").unwrap();
+        export(&trees, &b, Format::Rbxm, 0.28, "").unwrap();
         let (a, b) = (std::fs::read(a).unwrap(), std::fs::read(b).unwrap());
         assert!(a == b, "the scale changed the RBXM");
         assert!(a == rbxm_bytes(&trees));
@@ -370,7 +462,7 @@ mod file_tests {
         std::fs::write(dir.join("expected.txt"), format!("{n} {} {} {} {} {} {}\n", lo.x, lo.y, lo.z, hi.x, hi.y, hi.z)).unwrap();
         for fmt in Format::ALL {
             let path = dir.join(format!("scene.{}", fmt.ext()));
-            let msg = export(&trees, &path, fmt, 1.0).unwrap();
+            let msg = export(&trees, &path, fmt, 1.0, "").unwrap();
             println!("{}: {msg}", fmt.ext());
             assert!(std::fs::metadata(&path).unwrap().len() > 500);
         }

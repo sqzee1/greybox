@@ -52,6 +52,18 @@ pub struct AxisDrag {
     center: Vec3,
     half: Vec3,
     pushed: bool,
+    /// Scale keys held at the last update: (both sides, keep proportions).
+    keys: (bool, bool),
+}
+
+/// A part after a scale drag: the selection is stretched by `f` along each
+/// axis of the gizmo, around `anchor`. With a turned part the stretch is
+/// spread over its own axes, since a part can only grow along them.
+fn stretched(s: &Start, anchor: Vec3, axes: [Vec3; 3], f: Vec3) -> (Vec3, Vec3) {
+    let grow = |v: Vec3| axes[0] * (v.dot(axes[0]) * f.x) + axes[1] * (v.dot(axes[1]) * f.y) + axes[2] * (v.dot(axes[2]) * f.z);
+    let m = glam::Mat3::from_quat(s.rot);
+    let size = s.size * Vec3::new(grow(m.x_axis).length(), grow(m.y_axis).length(), grow(m.z_axis).length());
+    (anchor + grow(s.pos - anchor), size.max(Vec3::splat(MIN_SIZE)))
 }
 
 pub enum Drag {
@@ -308,6 +320,12 @@ impl App {
         best
     }
 
+    /// What a click selects, following the "model parts" mode: with it on a
+    /// click goes straight to the part, and Alt does the opposite either way.
+    pub fn click_target(&self, part: Id, alt: bool) -> Id {
+        self.select_target(part, alt != self.cfg.pick_parts)
+    }
+
     fn scene_dist(&self, ro: Vec3, rd: Vec3) -> f32 {
         if let Some(h) = self.pick(ro, rd, false) {
             return (h.point - ro).length();
@@ -426,6 +444,7 @@ impl App {
             center: f.center,
             half: f.half,
             pushed: false,
+            keys: (false, false),
         }))
     }
 
@@ -443,24 +462,43 @@ impl App {
             }
             _ => self.snap(line_param(ro, rd, d.center, d.dir) - d.t0),
         };
+        // Scale: only the dragged axis changes, however many parts are selected.
+        // Ctrl grows both sides at once; Shift keeps the proportions (every axis follows).
         let sym = mods.command && d.kind == AxisKind::Scale;
+        let whole = mods.shift && d.kind == AxisKind::Scale;
         self.measure = Some(match d.kind {
             AxisKind::Rotate => format!("{:.0}°", delta.to_degrees()),
             AxisKind::Move => format!("{:+.2}", delta),
             AxisKind::Scale => format!("{:+.2}", delta * if sym { 2.0 } else { 1.0 }),
         });
-        if delta == d.value && d.pushed {
+        if delta == d.value && d.pushed && d.keys == (sym, whole) {
             return;
         }
         if delta == 0.0 && !d.pushed {
             return;
         }
         d.value = delta;
+        d.keys = (sym, whole);
         if !d.pushed {
             self.push_undo();
             d.pushed = true;
         }
         let k = if sym { 2.0 } else { 1.0 };
+        // The gizmo of one part follows that part; with several it follows the world.
+        let axes = match (d.single, d.starts.first()) {
+            (true, Some(s)) => {
+                let m = glam::Mat3::from_quat(s.rot);
+                [m.x_axis, m.y_axis, m.z_axis]
+            }
+            _ => [Vec3::X, Vec3::Y, Vec3::Z],
+        };
+        let ext = (d.half[d.idx] * 2.0).max(1e-3);
+        let min = if d.single { MIN_SIZE / ext } else { 0.01 };
+        let f = ((ext + delta * k) / ext).max(min);
+        let mut by_axis = Vec3::ONE;
+        by_axis[d.idx] = f;
+        let factor = if whole { Vec3::splat(f) } else { by_axis };
+        let anchor = if sym { d.center } else { d.center - d.dir * d.half[d.idx] };
         for s in &d.starts {
             let Some(p) = self.scene.part_mut(s.id) else { continue };
             match d.kind {
@@ -470,21 +508,7 @@ impl App {
                     p.pos = d.center + q * (s.pos - d.center);
                     p.rot = (q * s.rot).normalize();
                 }
-                AxisKind::Scale if d.single => {
-                    let new = (s.size[d.idx] + delta * k).max(MIN_SIZE);
-                    let real = new - s.size[d.idx];
-                    p.size = s.size;
-                    p.size[d.idx] = new;
-                    p.pos = if sym { s.pos } else { s.pos + d.dir * (real * 0.5) };
-                }
-                AxisKind::Scale => {
-                    // Several items: uniform scale from the opposite face (like models in Roblox).
-                    let ext = (d.half[d.idx] * 2.0).max(1e-3);
-                    let f = ((ext + delta * k) / ext).max(0.01);
-                    let anchor = if sym { d.center } else { d.center - d.dir * d.half[d.idx] };
-                    p.pos = anchor + (s.pos - anchor) * f;
-                    p.size = (s.size * f).max(Vec3::splat(MIN_SIZE));
-                }
+                AxisKind::Scale => (p.pos, p.size) = stretched(s, anchor, axes, factor),
             }
         }
         self.dirty_dyn = true;
@@ -698,7 +722,7 @@ impl App {
             Drag::OpenPress { start, id, idx } => {
                 if !inp.p_down {
                     // A plain click selects the opening (and the part it belongs to).
-                    let target = self.select_target(id, false);
+                    let target = self.click_target(id, false);
                     self.sel = vec![target];
                     self.open_sel = Some((id, idx));
                     self.dirty = true;
@@ -734,7 +758,7 @@ impl App {
                     match placed {
                         Some((tid, idx)) => {
                             self.scene_changed_from(before);
-                            let target = self.select_target(tid, false);
+                            let target = self.click_target(tid, false);
                             self.sel = vec![target];
                             self.open_sel = Some((tid, idx));
                         }
@@ -783,7 +807,7 @@ impl App {
             }
             let Some(p) = self.scene.part(f.id) else { continue };
             if v.project(p.pos).map_or(false, |s| r.contains(s)) {
-                let t = self.select_target(f.id, false);
+                let t = self.click_target(f.id, false);
                 if !sel.contains(&t) {
                     sel.push(t);
                 }
@@ -813,18 +837,18 @@ impl App {
     fn camera_input(&mut self, ctx: &egui::Context, inp: &In, over: bool, v: &Vp) {
         let ortho = self.cam.is_ortho();
         let ray = inp.pos.map(|p| self.cam.ray(v.ndc(p), v.aspect));
-        if matches!(self.drag, Drag::None) && over {
+        if matches!(self.cam_drag, Drag::None) && over {
             if inp.s_pressed && !ortho {
-                self.drag = Drag::Look;
+                self.cam_drag = Drag::Look;
             } else if inp.m_pressed || inp.s_pressed {
                 let dist = ray.map_or(30.0, |(o, d)| self.scene_dist(o, d));
-                self.drag = Drag::Pan { dist };
+                self.cam_drag = Drag::Pan { dist };
             }
         }
-        match self.drag {
+        match self.cam_drag {
             Drag::Look => {
                 if !inp.s_down {
-                    self.drag = Drag::None;
+                    self.cam_drag = Drag::None;
                     self.save_speed();
                 } else {
                     self.cam.yaw += inp.delta.x * 0.0045;
@@ -833,7 +857,7 @@ impl App {
             }
             Drag::Pan { dist } => {
                 if !(inp.s_down || inp.m_down) {
-                    self.drag = Drag::None;
+                    self.cam_drag = Drag::None;
                     self.save_speed();
                 } else {
                     let (r, u) = (self.cam.right(), self.cam.up());
@@ -854,7 +878,7 @@ impl App {
         }
         // Right button held + wheel: change the fly speed instead of zooming.
         let now = ctx.input(|i| i.time);
-        if inp.s_down && (over || matches!(self.drag, Drag::Look | Drag::Pan { .. })) {
+        if inp.s_down && (over || matches!(self.cam_drag, Drag::Look | Drag::Pan { .. })) {
             // Raw wheel: one notch (about 40 points) is roughly 20% faster or slower.
             if inp.raw_scroll != 0.0 {
                 let speed = (self.cfg.cam_speed * (inp.raw_scroll * 0.0045).exp()).clamp(CAM_SPEED_MIN, CAM_SPEED_MAX);
@@ -903,12 +927,16 @@ impl App {
     fn transform_input(&mut self, resp: &egui::Response, inp: &In, over: bool, v: &Vp, mouse: Pos2, ro: Vec3, rd: Vec3) {
         let multi = inp.mods.shift || inp.mods.command;
         if matches!(self.drag, Drag::None) {
-            self.hover = if over { self.pick(ro, rd, false).map(|h| self.select_target(h.id, inp.mods.alt)) } else { None };
+            self.hover = if over { self.pick(ro, rd, false).map(|h| self.click_target(h.id, inp.mods.alt)) } else { None };
             if over && inp.p_pressed {
                 if let Some(d) = self.gizmo_hit(v, mouse, ro, rd) {
                     self.drag = d;
                 } else if let Some(h) = self.pick(ro, rd, false) {
-                    let target = self.select_target(h.id, inp.mods.alt);
+                    let target = self.click_target(h.id, inp.mods.alt);
+                    if target == h.id && self.select_target(h.id, false) != h.id {
+                        // A part picked out of a model shows up in the explorer.
+                        self.reveal(target);
+                    }
                     let mut toggle_off = None;
                     if !self.sel.contains(&target) {
                         if multi {
@@ -1006,7 +1034,7 @@ impl App {
                         self.edit_root = target;
                         self.expanded.insert(target);
                         self.reveal(target);
-                        let inner = self.select_target(h.id, false);
+                        let inner = self.click_target(h.id, false);
                         self.set_sel(vec![inner]);
                     } else if self.scene.part(target).map_or(false, |p| p.merged.is_some()) {
                         // A union opens up so its parts and cuts can be changed.
@@ -1022,7 +1050,7 @@ impl App {
         }
         if resp.secondary_clicked() && !self.speed_scrolled {
             if let Some(h) = self.pick(ro, rd, false) {
-                let target = self.select_target(h.id, inp.mods.alt);
+                let target = self.click_target(h.id, inp.mods.alt);
                 if !self.sel.contains(&target) {
                     self.set_sel(vec![target]);
                 }
@@ -1053,7 +1081,7 @@ impl App {
                 match self.add_opening(h.id, name, neg) {
                     Ok(idx) => {
                         self.scene_changed_from(before);
-                        let target = self.select_target(h.id, false);
+                        let target = self.click_target(h.id, false);
                         self.set_sel(vec![target]);
                         // The new opening starts selected, ready to be resized or removed.
                         self.open_sel = Some((h.id, idx));
@@ -1867,7 +1895,24 @@ impl App {
                     })
                     .response
                     .rect;
-                [views, wire]
+                // And what a click on a model picks: the whole model or the part under the mouse.
+                let tip = self.tip(
+                    tr!(
+                        "Model parts: a click selects the part inside a model instead of the whole model. Alt + click does the opposite.",
+                        "Peças do modelo: o clique seleciona a peça dentro do modelo, e não o modelo inteiro. Alt + clique faz o contrário."
+                    ),
+                    Cmd::PickParts,
+                );
+                let pick = frame
+                    .show(ui, |ui| {
+                        let mut on = self.cfg.pick_parts;
+                        if panels::toggle_btn(ui, t, crate::icons::Icon::PickPart, None, &mut on, &tip) {
+                            self.run_cmd(Cmd::PickParts);
+                        }
+                    })
+                    .response
+                    .rect;
+                [views, wire, pick]
             })
             .inner
         });
@@ -2030,4 +2075,50 @@ fn arrow(p: &egui::Painter, a: Pos2, b: Pos2, c: Color32) {
     let base = b - dir * head;
     p.line_segment([a, base], Stroke::new(2.5_f32, c));
     p.add(egui::Shape::convex_polygon(vec![b, base + n * head * 0.42, base - n * head * 0.42], c, Stroke::NONE));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn start(pos: Vec3, rot: Quat, size: Vec3) -> Start {
+        Start { id: Id::default(), pos, rot, size }
+    }
+
+    const WORLD: [Vec3; 3] = [Vec3::X, Vec3::Y, Vec3::Z];
+
+    #[test]
+    fn scale_changes_only_the_dragged_axis() {
+        // Two parts side by side, stretched to twice the width from the left face of the selection.
+        let anchor = Vec3::new(-2.0, 0.0, 0.0);
+        let f = Vec3::new(2.0, 1.0, 1.0);
+        let (pos, size) = stretched(&start(Vec3::new(4.0, 3.0, 5.0), Quat::IDENTITY, Vec3::new(4.0, 6.0, 2.0)), anchor, WORLD, f);
+        assert!((size - Vec3::new(8.0, 6.0, 2.0)).length() < 1e-4, "{size}");
+        assert!((pos - Vec3::new(10.0, 3.0, 5.0)).length() < 1e-4, "{pos}");
+        // A part turned a quarter: its own Z lies along the world X, so that is the side that grows.
+        let turned = start(Vec3::ZERO, Quat::from_rotation_y(PI / 2.0), Vec3::new(4.0, 6.0, 2.0));
+        let (pos, size) = stretched(&turned, anchor, WORLD, f);
+        assert!((size - Vec3::new(4.0, 6.0, 4.0)).length() < 1e-4, "{size}");
+        assert!((pos - Vec3::new(2.0, 0.0, 0.0)).length() < 1e-4, "{pos}");
+    }
+
+    #[test]
+    fn scale_with_proportions_changes_every_axis() {
+        let s = start(Vec3::new(4.0, 3.0, 5.0), Quat::from_rotation_y(0.7), Vec3::new(4.0, 6.0, 2.0));
+        let (pos, size) = stretched(&s, Vec3::ZERO, WORLD, Vec3::splat(0.5));
+        assert!((size - Vec3::new(2.0, 3.0, 1.0)).length() < 1e-4, "{size}");
+        assert!((pos - Vec3::new(2.0, 1.5, 2.5)).length() < 1e-4, "{pos}");
+    }
+
+    #[test]
+    fn scale_of_one_turned_part_follows_its_own_axes() {
+        let rot = Quat::from_rotation_y(0.6);
+        let s = start(Vec3::new(1.0, 2.0, 3.0), rot, Vec3::new(4.0, 6.0, 2.0));
+        let m = glam::Mat3::from_quat(rot);
+        let axes = [m.x_axis, m.y_axis, m.z_axis];
+        let anchor = s.pos - axes[0] * 2.0;
+        let (pos, size) = stretched(&s, anchor, axes, Vec3::new(1.5, 1.0, 1.0));
+        assert!((size - Vec3::new(6.0, 6.0, 2.0)).length() < 1e-4, "{size}");
+        assert!((pos - (s.pos + axes[0] * 1.0)).length() < 1e-4, "{pos}");
+    }
 }

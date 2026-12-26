@@ -5,6 +5,8 @@
 //! `mods [ctrl] [shift] [alt]`, `scroll dy`, `text abc`, `shot file.ppm`,
 //! `wait frames`, `sleep ms`, `copy`, `cut`, `paste`, `quit` and
 //! `cam x y z yaw pitch` (degrees), which puts the 3D camera in a known place.
+//! `plan cx cz height` shows the floor plan centered on (cx, cz), `height` studs tall.
+//! `drop file.greybox` drops a file on the window as if dragged from a file manager.
 //! `hold Name` and `release Name` keep a key down across the steps in between.
 
 use eframe::egui::{self, pos2, Event, Modifiers, PointerButton, Pos2};
@@ -20,6 +22,8 @@ enum Step {
     Wait(u32),
     Sleep(u64),
     Cam([f32; 5]),
+    Plan([f32; 3]),
+    Drop(String),
     Quit,
 }
 
@@ -32,6 +36,8 @@ pub struct Script {
     pub want_shot: bool,
     /// Camera position and angles asked for by the script.
     pub cam: Option<[f32; 5]>,
+    /// Floor plan view asked for by the script: center x, center z, visible height.
+    pub plan: Option<[f32; 3]>,
     pub quit: bool,
 }
 
@@ -119,11 +125,13 @@ impl Script {
                 "cut" => steps.push_back(Step::Ev(Event::Cut)),
                 "paste" => steps.push_back(Step::Ev(Event::Paste(String::new()))),
                 "cam" => steps.push_back(Step::Cam([num(&w, 1), num(&w, 2), num(&w, 3), num(&w, 4), num(&w, 5)])),
+                "plan" => steps.push_back(Step::Plan([num(&w, 1), num(&w, 2), num(&w, 3)])),
+                "drop" => steps.push_back(Step::Drop(w[1..].join(" "))),
                 "quit" => steps.push_back(Step::Quit),
                 _ => {}
             }
         }
-        Some(Script { steps, shots: VecDeque::new(), mods: Modifiers::NONE, pos: Pos2::ZERO, wait: 6, want_shot: false, cam: None, quit: false })
+        Some(Script { steps, shots: VecDeque::new(), mods: Modifiers::NONE, pos: Pos2::ZERO, wait: 6, want_shot: false, cam: None, plan: None, quit: false })
     }
 
     /// Injects the next step into the frame's raw input.
@@ -158,6 +166,8 @@ impl Script {
             Step::Wait(n) => self.wait = n,
             Step::Sleep(ms) => std::thread::sleep(std::time::Duration::from_millis(ms)),
             Step::Cam(c) => self.cam = Some(c),
+            Step::Plan(p) => self.plan = Some(p),
+            Step::Drop(path) => raw.dropped_files.push(egui::DroppedFile { path: Some(path.into()), ..Default::default() }),
             Step::Quit => self.quit = true,
         }
     }

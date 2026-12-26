@@ -207,6 +207,55 @@ fn opt_num(ui: &mut egui::Ui, t: &Theme, label: &str, v: &mut f32, range: std::o
     opt_row(ui, t, label, |ui| ui.add_sized([88.0, 22.0], egui::DragValue::new(v).range(range).speed(speed).max_decimals(2)))
 }
 
+/// Reads a pasted color: `#RRGGBB`, `RRGGBB`, `#RGB`, `r, g, b` (0–255) or
+/// Roblox's `Color3.fromRGB(r, g, b)` / `Color3.new(r, g, b)` (0–1).
+pub fn parse_color(text: &str) -> Option<[u8; 3]> {
+    let s = text.trim();
+    let hex = s.trim_start_matches('#').trim_start_matches("0x");
+    if hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        let v: Vec<u8> = match hex.len() {
+            6 => (0..3).map(|i| u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).ok()).collect::<Option<_>>()?,
+            3 => hex.chars().map(|c| c.to_digit(16).map(|d| (d * 17) as u8)).collect::<Option<_>>()?,
+            _ => return None,
+        };
+        return Some([v[0], v[1], v[2]]);
+    }
+    let unit = s.to_ascii_lowercase().starts_with("color3.new");
+    let inner = s.rsplit_once('(').map_or(s, |(_, r)| r).trim_end_matches(')');
+    let nums: Vec<f32> = inner.split([',', ' ', ';']).filter(|w| !w.is_empty()).map(|w| w.trim().parse::<f32>().ok()).collect::<Option<_>>()?;
+    if nums.len() != 3 {
+        return None;
+    }
+    let k = if unit { 255.0 } else { 1.0 };
+    Some([0, 1, 2].map(|i| (nums[i] * k).round().clamp(0.0, 255.0) as u8))
+}
+
+/// Text box with the color as hex; paste or type a color and press Enter to apply it.
+fn color_field(ui: &mut egui::Ui, salt: &str, current: [u8; 3]) -> Option<[u8; 3]> {
+    let id = ui.make_persistent_id(salt);
+    let shown = format!("#{:02X}{:02X}{:02X}", current[0], current[1], current[2]);
+    let mut text = ui.data_mut(|d| d.get_temp::<String>(id)).unwrap_or_else(|| shown.clone());
+    let r = ui.add_sized([84.0, 20.0], egui::TextEdit::singleline(&mut text).font(egui::FontId::monospace(12.0)));
+    r.clone().on_hover_text(tr!(
+        "Paste a color (#RRGGBB, r, g, b or Color3.fromRGB) and press Enter to replace it",
+        "Cole uma cor (#RRGGBB, r, g, b ou Color3.fromRGB) e aperte Enter para substituir"
+    ));
+    let mut out = None;
+    if r.has_focus() {
+        // Applies as soon as a whole color is pasted or typed.
+        if r.changed() {
+            out = parse_color(&text).filter(|c| *c != current);
+        }
+        ui.data_mut(|d| d.insert_temp(id, text));
+    } else {
+        if r.lost_focus() && !ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            out = parse_color(&text).filter(|c| *c != current);
+        }
+        ui.data_mut(|d| d.remove::<String>(id));
+    }
+    out
+}
+
 /// The quick colors, eight per row, sized to the width available.
 fn palette_grid(ui: &mut egui::Ui, t: &Theme, current: [u8; 3]) -> Option<[u8; 3]> {
     let gap = 4.0;
@@ -395,6 +444,17 @@ impl App {
             self.mi(ui, tr!("Duplicate", "Duplicar"), Cmd::Duplicate, has_sel);
             self.mi(ui, tr!("Delete", "Excluir"), Cmd::Delete, has_sel);
             self.mi(ui, tr!("Select All", "Selecionar tudo"), Cmd::SelectAll, true);
+            let pick = self.tip(tr!("Model parts", "Peças do modelo"), Cmd::PickParts);
+            if ui
+                .checkbox(&mut self.cfg.pick_parts, pick)
+                .on_hover_text(tr!(
+                    "A click selects the part inside a model instead of the whole model. Alt + click does the opposite.",
+                    "O clique seleciona a peça dentro do modelo, e não o modelo inteiro. Alt + clique faz o contrário."
+                ))
+                .changed()
+            {
+                self.cfg.save();
+            }
             ui.separator();
             self.selection_items(ui);
         });
@@ -462,10 +522,13 @@ impl App {
             }
             ui.separator();
         }
-        if let Some(id) = single_id {
-            if item(ui, tr!("Rename", "Renomear"), &self.keys.text(Cmd::Rename), true) {
-                self.acts.push(Act::Rename(id));
+        if let Some(&first) = self.sel.first() {
+            let label = if self.sel.len() > 1 { trf!("Rename {} Selected", "Renomear {} selecionados", self.sel.len()) } else { tr!("Rename", "Renomear").to_string() };
+            if item(ui, &label, &self.keys.text(Cmd::Rename), true) {
+                self.acts.push(Act::Rename(first));
             }
+        }
+        if let Some(id) = single_id {
             if is_model && item(ui, tr!("Edit Inside Model", "Editar dentro do modelo"), &self.keys.text(Cmd::Confirm), true) {
                 self.acts.push(Act::EnterModel(id));
             }
@@ -836,6 +899,9 @@ impl App {
             if tool != Tool::Stamp {
                 opt_row(ui, t, tr!("Color", "Cor"), |ui| {
                     ui.color_edit_button_srgb(&mut p.color);
+                    if let Some(c) = color_field(ui, "tool_color_hex", p.color) {
+                        p.color = c;
+                    }
                 });
                 if let Some(c) = palette_grid(ui, t, p.color) {
                     p.color = c;
@@ -985,8 +1051,28 @@ impl App {
         } else {
             self.search_rows(ROOT, &needle, &mut rows);
         }
+        // A rename that just started (F2, menu) must show its row: the list only
+        // draws the rows in view, so leave the search and scroll there first.
+        let pending = self.renaming.as_ref().filter(|r| r.focus).map(|r| r.id);
+        if let Some(rid) = pending {
+            if !rows.iter().any(|(id, _)| *id == rid) && !needle.is_empty() {
+                self.search.clear();
+                rows.clear();
+                self.collect_rows(ROOT, 0, &mut rows);
+            }
+        }
         ui.spacing_mut().item_spacing.y = 1.0;
-        let out = egui::ScrollArea::vertical().id_salt("tree").auto_shrink([false, false]).show_rows(ui, ROW_H, rows.len(), |ui, range| {
+        let mut area = egui::ScrollArea::vertical().id_salt("tree").auto_shrink([false, false]);
+        if let Some(i) = pending.and_then(|rid| rows.iter().position(|(id, _)| *id == rid)) {
+            let step = ROW_H + 1.0;
+            let (cur, view) = ui.data(|d| d.get_temp::<(f32, f32)>(egui::Id::new("explorer_scroll"))).unwrap_or((0.0, ui.available_height()));
+            let view = view.max(step);
+            let (top, bottom) = (i as f32 * step, i as f32 * step + ROW_H);
+            if top < cur || bottom > cur + view {
+                area = area.vertical_scroll_offset((top - view * 0.4).max(0.0));
+            }
+        }
+        let out = area.show_rows(ui, ROW_H, rows.len(), |ui, range| {
             for i in range {
                 let (id, depth) = rows[i];
                 if self.scene.exists(id) {
@@ -1006,6 +1092,7 @@ impl App {
                 );
             }
         });
+        ui.data_mut(|d| d.insert_temp(egui::Id::new("explorer_scroll"), (out.state.offset.y, out.inner_rect.height())));
         // Dropping on empty space moves the item back to the root.
         let below = Rect::from_min_max(pos2(out.inner_rect.left(), out.inner_rect.top() + out.content_size.y), out.inner_rect.max);
         if below.height() > 4.0 {
@@ -1293,6 +1380,7 @@ impl App {
         x += 20.0;
 
         let eye = Rect::from_center_size(pos2(rect.right() - 12.0, cy), vec2(18.0, 18.0));
+        let lock = Rect::from_center_size(pos2(rect.right() - 31.0, cy), vec2(18.0, 18.0));
         let mut rename = self.renaming.take();
         if let Some(r) = rename.as_mut().filter(|r| r.id == id) {
             let field = Rect::from_min_max(pos2(x - 3.0, rect.top() + 1.0), pos2(rect.right() - 4.0, rect.bottom() - 1.0));
@@ -1308,9 +1396,12 @@ impl App {
             } else if te.lost_focus() {
                 let cancel = ui.input(|i| i.key_pressed(egui::Key::Escape));
                 let text = r.text.trim().to_string();
-                if !cancel && !text.is_empty() && text != name {
+                let targets: Vec<Id> = r.ids.iter().copied().filter(|i| self.scene.exists(*i) && self.scene.node(*i).name != text).collect();
+                if !cancel && !text.is_empty() && !targets.is_empty() {
                     self.push_undo();
-                    self.scene.node_mut(id).name = text;
+                    for i in targets {
+                        self.scene.node_mut(i).name = text.clone();
+                    }
                     self.modified = true;
                 }
                 rename = None;
@@ -1325,10 +1416,8 @@ impl App {
                     p.circle_stroke(eye.center(), 3.5, Stroke::new(1.3_f32, fg));
                 }
             }
-            if locked {
-                let c = pos2(rect.right() - 30.0, cy);
-                p.rect_filled(Rect::from_center_size(pos2(c.x, c.y + 2.0), vec2(8.0, 6.0)), 1.0, fg.gamma_multiply(0.8));
-                p.circle_stroke(pos2(c.x, c.y - 1.5), 2.6, Stroke::new(1.2_f32, fg.gamma_multiply(0.8)));
+            if locked || resp.hovered() {
+                paint_lock(&p, lock.center(), locked, fg.gamma_multiply(if locked { 0.9 } else { 0.6 }));
             }
         }
         self.renaming = rename;
@@ -1345,13 +1434,22 @@ impl App {
                 let n = self.scene.node_mut(id);
                 n.visible = !n.visible;
                 self.touch();
+            } else if lock.contains(pos) {
+                // Locked parts can't be picked in the viewport, only here in the explorer.
+                if selected {
+                    self.set_flag(|n| n.locked = !locked);
+                } else {
+                    self.push_undo();
+                    self.scene.node_mut(id).locked = !locked;
+                    self.touch();
+                }
             } else {
                 self.explorer_select(ui, id, rows);
             }
         }
         let dpos = click_pos.unwrap_or(rect.center());
         // only rename if the row was already selected (avoids renaming when quickly clicking different rows)
-        if resp.double_clicked() && selected && !arrow.contains(dpos) && !eye.contains(dpos) {
+        if resp.double_clicked() && selected && !arrow.contains(dpos) && !eye.contains(dpos) && !lock.contains(dpos) {
             self.acts.push(Act::Rename(id));
         }
         if resp.secondary_clicked() && !selected {
@@ -1527,6 +1625,9 @@ impl App {
             let mut c = current;
             opt_row(ui, t, tr!("Custom", "Personalizada"), |ui| {
                 if ui.color_edit_button_srgb(&mut c).changed() {
+                    new_color = Some(c);
+                }
+                if let Some(c) = color_field(ui, "sel_color_hex", current) {
                     new_color = Some(c);
                 }
             });
@@ -1722,6 +1823,14 @@ impl App {
                     section(ui, t, tr!("OPTIONS", "OPÇÕES"));
                     if dlg.format == Format::Rbxm {
                         ui.label(tr!("Scale: always 1 to 1 (1 unit = 1 stud)", "Escala: sempre 1 para 1 (1 unidade = 1 stud)"));
+                        ui.horizontal(|ui| {
+                            ui.label(tr!("Grid texture (asset id)", "Textura de grade (id do asset)"));
+                            ui.add(egui::TextEdit::singleline(&mut self.cfg.rbx_texture).desired_width(120.0).hint_text("rbxassetid"))
+                                .on_hover_text(tr!(
+                                    "Roblox only shows images uploaded to it. Export once without an id: the grid image is saved next to the file. Upload it in Studio (Asset Manager → Images) and type its id here; from then on every export comes textured.",
+                                    "O Roblox só mostra imagens enviadas para ele. Exporte uma vez sem id: a imagem da grade é salva ao lado do arquivo. Envie-a no Studio (Asset Manager → Images) e digite o id aqui; daí em diante toda exportação sai com textura.",
+                                ));
+                        });
                     } else {
                         ui.horizontal(|ui| {
                             ui.label(tr!("Scale", "Escala"));
@@ -1738,8 +1847,8 @@ impl App {
                     ui.add_space(4.0);
                     let note = match dlg.format {
                         Format::Rbxm => tr!(
-                            "The map goes into Roblox with the same measurements, in studs. Blocks and ramps become Part and WedgePart; unions come out as a Model with their source parts.",
-                            "O mapa entra no Roblox com as mesmas medidas, em studs. Blocos e rampas viram Part e WedgePart; uniões saem como Model com as peças de origem.",
+                            "The map goes into Roblox with the same measurements, in studs. Blocks and ramps become Part and WedgePart. Block cuts (doors, windows, stairwells) come out already cut; other unions come out as a Model with their source parts.",
+                            "O mapa entra no Roblox com as mesmas medidas, em studs. Blocos e rampas viram Part e WedgePart. Cortes em bloco (portas, janelas, vãos de escada) já saem cortados; outras uniões saem como Model com as peças de origem.",
                         ),
                         Format::Fbx => tr!(
                             "Binary FBX 7.4 in meters (1 stud × scale = 1 m), with hierarchy, UVs and one material per color.",
@@ -1849,6 +1958,7 @@ impl App {
                         vec![
                             (tr!("Click", "Clique").into(), tr!("Select (Shift or Ctrl adds)", "Selecionar (Shift ou Ctrl soma)")),
                             (tr!("Alt + click", "Alt + clique").into(), tr!("Select the part inside the model", "Selecionar a peça dentro do modelo")),
+                            (k(Cmd::PickParts), tr!("Model parts: every click selects the part, not the model (Alt then picks the model)", "Peças do modelo: todo clique seleciona a peça, não o modelo (Alt passa a pegar o modelo)")),
                             (tr!("Double-click", "Duplo clique").into(), tr!("Enter the model, or open a union to change its parts and cuts", "Entrar no modelo, ou abrir uma união para mexer nas peças e recortes")),
                             (tr!("Drag part", "Arrastar peça").into(), tr!("Move; collides with the ground, walls and sides", "Mover; encosta no chão, nas paredes e nas laterais")),
                             (format!("{} / {}", k(Cmd::RotateY), k(Cmd::Tilt)), tr!("Rotate / tilt 90°", "Girar / inclinar 90°")),
@@ -2025,6 +2135,13 @@ impl App {
                             "A peça arrastada para rente a paredes e laterais em vez de atravessá-las"
                         ))
                         .changed();
+                    cfg_changed |= ui
+                        .checkbox(&mut self.cfg.pick_parts, tr!("Model parts: a click selects the part, not the model", "Peças do modelo: o clique seleciona a peça, não o modelo"))
+                        .on_hover_text(tr!(
+                            "With this on, clicking a model selects the part under the mouse. Alt + click does the opposite.",
+                            "Ligado, clicar num modelo seleciona a peça sob o mouse. Alt + clique faz o contrário."
+                        ))
+                        .changed();
                     ui.horizontal(|ui| {
                         ui.label(tr!("Key to pull the height while drawing", "Tecla para puxar a altura ao desenhar"));
                         for key in ["Ctrl", "Shift", "Alt"] {
@@ -2145,4 +2262,37 @@ impl App {
         }
     }
 
+}
+
+/// Padlock icon for the explorer rows: closed when locked, open otherwise.
+fn paint_lock(p: &egui::Painter, c: egui::Pos2, locked: bool, col: Color32) {
+    let body = Rect::from_center_size(pos2(c.x, c.y + 2.5), vec2(9.0, 7.0));
+    p.rect_filled(body, 1.5, col);
+    let st = Stroke::new(1.4_f32, col);
+    let (l, r, top) = (c.x - 2.8, c.x + 2.8, c.y - 4.5);
+    let right_end = if locked { body.top() } else { body.top() - 2.5 };
+    let mut pts = vec![pos2(l, body.top()), pos2(l, top + 2.0)];
+    pts.extend((0..=6).map(|k| {
+        let a = std::f32::consts::PI * (1.0 + k as f32 / 6.0);
+        pos2(c.x + 2.8 * a.cos(), top + 2.0 + 2.8 * a.sin())
+    }));
+    pts.push(pos2(r, right_end));
+    p.add(egui::Shape::line(pts, st));
+}
+
+#[cfg(test)]
+mod color_tests {
+    use super::parse_color;
+    #[test]
+    fn pasted_colors() {
+        assert_eq!(parse_color("#FF8000"), Some([255, 128, 0]));
+        assert_eq!(parse_color("ff8000"), Some([255, 128, 0]));
+        assert_eq!(parse_color("#f80"), Some([255, 136, 0]));
+        assert_eq!(parse_color("12, 34, 56"), Some([12, 34, 56]));
+        assert_eq!(parse_color("Color3.fromRGB(12, 34, 56)"), Some([12, 34, 56]));
+        assert_eq!(parse_color("Color3.new(1, 0.5, 0)"), Some([255, 128, 0]));
+        assert_eq!(parse_color("rgb(1,2,3)"), Some([1, 2, 3]));
+        assert_eq!(parse_color("#12345"), None);
+        assert_eq!(parse_color("blue"), None);
+    }
 }

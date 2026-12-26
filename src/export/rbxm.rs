@@ -1,17 +1,28 @@
-//! Roblox binary model (.rbxm): Part, WedgePart, Model and Folder.
+//! Roblox binary model (.rbxm): Part, WedgePart, Model, Folder and Texture.
 //!
 //! Edited meshes have no Part equivalent: they become a block the size of
-//! their bounding box. Unions become a Model with the source parts (negative
-//! ones come out translucent, ready for Union/Negate in Studio).
+//! their bounding box. A union whose cuts are blocks lined up with the parts
+//! they cut comes out already cut: each block is split into the smaller
+//! blocks left around the holes, so a stairwell or a doorway is open in
+//! Studio. Any other union becomes a Model with the source parts (negative
+//! ones translucent, ready for Union/Negate in Studio).
+//!
+//! With a texture asset id, every face of every solid part gets a Texture
+//! with the prototype grid, tiled in studs like in the app.
 
-use crate::scene::{Kind, Part, Shape, Tree};
+use crate::scene::{boxes_overlap, union_sources, Kind, Part, Shape, Tree};
 use glam::{Mat3, Quat, Vec3};
 
 const PART: usize = 0;
 const WEDGE: usize = 1;
 const MODEL: usize = 2;
 const FOLDER: usize = 3;
-const CLASS_NAMES: [&str; 4] = ["Part", "WedgePart", "Model", "Folder"];
+const TEXTURE: usize = 4;
+const CLASS_NAMES: [&str; 5] = ["Part", "WedgePart", "Model", "Folder", "Texture"];
+/// Studs covered by one tile of the grid image (8 x 8 cells of one stud).
+pub const GRID_TILE: f32 = 8.0;
+/// NormalId of the faces across each local axis: (+, -).
+const FACES: [(u32, u32); 3] = [(0, 3), (1, 4), (2, 5)];
 
 struct Inst {
     class: usize,
@@ -22,13 +33,63 @@ struct Inst {
     size: Vec3,
     color: [u8; 3],
     transparency: f32,
+    /// Texture only: the NormalId of its face.
+    face: u32,
 }
 
 #[derive(Default)]
 pub struct Stats {
     pub instances: usize,
     pub approx: usize,
+    /// Unions exported as their source parts (not cut).
     pub unions: usize,
+    /// Unions exported already cut into blocks.
+    pub cut: usize,
+    pub textures: usize,
+}
+
+/// What is left of the box `lo..hi` after taking `bmin..bmax` out of it: up
+/// to six smaller boxes around the hole.
+fn subtract_box(mut lo: Vec3, mut hi: Vec3, bmin: Vec3, bmax: Vec3, out: &mut Vec<(Vec3, Vec3)>) {
+    const E: f32 = 1e-4;
+    if (0..3).any(|k| bmin[k] >= hi[k] - E || bmax[k] <= lo[k] + E) {
+        out.push((lo, hi));
+        return;
+    }
+    for k in 0..3 {
+        if bmin[k] > lo[k] + E {
+            let mut h = hi;
+            h[k] = bmin[k];
+            out.push((lo, h));
+            lo[k] = bmin[k];
+        }
+        if bmax[k] < hi[k] - E {
+            let mut l = lo;
+            l[k] = bmax[k];
+            out.push((l, hi));
+            hi[k] = bmax[k];
+        }
+    }
+}
+
+/// The source parts of a union, split into solid and negative ones. `false`
+/// when one of them is itself a union (a negative one) or a negative part
+/// that is not a block.
+fn leaves(t: &Tree, pos: &mut Vec<(String, Part)>, neg: &mut Vec<Part>) -> bool {
+    match &t.kind {
+        Kind::Part(p) => {
+            if p.merged.is_some() || (p.negative && !matches!(p.shape, Shape::Block)) {
+                return false;
+            }
+            if p.negative {
+                neg.push(p.clone());
+            } else {
+                pos.push((t.name.clone(), p.clone()));
+            }
+            true
+        }
+        _ => t.children.iter().all(|c| leaves(c, pos, neg)),
+    }
 }
 
 struct Ctx {
@@ -48,11 +109,69 @@ impl Ctx {
             size: Vec3::ONE,
             color: [163, 162, 165],
             transparency: 0.0,
+            face: 0,
         });
         self.insts.len() as i32 - 1
     }
 
+    /// Exports a union already cut, when every cut is a block lined up with
+    /// the blocks it runs into. Returns `false` (and exports nothing) if not.
+    fn cut_union(&mut self, name: &str, p: &Part, parent: i32) -> bool {
+        let (mut pos, mut neg) = (Vec::new(), Vec::new());
+        for t in union_sources(p) {
+            if !leaves(&t, &mut pos, &mut neg) {
+                return false;
+            }
+        }
+        let mut plan: Vec<Option<Vec<(Vec3, Vec3)>>> = Vec::new();
+        for (_, sp) in &pos {
+            let hits: Vec<&Part> = neg.iter().filter(|n| boxes_overlap(sp, n)).collect();
+            if hits.is_empty() {
+                plan.push(None);
+                continue;
+            }
+            if !matches!(sp.shape, Shape::Block) {
+                return false;
+            }
+            let inv = sp.rot.inverse();
+            let mut boxes = vec![(-sp.size * 0.5, sp.size * 0.5)];
+            for n in hits {
+                // The cut, seen from the block: it has to lie along its axes.
+                let m = Mat3::from_quat((inv * n.rot).normalize());
+                let cols = [m.x_axis.abs(), m.y_axis.abs(), m.z_axis.abs()];
+                if cols.iter().any(|c| c.max_element() < 0.9995) {
+                    return false;
+                }
+                let half = (cols[0] * n.size.x + cols[1] * n.size.y + cols[2] * n.size.z) * 0.5;
+                let c = inv * (n.pos - sp.pos);
+                let mut next = Vec::new();
+                for (lo, hi) in boxes {
+                    subtract_box(lo, hi, c - half, c + half, &mut next);
+                }
+                boxes = next;
+            }
+            plan.push(Some(boxes));
+        }
+        self.stats.cut += 1;
+        let id = self.push(MODEL, name, parent);
+        for ((n, sp), boxes) in pos.iter().zip(plan) {
+            match boxes {
+                None => self.part(n, sp, id),
+                Some(boxes) => {
+                    for (lo, hi) in boxes {
+                        let piece = Part { pos: sp.pos + sp.rot * ((lo + hi) * 0.5), size: hi - lo, ..sp.clone() };
+                        self.part(n, &piece, id);
+                    }
+                }
+            }
+        }
+        true
+    }
+
     fn part(&mut self, name: &str, p: &Part, parent: i32) {
+        if p.merged.is_some() && !p.negative && self.cut_union(name, p, parent) {
+            return;
+        }
         if let Some(m) = &p.merged {
             // Union: exports the source parts, repositioned, inside a Model.
             self.stats.unions += 1;
@@ -231,18 +350,39 @@ fn prop_header(class: usize, name: &str, ty: u8) -> Vec<u8> {
     d
 }
 
-pub fn write(trees: &[Tree], scale: f32) -> (Vec<u8>, Stats) {
+/// `texture`: content id of the grid image ("rbxassetid://..."), put on the
+/// faces of every solid part that are at least one stud wide.
+pub fn write(trees: &[Tree], scale: f32, texture: Option<&str>) -> (Vec<u8>, Stats) {
     let mut ctx = Ctx { insts: Vec::new(), scale, stats: Stats::default() };
     let root = ctx.push(MODEL, "Greybox", -1);
     for t in trees {
         ctx.tree(t, root);
     }
+    if texture.is_some() {
+        for id in 0..ctx.insts.len() {
+            let (class, size, solid) = (ctx.insts[id].class, ctx.insts[id].size, ctx.insts[id].transparency == 0.0);
+            if class > WEDGE || !solid {
+                continue;
+            }
+            for (axis, (plus, minus)) in FACES.iter().enumerate() {
+                let (a, b) = (size[(axis + 1) % 3], size[(axis + 2) % 3]);
+                if a.min(b) < 1.0 {
+                    continue;
+                }
+                for face in [*plus, *minus] {
+                    let t = ctx.push(TEXTURE, "Grid", id as i32) as usize;
+                    ctx.insts[t].face = face;
+                    ctx.stats.textures += 1;
+                }
+            }
+        }
+    }
     let insts = &ctx.insts;
     let mut stats = ctx.stats;
-    stats.instances = insts.len() - 1;
+    stats.instances = insts.len() - 1 - stats.textures;
 
     // Only the classes actually used go into the file, with compact ids.
-    let used: Vec<usize> = (0..4).filter(|c| insts.iter().any(|i| i.class == *c)).collect();
+    let used: Vec<usize> = (0..CLASS_NAMES.len()).filter(|c| insts.iter().any(|i| i.class == *c)).collect();
 
     let mut out = Vec::new();
     out.extend(b"<roblox!\x89\xff\x0d\x0a\x1a\x0a");
@@ -274,6 +414,24 @@ pub fn write(trees: &[Tree], scale: f32) -> (Vec<u8>, Stats) {
         }
         chunk(&mut out, b"PROP", &d);
 
+        if *class == TEXTURE {
+            let mut d = prop_header(cid, "Texture", 0x01);
+            for _ in &list {
+                string(&mut d, texture.unwrap_or_default());
+            }
+            chunk(&mut out, b"PROP", &d);
+
+            let mut d = prop_header(cid, "Face", 0x12);
+            interleave(&mut d, &list.iter().map(|i| i.face).collect::<Vec<_>>());
+            chunk(&mut out, b"PROP", &d);
+
+            for name in ["StudsPerTileU", "StudsPerTileV"] {
+                let mut d = prop_header(cid, name, 0x04);
+                floats(&mut d, &vec![GRID_TILE * scale; list.len()]);
+                chunk(&mut out, b"PROP", &d);
+            }
+            continue;
+        }
         if *class > WEDGE {
             continue;
         }

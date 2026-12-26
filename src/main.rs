@@ -27,11 +27,16 @@ fn main() -> eframe::Result {
     let args: Vec<String> = std::env::args().collect();
     if args.get(1).map(String::as_str) == Some("--export") {
         let (Some(input), Some(output)) = (args.get(2), args.get(3)) else {
-            eprintln!("usage: greybox --export <input.greybox | --demo> <output.fbx|glb|gltf|obj|rbxm> [scale]");
+            eprintln!("usage: greybox --export <input.greybox | --demo> <output.fbx|glb|gltf|obj|rbxm> [scale] [--texture <roblox asset id>]");
             std::process::exit(2);
         };
         let scale = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(1.0);
-        match app::export_cli(input, output, scale) {
+        // The grid texture of an .rbxm: the id given here, or the one saved in the app.
+        let texture = match args.iter().position(|a| a == "--texture") {
+            Some(i) => args.get(i + 1).cloned().unwrap_or_default(),
+            None => config::Config::load().rbx_texture,
+        };
+        match app::export_cli(input, output, scale, &texture) {
             Ok(msg) => println!("{output}: {msg}"),
             Err(e) => {
                 eprintln!("error: {e}");
@@ -64,8 +69,28 @@ fn main() -> eframe::Result {
         renderer: eframe::Renderer::Glow,
         // In scripted tests the window may be hidden; without vsync it does not stall.
         vsync: std::env::var_os("GREYBOX_SCRIPT").is_none(),
+        event_loop_builder: x11_for_file_drop(),
         ..Default::default()
     };
     let open = args.get(1).filter(|a| !a.starts_with("--")).cloned();
     eframe::run_native("Greybox", options, Box::new(move |cc| Ok(Box::new(app::App::new(cc, cfg, open)))))
+}
+
+/// winit only delivers dropped files through X11, not native Wayland, so on
+/// Linux the window opens through X11 (XWayland under a Wayland desktop) when
+/// a display is there. GREYBOX_WAYLAND=1 keeps native Wayland.
+#[cfg(target_os = "linux")]
+fn x11_for_file_drop() -> Option<eframe::EventLoopBuilderHook> {
+    if std::env::var_os("DISPLAY").is_none() || std::env::var_os("GREYBOX_WAYLAND").is_some() {
+        return None;
+    }
+    Some(Box::new(|b| {
+        use winit::platform::x11::EventLoopBuilderExtX11;
+        b.with_x11();
+    }))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn x11_for_file_drop() -> Option<eframe::EventLoopBuilderHook> {
+    None
 }

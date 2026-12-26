@@ -23,12 +23,16 @@ pub struct Config {
     pub cam_speed: f32,
     /// When dragging, parts rest against their neighbors instead of passing through them.
     pub collide: bool,
+    /// A click on a model selects the part under the mouse, not the whole model.
+    pub pick_parts: bool,
     /// Key that, held while drawing, adjusts the height: "Ctrl", "Shift" or "Alt".
     pub lift_key: String,
     /// Shortcuts that differ from the defaults (command → key combos).
     pub keys: BTreeMap<String, Vec<String>>,
     /// Interface language: "en" or "pt-BR".
     pub language: String,
+    /// Roblox asset id of the grid image, put on the parts of an .rbxm export.
+    pub rbx_texture: String,
 }
 
 impl Default for Config {
@@ -46,9 +50,11 @@ impl Default for Config {
             shadows: true,
             cam_speed: 32.0,
             collide: true,
+            pick_parts: false,
             lift_key: "Ctrl".into(),
             keys: BTreeMap::new(),
             language: "en".into(),
+            rbx_texture: String::new(),
         }
     }
 }

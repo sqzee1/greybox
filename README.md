@@ -12,6 +12,11 @@ GLB, glTF, OBJ or RBXM (Roblox Studio).
 - **Doors and windows** that open the wall, stop at the depth you want or come as a
   solid piece, with flat, arched or pointed tops.
 - **Walls and fences** drawn point by point that you can bend, restyle and close later.
+- **Materials:** wood, brick, metal, glass, neon and 30 more, plus your own made from
+  colour, normal, roughness and metal images. They go along in the exports.
+- **Models from Blender and others:** drop a GLB, glTF, FBX, OBJ, BLEND or STL in, or put
+  one in the place of a block, already in its size.
+- **Photo mode:** hides everything and takes pictures in up to 8K.
 - **A preset brush:** hold the mouse and sweep to scatter trees, rocks or anything you saved.
 - **Blender-style editing:** G, R, T, mesh editing, bevel, loop cut and knife, with a
   W A S D camera.
@@ -40,7 +45,7 @@ choose *Open* and confirm (or run `xattr -cr "/Applications/Greybox.app"`).
 
 ## Building from source
 
-Build it with Rust (stable). The result is a single executable with no installer:
+Build it with Rust (stable) and a C compiler, for the library that reads FBX. The result is a single executable with no installer:
 `target/release/greybox` on Linux and macOS, `greybox.exe` on Windows 10/11.
 
 ```sh
@@ -68,11 +73,13 @@ The 3D view fills the window and everything else floats over it.
 
 - **Bottom:** the dock, with the transform tools, every piece you can draw, the preset
   library and the build wheel. Click the tool in use to put it away. The options of the
-  piece (height, thickness, wall style, color...) show up right above it.
+  piece (height, thickness, wall style, color...) show up right above it. With something
+  selected they are its own size, color and material, and what you pick there also goes for
+  the next pieces.
 - **Top left:** the menu, the explorer switch and the file name; next to them the union
   and grouping actions, the grid, angle and collide switches, and the view mode.
 - **Top right:** the 3D · Plan · Front · Side switch, wireframe, model parts, weather,
-  music and export.
+  materials, music, photo mode and export.
 - **Left:** the explorer with the scene tree (O hides it; drag its right edge to resize).
 - **Right:** the properties of whatever is selected. It is not there when nothing is.
 - **Bottom right, if you turn them on:** what the keys do right now, and the statistics
@@ -99,6 +106,7 @@ tap on Z still switches the wireframe.
 Pieces drop into place and settle, with a ring and some dust where they land; rooms,
 stairs and presets put themselves together piece by piece. Parts glide to where they are
 moved, turned, scaled or put back by undo, and the hole of a cut follows the mouse live.
+Panels, windows and menus come in the same way.
 It is all drawn over the scene and never changes it. **Settings → View and effects**
 has the speed of the animations, from very slow to fast, and a switch to turn them off.
 
@@ -178,7 +186,7 @@ T scales because S flies backwards.
 
 | Key | Tool |
 | --- | --- |
-| 1 | Block: drag the base and let go |
+| 1 | Block: drag the base, let go, set the height with the mouse and click |
 | 2 | Wall or fence, point by point; press 2 again for the next style |
 | 3 | Preset library |
 | 4 · 5 | Room (four walls, floor and ceiling optional) · Floor |
@@ -186,18 +194,22 @@ T scales because S flies backwards.
 | 8 | Door or window |
 | 9 | Preset brush |
 | 0 | Hole: drag a rectangle on any face |
+| J | Ruler |
 | Ctrl+1–4 | Select · Move · Scale · Rotate tools, with arrows, spheres and rings |
 | Shift+Space | wheel with those four |
 
 - **Building on top of things:** the base goes on whatever is under the mouse: the
   ground, the top of a part or the side of a wall (it then grows out of the wall).
-- **Stairs and ramps** drawn up to a platform stop at its side, as tall as it is.
-- **Yellow lines** show when the sides or the middle line up with another part. Hold
-  **Alt** to ignore them.
-- **Height:** letting go of the mouse places the piece at the height of the bar. To
-  change it, hold **Ctrl** while you draw and move the mouse. It works for blocks, walls,
-  rooms, floors, stairs and ramps, and in Subtract mode it sets how deep the cut goes.
-  The key can be changed in the settings.
+- **Stairs and ramps** drawn up to a platform stop at its side, as tall as it is. The mouse
+  wheel adds or takes one step at a time while you draw.
+- **Yellow lines** show when the sides, the middle or the height line up with another part,
+  and when gaps are the same. Hold **Alt** to ignore them. **Align** in the properties
+  lines up what is selected, and **End** rests it on what is below.
+- **Height:** drag the base, let go, and the mouse pulls the height; a click places the
+  piece. To do it all in one go, hold **Ctrl** while you drag: the height follows the mouse
+  and letting go of Ctrl builds the piece. It works for blocks, rooms, stairs and ramps, and
+  in Subtract mode it sets how deep the cut goes. Walls and floors take the height of the
+  bar, or the one Ctrl gives them. The key can be changed in the settings.
 - **Balls on the faces** of the selected part pull that face. Hold **Shift** before
   pulling and a new block comes out of it.
 
@@ -207,12 +219,15 @@ T scales because S flies backwards.
 
 Click point by point. Click the first point to close the wall all around; Enter,
 right-click or the last point again finishes it, and Backspace takes back the last point.
-There are five styles: stone wall, fence, plain wall, low wall and battlements. Starting
+There are five styles: stone wall, fence, plain wall, low wall and battlements; the
+buttons over the dock change it at any time, even halfway through one. Starting
 at the loose end of a wall goes on from there.
 
 The wall stays one piece you can change later: select it and pull its **white balls** to
 move the points, or a **blue diamond** (or double-click the wall) to make a new one. Del
-takes out the point you picked. Style, height, thickness, the space between posts and
+takes out the point you picked. Walls and posts that are joined follow each other when one
+of them moves, and never overlap at the corner. The last style you used is the one the next
+wall gets. Style, height, thickness, the space between posts and
 closing it all around are in the properties, and its doors and windows stay in place.
 
 **Doors, windows and holes**
@@ -227,12 +242,27 @@ window. The top can be flat, arched or pointed.
 - **Negate off:** it is a solid door or window, with its frame, set in the wall. Tick
   Negate later and it becomes the opening, and the other way around.
 
-Drag one to slide it along its wall or drop it on another one, closing the old hole. The
-balls change its size, Del closes it, and its measures are in the properties. Hold Alt to
+Click to place one in its usual size or drag to draw it as large as you want. Drag one that
+is there to slide it along its wall or drop it on another one, closing the old hole. The
+balls change its size, the arrow pulls how deep it goes, Del closes it, and its measures are in the properties. Hold Alt to
 ignore them and reach the part behind. For a hole of any other shape, see
 [Union and cutting](#union-and-cutting).
 
 ![Moving a window to another wall](docs/move-window.png)
+
+**Measuring**
+
+![The ruler and the distances around a part](docs/ruler.png)
+
+Whatever is selected shows how far it is from its neighbors, from the edges of what it
+stands on, and from its own edges to what stands on it. Point at another part to see the
+distance to that one.
+
+For anything else there is the **ruler** (J): click two points, or drag from one to the
+other. It catches corners and edges, shows the straight distance and how much of it is
+width, height and depth, and **Shift** keeps it along one of them. Pointing at a part shows
+its size. Backspace takes out the last one; **Keep on screen** leaves them there with the
+other tools.
 
 **Following a turned part:** hold **C** with the mouse over a part and whatever you are
 doing takes that part's rotation, however it was turned or tilted:
@@ -291,7 +321,9 @@ While editing a mesh, E extrudes: fly up with the right mouse button held.
 | Build wheel / last piece | hold Space / tap Space |
 | View wheel / wireframe | hold Z / tap Z |
 | Search commands | F3 |
-| Weather and music | L |
+| Weather and music · materials | L · Shift+M |
+| Import a model · replace the selection with one | Ctrl+Shift+I · Ctrl+Shift+R |
+| Photo mode | F12 |
 | Help | F1 |
 
 Dragging a part with the Select tool slides it over other surfaces: the ground, the
@@ -348,8 +380,60 @@ other. Hold **Ctrl** (or turn on the eraser) to take out only what the brush pai
 
 In the explorer you can rename items, drag parts into folders and models, hide them
 (the dot on the right of the row) and lock them. A part's color and size are in the
-properties panel. A **Folder** only organizes; a **Model** behaves like a single part, and
+properties panel, where the arrow beside each title folds what you do not use. A **Folder** only organizes; a **Model** behaves like a single part, and
 double-clicking it lets you go inside to work on a specific part.
+
+## Materials
+
+![Materials window](docs/materials.png)
+
+Every part has a **Material** in its properties, and **Shift+M** opens the window with all
+of them, each shown on a ball: wood, brick, stone, metal, studs and more. Click one to put
+it on the selection; size and turn of the pattern are per part. The arrow beside
+**Material** in the properties opens a few to pick from quickly.
+
+### Color and gradients
+
+![Gradients, studs and the color window](docs/gradient.png)
+
+A color goes over any material and keeps its pattern. **No color** (the crossed-out swatch)
+leaves the material the way it is.
+
+In the color window, **Gradient** puts several colors along the width, the height or the
+depth of the part. Click the strip to add a color, drag its marks, right-click one to take
+it out.
+
+To make your own, drop the images of a texture on the window or press **New from images**.
+The names say what each one is (`_basecolor`, `_normal`, `_roughness`, `_metallic`, `_ao`,
+`_emissive`, or packed as ORM), and roughness, metal, relief, glow, transparency and tile
+size can be adjusted while you look. Yours are kept for every project and also travel
+inside the `.greybox` files that use them.
+
+## Models from other programs
+
+Drop a `.glb`, `.gltf`, `.fbx`, `.obj`, `.blend` or `.stl` on the window (or **File → Import
+3D Model**, Ctrl+Shift+I). It comes in with its parts, textures and smooth shading, resting
+on what is under the mouse. `.blend` files need Blender installed: it is run in the
+background to convert them.
+
+**Replace with a model** (Ctrl+Shift+R, or the button in the properties) puts a model in the
+place of what is selected, scaled to its box. A part whose mesh was edited counts as a box
+again. In the properties you can then keep the proportions of the model, turn it by 90°, or
+go back to the block. Models already in the scene are listed there to be used again, and are
+stored only once in the file.
+
+## Photo mode
+
+![A picture taken in photo mode](docs/photo.png)
+
+**F12** (or the camera button) hides the panels, the grid, the outlines and the handles.
+Fly around as usual, set the lens and the shape of the picture in the bar at the bottom,
+which goes away when the mouse rests, and press **Space**. Esc leaves.
+
+Pictures are drawn apart from the screen in Full HD, 4K or 8K. Each one is the average of 64
+exposures, so edges are clean and shadows get softer with the distance. They are saved as
+PNG in the `Greybox` folder inside your pictures folder. If the graphics card cannot take the
+size, the picture comes out smaller and the message says so.
 
 ## Union and cutting
 
@@ -378,35 +462,53 @@ the map goes into Roblox 1:1, and each Greybox unit is 1 stud.
 
 | Format | What comes out |
 | --- | --- |
-| FBX | binary 7.4, hierarchy, UVs, one material per color |
-| GLB / glTF | glTF 2.0, hierarchy, UVs, one material per color |
-| OBJ | geometry + an `.mtl` file |
-| RBXM | a Model with anchored Parts and WedgeParts, with names, colors, folders and, optionally, the grid texture |
+| FBX | binary 7.4, hierarchy, UVs, materials with their images inside |
+| GLB / glTF | glTF 2.0, hierarchy, UVs, PBR materials with their images inside |
+| OBJ | geometry + an `.mtl` file and a folder with the images |
+| RBXM | the map in greybox: anchored Parts and WedgeParts with a grid, in the same models and folders |
 
-In RBXM, a union whose cuts are blocks lined up with the blocks they cut comes out
-already cut: the solid is split into plain Parts around each hole, so a doorway, a
-window or a stairwell is open as soon as you insert the file. Arched and pointed doors
-come out as a stack of thin Parts that follow the curve.
+Gradients go into FBX, GLB, glTF and OBJ as a small image. Over a material, a gradient comes
+out as a single color.
 
-**Grid texture.** Roblox only shows images that were uploaded to Roblox, so the
-texture cannot travel inside the file. Export once: `greybox-grid.png` is saved next
-to the `.rbxm`. Upload it in Studio (Asset Manager → Images), copy its id and paste
-it in **Grid texture (asset id)** in the export window. From then on every face
-gets a `Texture` named `Grid`, 8 studs per tile, and the id stays saved.
+**One file per model**, in the export window, makes a folder (`map-glb`, for example) with a
+file for each model and each loose part, instead of a single file with everything. The ones
+that are the same and share a name (`Crate 1`, `Crate 2`) go only once, as `Crate`, and each
+file keeps its place on the map.
 
-RBXM limitations, because Roblox does not accept free-form meshes in this format:
+### To Roblox
 
-- unions with a ramp or with a cut that is rotated against the part it cuts come
-  out as a Model with the source parts (negative ones are red and translucent, with
-  "(negative)" in the name), so you can redo the union in Studio;
-- parts with an edited mesh come out as a Part the size of their bounding box.
+1. Export the map as **RBXM** and drop it into Studio: it is the whole map in greybox, 1 to 1,
+   ready to walk around.
+2. Export it again as **GLB** or FBX, scale `1`, with **One file per model**.
+3. In Studio, open all of those files at once in **Import 3D** and turn on
+   *Insert Using Scene Position* (leave *Merge Meshes* off): each model lands on top of its
+   box. Delete the box. For the copies of a model, duplicate it and put it where the other
+   boxes are.
+
+In the RBXM nothing tries to look like the real thing:
+
+- an imported model, even one in several meshes, and an edited mesh are a single box, as big
+  as they are and with their name;
+- a part has a single color, and no material: only glass stays see-through. **Use Roblox
+  materials**, in the export window, gives each part the closest one instead; the images of
+  your own materials are then saved in a folder next to the file, to upload;
+- doors, windows, stairwells and any cut lined up with what it cuts are open: the solid is
+  split into plain Parts around each hole. Arched and pointed doors come out as a stack of
+  thin Parts that follow the curve, any other round hole is as big as its box, and a slanted
+  one is left closed.
+
+**The grid** is the one of the Baseplate of Roblox Studio, 8 studs per tile, in a `Texture`
+named `Grid` on each face: there is nothing to upload. To use an image of yours, upload it in
+Studio and paste its id in **Another texture (id)**; the id stays saved.
 
 It also works without opening the window:
 
 ```sh
 greybox --export map.greybox map.fbx        # the format comes from the extension
 greybox --export map.greybox map.glb 0.28   # third argument = scale (ignored for .rbxm)
-greybox --export map.greybox map.rbxm --texture 123456789   # Roblox id of the grid image
+greybox --export map.greybox map.glb --each  # one file per model, in the folder "map"
+greybox --export map.greybox map.rbxm       # the map in greybox for Roblox Studio
+greybox --export map.greybox map.rbxm --texture 123456789 --materials   # your own image, Roblox materials
 ```
 
 ## Themes
@@ -422,8 +524,9 @@ Light and Paper. The choice is saved in `~/.config/greybox/config.json`
 
 - The window only redraws when something changes: when idle, CPU usage is zero. The dust
   of the weather keeps it redrawing a little; turn the dust off to get back to zero.
-- OpenGL rendering with the parts batched into a few draw calls; the grid is computed
-  in the shader, with no textures loaded.
+- OpenGL rendering with the parts batched into a few draw calls. The grid is computed
+  in the shader, and the images of a material are only made or read when a part uses it.
+- Copies of an imported model share one mesh, in memory and in the file.
 - The shadow map is only redrawn when a part changes, and the soft shade only when the
   camera or a part moves. Both can be switched off in the view mode menu.
 - Animated pieces leave the static batch while they move, so nothing else is rebuilt.
@@ -435,7 +538,7 @@ Light and Paper. The choice is saved in `~/.config/greybox/config.json`
 cargo test
 ```
 
-Covers solid cutting/union, doors, walls and the brush, the shortcuts (conflict-free
+Covers solid cutting/union, doors, walls and the brush, materials, reading models, the shortcuts (conflict-free
 defaults, rebinding and saving), preset randomization, reading the generated RBXM with Rojo's library
 (`rbx_binary`), and writes an example scene in every format to `target/export_test/`.
 
@@ -446,6 +549,9 @@ work, the weather, the interface sounds and the low-poly cards come from
 [Pentagon Builder](https://github.com/ItsDeimox/pentagon-builder) by Deimox, a map editor
 for Godot, rewritten here in Rust. Its code is under the MIT license
 ([copy](assets/LICENSE-pentagon-builder.txt)).
+
+FBX and OBJ files are read with [ufbx](https://github.com/ufbx/ufbx) (MIT or public domain)
+and glTF with the [gltf](https://github.com/gltf-rs/gltf) crate (MIT or Apache-2.0).
 
 The music and two of the sounds (the stretching ones) are **for non-commercial use only**
 and may not be redistributed on their own; see

@@ -1,7 +1,7 @@
 //! Interface: shared widgets, menus, the explorer, properties and windows.
 //! Where the panels go is decided in `shell.rs`.
 
-use crate::app::{Act, App, Opt, Tool};
+use crate::app::{Act, App, Confirm, Opt, Tool};
 use crate::camera::View;
 use crate::editmesh::{Elem, MeshOp};
 use crate::export::Format;
@@ -245,18 +245,24 @@ pub fn color_field(ui: &mut egui::Ui, salt: &str, current: [u8; 3]) -> Option<[u
     out
 }
 
-/// The quick colors, eight per row, sized to the width available.
-pub fn palette_grid(ui: &mut egui::Ui, t: &Theme, current: [u8; 3]) -> Option<[u8; 3]> {
+/// The quick colors, eight per row, sized to the width available. `more` goes
+/// at the end of the first row.
+pub fn palette_grid(ui: &mut egui::Ui, t: &Theme, current: Option<[u8; 3]>, more: Option<&mut dyn FnMut(&mut egui::Ui, f32)>) -> Option<[u8; 3]> {
     let gap = 4.0;
-    let size = ((ui.available_width() - gap * 7.0) / 8.0).floor().clamp(14.0, 24.0);
+    let cols = if more.is_some() { 9.0 } else { 8.0 };
+    let size = ((ui.available_width() - gap * (cols - 1.0)) / cols).floor().clamp(14.0, 24.0);
     let mut picked = None;
+    let mut more = more;
     for row in PALETTE.chunks(8) {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = gap;
             for c in row {
-                if swatch(ui, t, *c, *c == current, size) {
+                if swatch(ui, t, *c, Some(*c) == current, size) {
                     picked = Some(*c);
                 }
+            }
+            if let Some(f) = more.take() {
+                f(ui, size);
             }
         });
     }
@@ -364,6 +370,7 @@ impl App {
             self.mi(ui, tr!("Save", "Salvar"), Cmd::Save, true);
             self.mi(ui, tr!("Save As…", "Salvar como…"), Cmd::SaveAs, true);
             ui.separator();
+            self.mi(ui, tr!("Import 3D Model…", "Importar modelo 3D…"), Cmd::Import, true);
             self.mi(ui, tr!("Export…", "Exportar…"), Cmd::Export, true);
             ui.separator();
             self.mi(ui, tr!("Settings and Shortcuts…", "Configurações e atalhos…"), Cmd::Settings, true);
@@ -416,6 +423,8 @@ impl App {
                 (View::Front, tr!("Front", "Frente"), self.keys.text(Cmd::ViewFront)),
                 (View::Side, tr!("Side", "Lado"), self.keys.text(Cmd::ViewSide)),
             ];
+            self.mi(ui, tr!("Photo Mode", "Modo foto"), Cmd::Photo, true);
+            ui.separator();
             for (v, label, key) in views {
                 if ui.add(egui::Button::new(label).shortcut_text(key).selected(self.cam.view == v)).clicked() {
                     self.acts.push(Act::View(v));
@@ -490,6 +499,7 @@ impl App {
         self.mi(ui, tr!("Negate (cuts what it is in)", "Negar (recorta onde estiver)"), Cmd::Negate, has_sel);
         ui.separator();
         self.mi(ui, tr!("Edit Mesh", "Editar malha"), Cmd::EditMesh, has_sel);
+        self.mi(ui, tr!("Replace with a 3D Model…", "Substituir por modelo 3D…"), Cmd::Replace, has_sel);
         if let Some((id, at)) = self.menu_at.filter(|(id, _)| self.scene.part(*id).map_or(false, |p| crate::walls::wall_line(p).is_some())) {
             if item(ui, tr!("Add a Point to the Wall Here", "Criar um ponto na parede aqui"), tr!("Double-click", "Duplo clique"), true) {
                 let now = self.now;
@@ -593,6 +603,7 @@ impl App {
             Tool::Hole => (Icon::Hole, tr!("Hole", "Vão")),
             Tool::Stamp => (Icon::Preset, "Preset"),
             Tool::Brush => (Icon::Brush, tr!("Brush", "Pincel")),
+            Tool::Ruler => (Icon::Ruler, tr!("Ruler", "Régua")),
         }
     }
 
@@ -611,6 +622,29 @@ impl App {
                 out.push((*c, 0));
             }
             self.search_rows(*c, needle, out);
+        }
+    }
+
+    /// Opens the folders and models a row is in, and closes the ones that were
+    /// only opened for the last one shown.
+    fn follow_row(&mut self, id: Id) {
+        let mut up = Vec::new();
+        let mut p = self.scene.node(id).parent;
+        while p != ROOT {
+            up.push(p);
+            p = self.scene.node(p).parent;
+        }
+        for old in std::mem::take(&mut self.auto_open) {
+            if up.contains(&old) {
+                self.auto_open.push(old);
+            } else if old != id {
+                self.expanded.remove(&old);
+            }
+        }
+        for p in up {
+            if self.expanded.insert(p) {
+                self.auto_open.push(p);
+            }
         }
     }
 
@@ -638,8 +672,25 @@ impl App {
         icons::paint(ui.painter(), Rect::from_center_size(pos2(left + 14.0, field.rect.center().y), vec2(12.0, 12.0)), Icon::Search, t.text_dim);
         ui.add_space(2.0);
 
+        // Whatever was just selected in the scene is shown here, with its folders open.
+        let mut goal = None;
+        if self.shown_sel != self.sel {
+            self.shown_sel = self.sel.clone();
+            goal = self.sel.first().copied().filter(|id| self.scene.exists(*id));
+            if let Some(id) = goal {
+                self.follow_row(id);
+            }
+        }
         let mut rows = Vec::new();
-        let needle = self.search.trim().to_lowercase();
+        let mut needle = self.search.trim().to_lowercase();
+        if let Some(id) = goal.filter(|_| !needle.is_empty()) {
+            let mut found = Vec::new();
+            self.search_rows(ROOT, &needle, &mut found);
+            if !found.iter().any(|r| r.0 == id) {
+                self.search.clear();
+                needle.clear();
+            }
+        }
         if needle.is_empty() {
             self.collect_rows(ROOT, 0, &mut rows);
         } else {
@@ -667,7 +718,20 @@ impl App {
                 area = area.vertical_scroll_offset((top - view * 0.4).max(0.0));
             }
         }
+        // Out of view, the list glides to it.
+        let goal = goal.and_then(|id| rows.iter().position(|r| r.0 == id)).filter(|i| {
+            let (cur, view) = ui.data(|d| d.get_temp::<(f32, f32)>(egui::Id::new("explorer_scroll"))).unwrap_or((0.0, 0.0));
+            let top = *i as f32 * (ROW_H + 1.0);
+            top < cur || top + ROW_H > cur + view
+        });
+        let smooth = self.fx.on;
         let out = area.show_rows(ui, ROW_H, rows.len(), |ui, range| {
+            if let Some(i) = goal {
+                let top = ui.max_rect().top() + (i as f32 - range.start as f32) * (ROW_H + 1.0);
+                let rect = Rect::from_min_size(pos2(ui.max_rect().left(), top), vec2(1.0, ROW_H));
+                let how = if smooth { egui::style::ScrollAnimation::duration(0.22) } else { egui::style::ScrollAnimation::none() };
+                ui.scroll_to_rect_animation(rect, Some(egui::Align::Center), how);
+            }
             for i in range {
                 let (id, depth) = rows[i];
                 if self.scene.exists(id) {
@@ -699,6 +763,8 @@ impl App {
                 self.drop_nodes(*p, ROOT);
             }
         }
+        // What was picked in the list itself is already in view.
+        self.shown_sel = self.sel.clone();
     }
 
     fn explorer_row(&mut self, ui: &mut egui::Ui, id: Id, depth: usize, rows: &[(Id, usize)]) {
@@ -820,6 +886,8 @@ impl App {
                 if !self.expanded.remove(&id) {
                     self.expanded.insert(id);
                 }
+                // Opened or closed by hand: it stays like that.
+                self.auto_open.retain(|o| *o != id);
             } else if eye.contains(pos) {
                 self.push_undo();
                 let n = self.scene.node_mut(id);
@@ -948,11 +1016,36 @@ impl App {
 
     // ---- properties --------------------------------------------------------
 
-    fn begin_prop_edit(&mut self) {
+    pub fn begin_prop_edit(&mut self) {
         if !self.prop_session {
             self.push_undo();
             self.prop_session = true;
         }
+    }
+
+    /// Title of a part of the panel with an arrow that opens and closes it.
+    /// How it was left is kept.
+    pub fn fold(&mut self, ui: &mut egui::Ui, t: &Theme, key: &str, title: &str, open: bool) -> bool {
+        let open = self.cfg.folds.get(key).copied().unwrap_or(open);
+        ui.add_space(8.0);
+        let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 16.0), Sense::click());
+        let c = if resp.hovered() { t.text } else { t.text_dim };
+        let mut job = egui::text::LayoutJob::default();
+        job.append(title, 0.0, egui::TextFormat { font_id: FontId::new(10.5, semibold()), color: c, extra_letter_spacing: 0.7, ..Default::default() });
+        let g = ui.painter().layout_job(job);
+        ui.painter().galley(pos2(r.left(), r.center().y - g.size().y * 0.5), g, c);
+        // It turns as it opens.
+        let k = ui.ctx().animate_bool_with_time(resp.id.with("fold"), open, 0.12);
+        let (s, a) = (3.6, std::f32::consts::FRAC_PI_2 * k);
+        let mid = pos2(r.right() - 8.0, r.center().y);
+        let at = |x: f32, y: f32| mid + vec2(x * a.cos() - y * a.sin(), x * a.sin() + y * a.cos());
+        ui.painter().add(egui::Shape::line(vec![at(-s * 0.5, -s), at(s * 0.5, 0.0), at(-s * 0.5, s)], Stroke::new(1.5_f32, c)));
+        if resp.on_hover_text(if open { tr!("Hide", "Esconder") } else { tr!("Show", "Mostrar") }).clicked() {
+            self.cfg.folds.insert(key.into(), !open);
+            self.cfg.save();
+        }
+        ui.add_space(2.0);
+        open
     }
 
     pub fn properties(&mut self, ui: &mut egui::Ui) {
@@ -988,6 +1081,8 @@ impl App {
                 Kind::Part(p) => {
                     let base = match &p.merged {
                         Some(m) => trf!("Union of {} items", "União de {} itens", m.sources.len()),
+                        // A wall cut at an angle is still a wall.
+                        None if p.wall.is_some() => tr!("Wall", "Muro").to_string(),
                         None => p.shape.label().to_string(),
                     };
                     if p.negative {
@@ -1004,37 +1099,48 @@ impl App {
                 self.scene.node_mut(id).name = name;
                 self.modified = true;
             }
-            ui.label(egui::RichText::new(kind_label).size(12.0).color(t.text_dim));
+            // Up here because what is below changes with it: it stays under the
+            // mouse to be turned back.
+            let negative = self.scene.part(id).map(|p| p.negative);
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new(kind_label).size(12.0).color(t.text_dim));
+                let Some(mut negative) = negative else { return };
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .checkbox(&mut negative, tr!("Negate", "Negar"))
+                        .on_hover_text(tr!("The part becomes a cut in whatever it is in. Click the hole to make it a part again.", "A peça vira um recorte onde estiver encostada. Clique no buraco para ela voltar a ser peça."))
+                        .changed()
+                    {
+                        self.acts.push(Act::Negate);
+                    }
+                });
+            });
         } else {
             ui.label(trf!("{} items selected · {} parts", "{} itens selecionados · {} peças", sel.len(), parts.len()));
         }
 
         // Color
-        if !parts.is_empty() {
-            section(ui, t, tr!("COLOR", "COR"));
-            let current = self.scene.part(parts[0]).map(|p| p.color).unwrap_or(DEFAULT_COLOR);
-            let mut new_color = None;
-            let mut c = current;
+        if let Some(coat) = parts.first().and_then(|id| self.scene.part(*id)).map(|p| self.coat_of(p)) {
+            let open = self.fold(ui, t, "color", tr!("COLOR", "COR"), true);
+            let mut pick = None;
             opt_row(ui, t, tr!("Custom", "Personalizada"), |ui| {
-                if ui.color_edit_button_srgb(&mut c).changed() {
-                    new_color = Some(c);
-                }
-                if let Some(c) = color_field(ui, "sel_color_hex", current) {
-                    new_color = Some(c);
+                pick = crate::paint::button(ui, t, "sel_color", &coat, vec2(40.0, 22.0), false);
+                if coat.bare || coat.grad.is_some() {
+                    ui.label(crate::paint::name(&coat).color(t.text));
+                } else if let Some(c) = color_field(ui, "sel_color_hex", coat.color) {
+                    pick = Some(crate::paint::Pick::Color(c));
                 }
             });
-            if let Some(c) = palette_grid(ui, t, current) {
-                new_color = Some(c);
+            if open {
+                pick = crate::paint::quick(ui, t, &coat).or(pick);
             }
-            if let Some(c) = new_color {
-                self.begin_prop_edit();
-                for id in &parts {
-                    if let Some(p) = self.scene.part_mut(*id) {
-                        p.color = c;
-                    }
-                }
-                self.touch();
+            if let Some(p) = pick {
+                self.paint_parts(&parts, &p);
             }
+        }
+
+        if !parts.is_empty() && self.edit.is_none() {
+            self.material_section(ui, t, &parts);
         }
 
         // Transform
@@ -1055,21 +1161,16 @@ impl App {
             let (ry, rx, rz) = part.rot.to_euler(EulerRot::YXZ);
             // Add 0.0 so "-0" is never shown.
             let mut rot = Vec3::new(rx.to_degrees(), ry.to_degrees(), rz.to_degrees()).map(|a| (a * 1000.0).round() / 1000.0 + 0.0);
-            let mut negative = part.negative;
             section(ui, t, tr!("TRANSFORM", "TRANSFORMAÇÃO"));
             let pc = vec3_row(ui, tr!("Position", "Posição"), &mut pos, step, f32::MIN);
             let sc = vec3_row(ui, tr!("Size", "Tamanho"), &mut size, step, MIN_SIZE);
             let rc = vec3_row(ui, tr!("Rotation", "Rotação"), &mut rot, 1.0, f32::MIN);
-            if ui
-                .checkbox(&mut negative, tr!("Negate", "Negar"))
-                .on_hover_text(tr!("The part becomes a cut in whatever it is in. Click the hole to make it a part again.", "A peça vira um recorte onde estiver encostada. Clique no buraco para ela voltar a ser peça."))
-                .changed()
-            {
-                self.acts.push(Act::Negate);
-            }
             if pc || sc || rc {
                 self.begin_prop_edit();
-                if let Some(p) = self.scene.part_mut(id) {
+                if pc && !sc && !rc {
+                    let d = pos - self.scene.part(id).map_or(pos, |p| p.pos);
+                    self.shift_parts(&[id], d);
+                } else if let Some(p) = self.scene.part_mut(id) {
                     p.pos = pos;
                     p.size = size.max(Vec3::splat(MIN_SIZE));
                     if rc {
@@ -1084,23 +1185,24 @@ impl App {
             section(ui, t, tr!("TRANSFORM", "TRANSFORMAÇÃO"));
             if vec3_row(ui, tr!("Center", "Centro"), &mut pos, step, f32::MIN) {
                 self.begin_prop_edit();
-                let d = pos - center;
-                for id in &parts {
-                    if let Some(p) = self.scene.part_mut(*id) {
-                        p.pos += d;
-                    }
-                }
+                self.shift_parts(&parts, pos - center);
                 self.touch();
             }
             let s = hi - lo;
             ui.label(egui::RichText::new(trf!("Dimensions  {:.2} × {:.2} × {:.2}", "Dimensões  {:.2} × {:.2} × {:.2}", s.x, s.y, s.z)).size(12.0).color(t.text_dim));
         }
 
+        if self.edit.is_none() && !parts.is_empty() && self.selected_opening().is_none() {
+            self.model_section(ui, t);
+            self.align_section(ui, t);
+        }
+
         // State
-        section(ui, t, tr!("STATE", "ESTADO"));
+        let open = self.fold(ui, t, "state", tr!("STATE", "ESTADO"), true);
         let first = self.scene.node(sel[0]);
         let (mut visible, mut locked) = (first.visible, first.locked);
-        ui.horizontal(|ui| {
+        if open {
+            ui.horizontal(|ui| {
             if ui.checkbox(&mut visible, tr!("Visible", "Visível")).changed() {
                 self.set_flag(|n| n.visible = visible);
             }
@@ -1109,10 +1211,13 @@ impl App {
                 .on_hover_text(tr!("Locked parts cannot be selected in the viewport", "Peças travadas não podem ser selecionadas na viewport")).changed() {
                 self.set_flag(|n| n.locked = locked);
             }
-        });
+            });
+        }
 
         // Quick actions
-        section(ui, t, tr!("ACTIONS", "AÇÕES"));
+        if !self.fold(ui, t, "actions", tr!("ACTIONS", "AÇÕES"), true) {
+            return;
+        }
         ui.horizontal_wrapped(|ui| {
             if let Some(id) = single {
                 if matches!(self.scene.node(id).kind, Kind::Model) && ui.button(tr!("Edit inside model", "Editar dentro do modelo")).clicked() {
@@ -1156,6 +1261,9 @@ impl App {
                 let mut new = d;
                 opt_num(ui, t, tr!("Width", "Largura"), &mut new.w, 0.5..=500.0, 0.25);
                 opt_num(ui, t, tr!("Height", "Altura"), &mut new.h, 0.5..=500.0, 0.25);
+                if opt_num(ui, t, tr!("Thickness", "Espessura"), &mut new.d, 0.1..=100.0, 0.05).changed() {
+                    new.thick = Some(new.d);
+                }
                 top_row(ui, t, &mut new.top);
                 if new != d {
                     self.begin_prop_edit();
@@ -1168,7 +1276,6 @@ impl App {
         };
         let Some(wall) = self.scene.part(id).map(crate::recipe::uncut) else { return };
         // Measured along the opening itself, so it also works on a wall that was turned or tilted.
-        let up = neg.axes()[1];
         let sill0 = crate::layout::opening_sill(&neg, &wall);
         let on_wall = sill0.is_some();
         let sill0 = sill0.unwrap_or(0.0);
@@ -1194,6 +1301,10 @@ impl App {
             .checkbox(&mut negate, tr!("Negate", "Negar"))
             .on_hover_text(tr!("On: opens the wall. Off: a solid piece set in it.", "Ligado: abre a parede. Desligado: uma peça sólida encaixada nela."))
             .changed();
+        let mut deep = solid.as_ref().filter(|_| idx.is_none()).map(|s| s.2.d);
+        if let Some(d) = &mut deep {
+            changed |= opt_num(ui, t, tr!("Thickness", "Espessura"), d, 0.1..=100.0, 0.05).changed();
+        }
         if plain && idx.is_some() {
             let thick = crate::layout::reach(&wall, neg.axes()[2]) * 2.0;
             let mut through = new.deep.map_or(true, |d| d >= thick - 0.01);
@@ -1209,31 +1320,9 @@ impl App {
             self.acts.push(Act::Negate);
         } else if changed {
             self.begin_prop_edit();
-            let mut n = neg.clone();
-            n.size.x = w;
-            if on_wall {
-                // The bottom stays where it is (or follows the sill); the height grows upwards.
-                let low = if sill < 0.01 { -0.1 } else { sill };
-                let mid0 = sill0 + neg.size.y * 0.5;
-                n.size.y = sill + h - low;
-                n.pos += up * ((low + sill + h) * 0.5 - mid0);
-            } else {
-                n.size.y = h;
-                n.pos += up * ((h - neg.size.y) * 0.5);
-            }
-            if plain {
-                n.open = Some(new);
-                crate::layout::set_depth(&mut n, &wall);
-                crate::doors::shape(&mut n);
-            }
-            match (idx, solid) {
-                (Some(idx), _) => self.change_opening(id, idx, n),
-                (None, Some((door, ..))) => {
-                    let (d, at) = crate::doors::from_hole(&n, &wall);
-                    self.change_door(door, at, d);
-                }
-                _ => {}
-            }
+            let was = solid.as_ref().map(|s| (s.2.d, s.2.thick));
+            let thick = deep.and_then(|d| if was.map_or(false, |w| (w.0 - d).abs() < 1e-4) { was.and_then(|w| w.1) } else { Some(d) });
+            self.reshape_opening(w, h, on_wall.then_some(sill), new, thick);
         }
         ui.add_space(2.0);
         if idx.is_some() {
@@ -1244,7 +1333,7 @@ impl App {
             });
         }
         ui.label(
-            egui::RichText::new(tr!("Drag it in the scene to move it, even onto another wall. The balls pull its sides.", "Arraste na cena para mover, até para outra parede. As bolinhas puxam os lados."))
+            egui::RichText::new(tr!("Drag it in the scene to move it, even onto another wall. The balls pull its sides and the blue arrow its depth.", "Arraste na cena para mover, até para outra parede. As bolinhas puxam os lados e a seta azul, a profundidade."))
                 .size(11.5)
                 .color(t.text_dim),
         );
@@ -1263,9 +1352,8 @@ impl App {
                 }
             });
         });
-        if new.style != run.style && [run.h, run.t] == run.style.size() {
-            // Still at its usual measures: it takes the ones of the new style.
-            [new.h, new.t] = new.style.size();
+        if new.style != run.style {
+            new = run.restyled(new.style);
         }
         opt_num(ui, t, tr!("Height", "Altura"), &mut new.h, 0.2..=500.0, 0.25);
         opt_num(ui, t, tr!("Thickness", "Espessura"), &mut new.t, 0.1..=50.0, 0.1);
@@ -1278,6 +1366,9 @@ impl App {
         }
         if new != run {
             self.begin_prop_edit();
+            if self.laying.is_some_and(|l| l.id == Some(id)) {
+                self.next_like(&new);
+            }
             self.change_run(id, new, from);
         }
         let n = run.pts.len();
@@ -1324,14 +1415,14 @@ impl App {
                     }
                     section(ui, t, tr!("OPTIONS", "OPÇÕES"));
                     if dlg.format == Format::Rbxm {
-                        ui.label(tr!("Scale: always 1 to 1 (1 unit = 1 stud)", "Escala: sempre 1 para 1 (1 unidade = 1 stud)"));
+                        ui.checkbox(&mut self.cfg.rbx_materials, tr!("Use Roblox materials", "Usar os materiais do Roblox"))
+                            .on_hover_text(tr!("Off: everything in greybox. On: each part gets the Roblox material closest to its own.", "Desligado: tudo em greybox. Ligado: cada peça recebe o material do Roblox mais parecido com o dela."));
                         ui.horizontal(|ui| {
-                            ui.label(tr!("Grid texture (asset id)", "Textura de grade (id do asset)"));
-                            ui.add(egui::TextEdit::singleline(&mut self.cfg.rbx_texture).desired_width(120.0).hint_text("rbxassetid"))
-                                .on_hover_text(tr!(
-                                    "Roblox only shows images uploaded to it. Export once without an id: the grid image is saved next to the file. Upload it in Studio (Asset Manager → Images) and type its id here; from then on every export comes textured.",
-                                    "O Roblox só mostra imagens enviadas para ele. Exporte uma vez sem id: a imagem da grade é salva ao lado do arquivo. Envie-a no Studio (Asset Manager → Images) e digite o id aqui; daí em diante toda exportação sai com textura.",
-                                ));
+                            ui.label(tr!("Another texture (id)", "Outra textura (id)"));
+                            ui.add(egui::TextEdit::singleline(&mut self.cfg.rbx_texture).desired_width(120.0).hint_text(tr!("Roblox grid", "grade do Roblox"))).on_hover_text(tr!(
+                                "The parts already come with the grid of the Roblox Baseplate. To use an image of yours, upload it in Studio and type its asset id here.",
+                                "As peças já saem com a grade do Baseplate do Roblox. Para usar uma imagem sua, envie ela no Studio e digite aqui o id do asset.",
+                            ));
                         });
                     } else {
                         ui.horizontal(|ui| {
@@ -1344,13 +1435,21 @@ impl App {
                                 dlg.scale = 0.28;
                             }
                         });
+                        ui.checkbox(&mut self.cfg.export_each, tr!("One file per model", "Um arquivo por modelo")).on_hover_text(tr!(
+                            "Makes a folder with a file for each model and each loose part. The ones that are the same go only once, and each file keeps its place on the map.",
+                            "Cria uma pasta com um arquivo para cada modelo e cada peça solta. Os iguais saem uma vez só, e cada arquivo guarda o lugar dele no mapa.",
+                        ));
                     }
                     ui.checkbox(&mut dlg.only_selection, tr!("Selection only", "Somente a seleção"));
                     ui.add_space(4.0);
                     let note = match dlg.format {
                         Format::Rbxm => tr!(
-                            "The map goes into Roblox with the same measurements, in studs. Blocks and ramps become Part and WedgePart. Block cuts (doors, windows, stairwells) come out already cut; other unions come out as a Model with their source parts.",
-                            "O mapa entra no Roblox com as mesmas medidas, em studs. Blocos e rampas viram Part e WedgePart. Cortes em bloco (portas, janelas, vãos de escada) já saem cortados; outras uniões saem como Model com as peças de origem.",
+                            "The map as a greybox, 1 to 1 in studs: simple parts with a grid, doors and windows open, and a single box in the place of each complex model. Export the real models as GLB or FBX, one file per model, to put them there.",
+                            "O mapa em greybox, 1 para 1 em studs: peças simples com grade, portas e janelas abertas e uma caixa só no lugar de cada modelo complexo. Exporte os modelos de verdade em GLB ou FBX, um arquivo por modelo, para pôr no lugar.",
+                        ),
+                        _ if self.cfg.export_each => tr!(
+                            "In Roblox Studio, open all the files in Import 3D and turn on Insert Using Scene Position: each model lands where it is on the map.",
+                            "No Roblox Studio, abra todos os arquivos no Import 3D e ligue Insert Using Scene Position: cada modelo cai no lugar dele no mapa.",
                         ),
                         Format::Fbx => tr!(
                             "Binary FBX 7.4 in meters (1 stud × scale = 1 m), with hierarchy, UVs and one material per color.",
@@ -1382,30 +1481,50 @@ impl App {
         }
 
         if let Some(c) = self.confirm {
+            enum Answer {
+                Save,
+                Discard,
+                Cancel,
+            }
             let mut answer = None;
             egui::Window::new(tr!("Unsaved changes", "Alterações não salvas"))
                 .collapsible(false)
                 .resizable(false)
                 .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
                 .show(ctx, |ui| {
-                    ui.label(tr!("The project has changes that have not been saved yet.", "O projeto tem alterações que ainda não foram salvas."));
+                    let file = self.path.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().to_string());
+                    ui.label(match &file {
+                        Some(f) => trf!("{f} has changes that have not been saved yet.", "{f} tem alterações que ainda não foram salvas."),
+                        None => tr!("This project has not been saved to a file yet.", "Este projeto ainda não foi salvo em um arquivo.").to_string(),
+                    });
                     ui.add_space(8.0);
+                    let quit = c == Confirm::Quit;
                     ui.horizontal(|ui| {
-                        if ui.button(tr!("Discard and continue", "Descartar e continuar")).clicked() {
-                            answer = Some(true);
+                        let (save, tip) = (
+                            if quit { tr!("Save and close", "Salvar e fechar") } else { tr!("Save and continue", "Salvar e continuar") },
+                            if file.is_some() { tr!("Saves over the same file", "Salva no mesmo arquivo") } else { tr!("You choose the name and the folder", "Você escolhe o nome e a pasta") },
+                        );
+                        if accent_btn(ui, t, None, save).on_hover_text(tip).clicked() {
+                            answer = Some(Answer::Save);
+                        }
+                        if ui.button(if quit { tr!("Close without saving", "Fechar sem salvar") } else { tr!("Discard and continue", "Descartar e continuar") }).clicked() {
+                            answer = Some(Answer::Discard);
                         }
                         if ui.button(tr!("Cancel", "Cancelar")).clicked() {
-                            answer = Some(false);
+                            answer = Some(Answer::Cancel);
                         }
                     });
                 });
-            match answer {
-                Some(true) => {
-                    self.confirm = None;
-                    self.confirmed(c, ctx);
+            if let Some(a) = answer {
+                self.confirm = None;
+                match a {
+                    Answer::Save => {
+                        let now = ctx.input(|i| i.time);
+                        self.save_then(c, ctx, now);
+                    }
+                    Answer::Discard => self.confirmed(c, ctx),
+                    Answer::Cancel => {}
                 }
-                Some(false) => self.confirm = None,
-                None => {}
             }
         }
 
@@ -1462,16 +1581,30 @@ impl App {
                             (trf!("Hold {}", "Segurar {}", k(Cmd::BuildWheel)), tr!("Build wheel: point at a piece and let go. Right-click keeps it in the favorites", "Roda de construir: aponte para a peça e solte. Botão direito põe nos favoritos")),
                             (trf!("Tap {}", "Tocar {}", k(Cmd::BuildWheel)), tr!("Pick the last piece again", "Pegar de novo a última peça")),
                             (tr!("1 to 0", "1 a 0").into(), tr!("Block, wall or fence, presets, room, floor, stairs, ramp, door or window, preset brush, hole", "Bloco, muro ou cerca, presets, sala, piso, escada, rampa, porta ou janela, pincel de presets, vão")),
-                            (tr!("Drag and let go", "Arrastar e soltar").into(), tr!("Places the block, room, floor, ramp or stairs", "Coloca o bloco, sala, piso, rampa ou escada")),
+                            (tr!("Drag, let go, click", "Arrastar, soltar, clicar").into(), tr!("Base of the block, room, stairs or ramp, height with the mouse, done", "Base do bloco, sala, escada ou rampa, altura pelo mouse, pronto")),
                             (tr!("Stairs over a platform", "Escada sobre uma plataforma").into(), tr!("They stop at its side, as tall as it", "Param no lado dela, na mesma altura")),
+                            (tr!("Wheel, drawing stairs", "Roda, ao desenhar a escada").into(), tr!("One step more or less", "Um degrau a mais ou a menos")),
+                            (k(Cmd::DropDown), tr!("Rest the selection on what is below", "Apoiar a seleção no que está embaixo")),
                             (tr!("Yellow lines", "Linhas amarelas").into(), tr!("Lined up with another part; Alt ignores them", "Alinhado com outra peça; Alt ignora")),
-                            (trf!("Hold {lift} while drawing", "Segurar {lift} ao desenhar"), tr!("Change the height; in a cut, how deep it goes", "Mudar a altura; num recorte, a profundidade")),
+                            (trf!("Hold {lift} while drawing", "Segurar {lift} ao desenhar"), tr!("Height right away; letting go of the key builds the piece", "Altura na hora; soltar a tecla já constrói a peça")),
                             (trf!("Hold {}", "Segurar {}", k(Cmd::Align)), tr!("What you draw or drag takes the rotation of the part under the mouse", "O que você desenha ou arrasta pega a rotação da peça sob o mouse")),
                             (trf!("{} again", "{} de novo", k(Cmd::ToolWall)), tr!("Next style: stone wall, fence, plain wall, low wall, battlements", "Próximo estilo: muro, cerca, parede lisa, mureta, muralha")),
                             (tr!("White balls of a wall or fence", "Bolinhas brancas do muro ou cerca").into(), tr!("Pull its points; Del takes out the one picked", "Puxam os pontos; Del tira o escolhido")),
                             (tr!("Blue diamonds, or double-click", "Losangos azuis, ou duplo clique").into(), tr!("New point, to bend the wall there", "Ponto novo, para dobrar o muro ali")),
                             (tr!("Doors and windows", "Portas e janelas").into(), tr!("On the floor of the wall it is a door, higher up a window", "No chão da parede é porta, mais alto é janela")),
+                            (k(Cmd::ToolRuler), tr!("Ruler: click two points, or drag. Shift keeps it straight, Backspace takes out the last one", "Régua: clique em dois pontos, ou arraste. Shift deixa reta, Backspace tira a última")),
                             (k(Cmd::ToolBrush), tr!("Preset brush: hold and sweep; Ctrl erases, Shift + wheel changes the size", "Pincel de presets: segure e passe; Ctrl apaga, Shift + roda muda o tamanho")),
+                        ],
+                    ),
+                    (
+                        tr!("MATERIALS, MODELS AND PHOTOS", "MATERIAIS, MODELOS E FOTOS"),
+                        vec![
+                            (k(Cmd::Materials), tr!("Materials: wood, brick, studs… and your own, made from images", "Materiais: madeira, tijolo, studs… e os seus, feitos com imagens")),
+                            (tr!("Click the color", "Clicar na cor").into(), tr!("One color, a gradient with marks to drag, or none: the material as it is", "Uma cor, um degradê com setinhas para arrastar, ou nenhuma: o material como ele é")),
+                            (tr!("Drop a file on the window", "Soltar um arquivo na janela").into(), tr!("Models (.glb, .gltf, .fbx, .obj, .blend, .stl) come into the scene; images become a material", "Modelos (.glb, .gltf, .fbx, .obj, .blend, .stl) entram na cena; imagens viram um material")),
+                            (k(Cmd::Import), tr!("Import a 3D model", "Importar um modelo 3D")),
+                            (k(Cmd::Replace), tr!("Replace what is selected with a model, in the same size", "Substituir o que está selecionado por um modelo, no mesmo tamanho")),
+                            (k(Cmd::Photo), tr!("Photo mode: hides everything; Space takes a picture in up to 8K", "Modo foto: esconde tudo; Espaço tira uma foto em até 8K")),
                         ],
                     ),
                     (
@@ -1555,13 +1688,19 @@ impl App {
 
         self.settings_window(ctx);
 
+        self.toast_ui(ctx, self.shell.stack_top);
+    }
+
+    /// The message of the moment, resting on `bottom`.
+    pub fn toast_ui(&mut self, ctx: &egui::Context, bottom: f32) {
+        let t = self.theme();
         if let Some((msg, at, error)) = self.toast.clone() {
             let now = ctx.input(|i| i.time);
             let life = if error { 6.0 } else { 4.0 };
             if now - at > life {
                 self.toast = None;
             } else {
-                egui::Area::new(egui::Id::new("toast")).order(egui::Order::Foreground).anchor(Align2::CENTER_BOTTOM, [0.0, self.shell.stack_top - ctx.screen_rect().bottom() - 10.0]).interactable(false).show(ctx, |ui| {
+                egui::Area::new(egui::Id::new("toast")).order(egui::Order::Foreground).anchor(Align2::CENTER_BOTTOM, [0.0, bottom - ctx.screen_rect().bottom() - 10.0]).interactable(false).show(ctx, |ui| {
                     egui::Frame::new()
                         .fill(t.window)
                         .stroke(Stroke::new(1.0_f32, if error { Color32::from_rgb(220, 90, 90) } else { t.border }))
@@ -1576,6 +1715,7 @@ impl App {
             }
         }
     }
+
     /// Settings window: shortcut editor and general preferences.
     fn settings_window(&mut self, ctx: &egui::Context) {
         let Some(mut dlg) = self.settings.take() else { return };
@@ -1620,6 +1760,7 @@ impl App {
         let mut open = true;
         let mut cfg_changed = false;
         egui::Window::new(tr!("Settings", "Configurações"))
+            .id(egui::Id::new("settings"))
             .collapsible(false)
             .resizable(false)
             .default_pos(ctx.screen_rect().center() - vec2(270.0, 290.0))
@@ -1705,6 +1846,12 @@ impl App {
                         (Opt::Merge, tr!("Vertices dropped on top of each other become one", "Vértices largados um em cima do outro viram um só")),
                     ] {
                         cfg_changed |= ui.checkbox(self.opt_mut(o), o.name()).on_hover_text(tip).changed();
+                        if o == Opt::Guides {
+                            cfg_changed |= ui
+                                .add_enabled(self.cfg.guides, egui::Checkbox::new(&mut self.cfg.distances, tr!("Show distances", "Mostrar distâncias")))
+                                .on_hover_text(tr!("How far what you move or draw is from the parts around. Equal distances turn yellow and hold it there.", "A distância do que você move ou desenha até as peças em volta. Distâncias iguais ficam amarelas e seguram a peça ali."))
+                                .changed();
+                        }
                     }
 
                     section(ui, t, tr!("DRAWING", "DESENHO"));
@@ -1715,7 +1862,7 @@ impl App {
                         cfg_changed |= ui.checkbox(self.opt_mut(o), o.name()).on_hover_text(tip).changed();
                     }
                     ui.horizontal(|ui| {
-                        ui.label(tr!("Key to pull the height while drawing", "Tecla para puxar a altura ao desenhar"));
+                        ui.label(tr!("Key to set the height while drawing (letting go builds)", "Tecla para a altura ao desenhar (soltar constrói)"));
                         for key in ["Ctrl", "Shift", "Alt"] {
                             if ui.radio(self.cfg.lift_key == key, key).clicked() {
                                 self.cfg.lift_key = key.to_string();
@@ -1736,6 +1883,13 @@ impl App {
                         .checkbox(&mut self.cfg.axis_local, Opt::Local.name())
                         .on_hover_text(tr!("For the arrows, the rings and the X, Y and Z keys. Scale always follows the part.", "Para as setas, os anéis e as teclas X, Y e Z. A escala sempre segue a peça."))
                         .changed();
+                    ui.horizontal(|ui| {
+                        ui.label(tr!("How far to pull before a click becomes a drag", "Quanto puxar até o clique virar arrasto"));
+                        cfg_changed |= ui
+                            .add(egui::DragValue::new(&mut self.cfg.drag_px).range(2.0..=60.0).speed(0.5).max_decimals(0).suffix(" px"))
+                            .on_hover_text(tr!("Higher: a small slip of the mouse while clicking does not move the part.", "Maior: um pequeno escorregão do mouse ao clicar não move a peça."))
+                            .changed();
+                    });
                     ui.add_space(6.0);
                     return;
                 }

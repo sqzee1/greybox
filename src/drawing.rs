@@ -8,6 +8,7 @@
 use crate::app::{App, Tool};
 use crate::audio::Sfx;
 use crate::doors::{self, Open};
+use crate::joins::RunMove;
 use crate::layout::{self, Align, Params, Plane};
 use crate::recipe::{placed, Made, Recipe};
 use crate::scene::*;
@@ -18,12 +19,10 @@ use glam::{Quat, Vec2, Vec3};
 use std::f32::consts::PI;
 use std::rc::Rc;
 
-/// Another wall that ends at the same point: it and the direction it goes
-/// from there.
+/// Another wall that ends at the same point.
 struct End {
     id: Id,
     is_b: bool,
-    away: Vec3,
 }
 
 /// A wall or a fence being laid down, point by point.
@@ -41,16 +40,40 @@ pub struct Laying {
     pub added: usize,
 }
 
-/// A point of a run being pulled.
+/// The height of what is being drawn, once its base is done.
+#[derive(Clone, Copy)]
+pub struct Rise {
+    /// The corner where the base ended: the height is measured over it.
+    end: Vec3,
+    /// Where the mouse was then, and if it left there.
+    from: eframe::egui::Pos2,
+    moved: bool,
+    /// The height the tool had before.
+    pub was: f32,
+    /// The height key was used: letting it go is enough.
+    key: bool,
+}
+
+/// The mouse pulling a height over a point.
+#[derive(Clone, Copy)]
+pub struct Lift {
+    at: Vec3,
+    /// The height before it snaps to anything.
+    raw: f32,
+    /// The one it started from.
+    was: f32,
+}
+
+/// A point of a run being pulled, or a piece of it with the points it is on.
 pub struct RunDrag {
-    pub before: Scene,
-    pub id: Id,
-    /// The run as it was, and with the new point when one was made.
-    pub made: Made,
-    pub run: Run,
-    from: Vec<Vec<usize>>,
+    pub mv: RunMove,
+    /// The point the mouse has, and where it is now.
     pub k: usize,
     pub to: Vec2,
+    /// From that point to where it was grabbed.
+    hold: Vec3,
+    /// It was grabbed by a piece and not by one of the balls.
+    pub piece: bool,
     targets: Rc<Targets>,
     new: bool,
     /// Where the button went down, and if the mouse left there.
@@ -114,6 +137,7 @@ impl App {
     // ---- what to line up with ------------------------------------------------
 
     fn make_targets(&self, all: bool) -> Rc<Targets> {
+        let _t = crate::clock::span("targets");
         let mut t = Targets::default();
         for f in self.flat.iter().filter(|f| f.pickable && (all || !f.selected)) {
             if let Some(p) = self.scene.part(f.id).filter(|p| !p.negative) {
@@ -121,7 +145,7 @@ impl App {
             }
         }
         if all {
-            self.fence_lines(&mut t, None);
+            self.fence_lines(&mut t, &[]);
         }
         Rc::new(t)
     }
@@ -170,15 +194,22 @@ impl App {
         if self.cfg.guides && !inp.mods.alt && !framed {
             let n = plane.map_or(Vec3::Y, |p| p.n);
             if n.abs().max_element() > 0.999 {
-                let free = std::array::from_fn(|i| n[i].abs() < 0.5 && !fixed[i]);
+                let free: [bool; 3] = std::array::from_fn(|i| n[i].abs() < 0.5 && !fixed[i]);
                 let tol = self.pull(raw, v, step);
                 let (d, hit, guides) = self.targets_all().align(raw, raw, free, tol);
+                self.guides = guides;
+                let start = if let Drag::Draw { start, .. } = self.drag { Some(start) } else { None };
                 for i in 0..3 {
                     if hit[i] {
                         p[i] = raw[i] + d[i];
+                    } else if let Some(s) = start.filter(|_| free[i]) {
+                        // As long as another part around.
+                        if let Some((at, g)) = self.targets_all().same_size(i, s[i], raw[i], (s.min(raw), s.max(raw)), tol) {
+                            p[i] = at;
+                            self.alike.push(g);
+                        }
                     }
                 }
-                self.guides = guides;
             }
         }
         Some((raw, p))
@@ -191,7 +222,17 @@ impl App {
     pub fn create_tree(&mut self, t: &Tree, up: Vec3, now: f64) -> Id {
         self.push_undo();
         let parent = self.insert_parent();
-        let id = self.scene.insert_tree(parent, None, t);
+        let mut dressed = None;
+        if matches!(self.tool, Tool::Block | Tool::Floor | Tool::Wall | Tool::Room | Tool::Stairs | Tool::Ramp) && (self.params.mat.is_some() || self.params.grad.is_some()) {
+            let (m, g) = (self.params.mat.clone().map(Rc::new), self.params.grad.clone().map(Rc::new));
+            let t = dressed.insert(t.clone());
+            t.each_part_mut(&mut |p| {
+                if !p.negative {
+                    (p.mat, p.grad) = (m.clone(), g.clone());
+                }
+            });
+        }
+        let id = self.scene.insert_tree(parent, None, dressed.as_ref().unwrap_or(t));
         self.set_sel(vec![id]);
         self.touch();
         let mut ids = Vec::new();
@@ -221,14 +262,16 @@ impl App {
 
     /// The height key over something that cuts: the mouse says how deep.
     fn pull_depth(&mut self, inp: &In, v: &Vp, at: Vec3, axis: Vec3, thick: f32, ro: Vec3, rd: Vec3, step: f32) -> Vec3 {
-        let (anchor, raw) = self.lift.unwrap_or((at, self.cut_depth(thick)));
+        let deep = self.cut_depth(thick);
+        let l = self.lift.unwrap_or(Lift { at, raw: deep, was: deep });
+        let anchor = l.at;
         let raw = if rd.dot(axis).abs() < 0.9 {
             line_param(ro, rd, anchor, axis).abs()
         } else {
             // Looking straight at the face, up and down do it.
-            raw - inp.delta.y * self.cam.world_per_px(anchor, v.rect.height())
+            l.raw - inp.delta.y * self.cam.world_per_px(anchor, v.rect.height())
         };
-        self.lift = Some((anchor, raw));
+        self.lift = Some(Lift { raw, ..l });
         self.params.deep = snap::grid(raw, step).max(if step > 0.0 { step } else { 0.1 });
         self.params.through = self.params.deep >= thick - 0.01;
         self.guides.clear();
@@ -251,10 +294,11 @@ impl App {
         let invert = inp.mods.command && !(busy && self.lift_down(inp.mods));
         let step = self.grid_step(invert);
         match self.tool {
-            Tool::Door => return self.opening_tool(inp, hit, step, now),
+            Tool::Door => return self.opening_tool(inp, hit, ro, rd, step, now),
             Tool::Hole => return self.hole_tool(inp, over, v, hit, ro, rd, step, now),
             Tool::Stamp => return self.stamp_tool(inp, over, v, hit, ro, rd, step, now),
             Tool::Brush => return self.brush_tool(inp, over, ro, rd, now),
+            Tool::Ruler => return self.ruler_tool(inp, over, v, hit, ro, rd, step),
             _ => {}
         }
         let tool = self.tool;
@@ -302,15 +346,25 @@ impl App {
             },
         };
         let drawing = matches!(self.drag, Drag::Draw { .. });
-        if !over && !drawing {
+        let laying = tool == Tool::Wall && self.laying.is_some();
+        if !over && !drawing && !laying {
             return;
         }
-        let found = self.draw_point(inp, v, hit.as_ref(), ro, rd, frame.is_some(), face.as_ref(), y, step);
+        let rise = if let Drag::Draw { rise, .. } = &self.drag { *rise } else { None };
+        let found = match rise {
+            // The base stays as it was left.
+            Some(r) => Some((r.end, r.end)),
+            // With the mouse on the options, the stretch being drawn waits
+            // where it was, already with what is chosen there.
+            None if laying && !over => self.draw_last,
+            None => self.draw_point(inp, v, hit.as_ref(), ro, rd, frame.is_some(), face.as_ref(), y, step),
+        };
         // Past the horizon there is no ground: what is being drawn stays where
         // it was, so its height can still be pulled and it can be let go of.
-        let held = drawing || (self.laying.is_some() && self.lift.is_some());
+        let held = drawing || (laying && self.lift.is_some());
         let Some((raw, mut pt)) = found.or(self.draw_last.filter(|_| held)) else { return };
-        self.draw_last = Some((raw, pt));
+        // Walls catch on more than the grid: the height goes over that point.
+        let base = self.draw_last.replace((raw, pt)).filter(|_| laying).map_or(pt, |l| l.1);
 
         // How thick the part it was started on is, for what cuts into it.
         let thick = match &self.drag {
@@ -319,26 +373,57 @@ impl App {
         };
         let cutting = thick.filter(|_| tool == Tool::Block && self.cfg.cut_mode);
 
-        // Height key: locks the base where it is and the mouse then pulls the height.
-        let can_lift = drawing || (tool == Tool::Wall && self.laying.is_some());
+        // The mouse pulls the height once the base is done, or as soon as the
+        // height key is held, which locks the base where it is. Letting go of
+        // that key puts the piece there right away.
+        let key = (drawing || laying) && self.lift_down(inp.mods);
+        let mut let_go = false;
         let mut lifted = false;
-        if can_lift && self.lift_down(inp.mods) {
+        if let Drag::Draw { rise: Some(r), .. } = &mut self.drag {
+            // Until the mouse leaves the corner it is as tall as the last one.
+            r.moved = r.moved || inp.pos.map_or(false, |p| p.distance(r.from) > 5.0);
+            r.key |= key;
+            let_go = r.key && !key;
+            lifted = !r.moved && !key || !over;
+        } else if let Some(l) = self.lift.filter(|_| !key) {
+            let changed = cutting.is_some() || (*self.height_of(tool) - l.was).abs() > 1e-4;
+            if drawing || (laying && changed) {
+                (pt, let_go, lifted) = (l.at, true, true);
+            }
+        }
+        if lifted {
+            // As it is.
+            if let_go {
+                self.guides.clear();
+            }
+        } else if key || rise.is_some() {
             let axis = face.map_or(Vec3::Y, |f| f.n);
             if let Some(thick) = cutting {
                 pt = self.pull_depth(inp, v, pt, axis, thick, ro, rd, step);
             } else {
                 let cur = *self.height_of(tool);
-                let (anchor, raw) = self.lift.unwrap_or((pt, cur));
+                let l = self.lift.unwrap_or(Lift { at: base, raw: cur, was: cur });
+                let anchor = l.at;
                 let raw = if rd.dot(axis).abs() < 0.97 {
                     line_param(ro, rd, anchor, axis)
                 } else {
                     // Looking straight down the axis (floor plan): vertical mouse movement counts as height.
-                    raw - inp.delta.y * self.cam.world_per_px(frame.map_or(anchor, |f| f.world(anchor)), v.rect.height())
+                    l.raw - inp.delta.y * self.cam.world_per_px(frame.map_or(anchor, |f| f.world(anchor)), v.rect.height())
                 };
-                self.lift = Some((anchor, raw));
+                self.lift = Some(Lift { raw, ..l });
                 pt = anchor;
-                *self.height_of(tool) = snap::grid(raw, step).max(if step > 0.0 { step } else { 0.1 });
                 self.guides.clear();
+                let mut to = snap::grid(raw, step).max(if step > 0.0 { step } else { 0.1 });
+                if self.cfg.guides && !inp.mods.alt && frame.is_none() && axis == Vec3::Y {
+                    // As tall as a part around, or up to its foot.
+                    let from = if let Drag::Draw { start, .. } = self.drag { start } else { anchor };
+                    let tol = self.pull(anchor + axis * raw, v, step);
+                    if let Some((at, g)) = self.targets_all().align_at(1, y + raw, (from.min(anchor), from.max(anchor)), tol).filter(|h| h.0 - y > 0.05) {
+                        to = at - y;
+                        self.guides.push(g);
+                    }
+                }
+                *self.height_of(tool) = to;
             }
             lifted = true;
         } else {
@@ -356,41 +441,85 @@ impl App {
         };
 
         if tool == Tool::Wall {
-            return self.wall_tool(inp, over, v, raw, pt, touched, y, frame, lifted, lift_note, step, now);
+            self.wall_tool(inp, over, let_go, v, raw, pt, touched, y, frame, lifted, lift_note, step, now);
+            if let_go {
+                self.lift = None;
+            }
+            return;
         }
         if inp.p_pressed && over && matches!(self.drag, Drag::None) {
-            self.drag = Drag::Draw { start: pt, y, plane: face, frame, on: hit.as_ref().map(|h| h.id) };
+            self.drag = Drag::Draw { start: pt, y, plane: face, frame, on: hit.as_ref().map(|h| h.id), rise: None };
         }
-        let Drag::Draw { start, y, plane, .. } = self.drag else { return };
+        let Drag::Draw { start, y, plane, .. } = self.drag else {
+            if tool == Tool::Stairs && inp.mods.shift && over {
+                let h = self.params.height;
+                let n = layout::step_count(h, self.params.step) as i32;
+                let new = (n + self.notches(inp)).clamp(1, 400);
+                if new != n {
+                    self.params.step = h / new as f32;
+                    self.sound(Sfx::Snap, 1.0);
+                    self.say(trf!("{new} steps", "{new} degraus"), false, now);
+                }
+            }
+            return;
+        };
 
         // Stairs and ramps end at the side of the platform they reach, as tall as it.
-        let mut rise = None;
+        let mut reach = None;
         if matches!(tool, Tool::Stairs | Tool::Ramp) && frame.is_none() && !inp.mods.alt {
             if let Some(l) = self.targets_all().ledge(pt, y).filter(|l| !self::over(*l, start)) {
                 pt = stop_at_ledge(start, pt, l);
                 self.cursor_pt = Some(pt);
                 if !lifted {
-                    rise = Some(l.1.y - y);
+                    reach = Some(l.1.y - y);
                 }
             }
         }
         let h = match cutting {
             Some(t) => -self.cut_depth(t),
-            None => rise.unwrap_or(height),
+            None => reach.unwrap_or(height),
         };
+        let mut note = lift_note;
+        if tool == Tool::Stairs {
+            let n = layout::step_count(h, self.params.step);
+            let new = (n as i32 + self.notches(inp)).clamp(1, 400) as u32;
+            if new != n {
+                self.params.step = h / new as f32;
+                self.sound(Sfx::Snap, 1.0);
+            }
+            note = if new == 1 { trf!(" · 1 step{note}", " · 1 degrau{note}") } else { trf!(" · {new} steps{note}", " · {new} degraus{note}") };
+        }
         let tree = self.piece_tree(tool, start, pt, y, plane.as_ref(), h, thick).map(|t| place(t, &frame));
         let d = pt - start;
         let (a, b) = match &plane {
             Some(pl) => (d.dot(pl.u).abs(), d.dot(pl.v).abs()),
             None => (d.x.abs(), d.z.abs()),
         };
-        self.measure = Some(match rise {
-            Some(r) => trf!("{a:.2} × {b:.2} · reaches {r:.2}", "{a:.2} × {b:.2} · chega em {r:.2}"),
-            None => format!("{a:.2} × {b:.2}{lift_note}"),
+        self.measure = Some(match reach {
+            Some(r) => trf!("{a:.2} × {b:.2}{note} · reaches {r:.2}", "{a:.2} × {b:.2}{note} · chega em {r:.2}"),
+            None => format!("{a:.2} × {b:.2}{note}"),
         });
-        if inp.p_down {
+        // Without a base yet there is nothing to put there.
+        let done = match rise {
+            Some(_) => let_go || inp.p_pressed && over,
+            None => !inp.p_down || let_go && tree.is_some(),
+        };
+        if let_go && !done {
+            self.lift = None;
+        }
+        if !done {
             if let Some(t) = &tree {
                 self.show(t);
+            }
+            return;
+        }
+        // Cuts already know how deep they go, floors have their thickness and
+        // stairs that reach a platform are as tall as it.
+        let pulls = matches!(tool, Tool::Block | Tool::Room | Tool::Stairs | Tool::Ramp) && cutting.is_none() && reach.is_none();
+        if let (true, None, false, Some(t)) = (pulls, rise, lifted, &tree) {
+            self.show(t);
+            if let Drag::Draw { rise, .. } = &mut self.drag {
+                *rise = Some(Rise { end: pt, from: self.mouse, moved: false, was: height, key: false });
             }
             return;
         }
@@ -399,10 +528,42 @@ impl App {
         let Some(t) = tree else { return };
         let id = self.create_tree(&t, plane.as_ref().map_or(frame_up, |pl| pl.n), now);
         self.expanded.remove(&id);
+        if let Some(r) = rise.filter(|_| plane.is_some()) {
+            // How far something sticks out of a wall says nothing about the
+            // height of the next one on the ground.
+            *self.height_of(tool) = r.was;
+        }
+    }
+
+    /// Is the mouse pulling the height of a piece whose base is done?
+    pub fn rising(&self) -> bool {
+        matches!(self.drag, Drag::Draw { rise: Some(_), .. })
+    }
+
+    /// Does the wheel change how many steps the stairs being drawn have?
+    pub fn steps_wheel(&self, inp: &In) -> bool {
+        self.tool == Tool::Stairs && (matches!(self.drag, Drag::Draw { .. }) || inp.mods.shift)
+    }
+
+    /// Whole notches of the wheel, never more than one at a time.
+    fn notches(&mut self, inp: &In) -> i32 {
+        if inp.raw_scroll == 0.0 {
+            return 0;
+        }
+        if inp.raw_scroll * self.notch < 0.0 {
+            self.notch = 0.0;
+        }
+        self.notch += inp.raw_scroll;
+        if self.notch.abs() < 25.0 {
+            return 0;
+        }
+        let d = self.notch.signum() as i32;
+        self.notch = 0.0;
+        d
     }
 
     /// The height each tool draws with.
-    fn height_of(&mut self, tool: Tool) -> &mut f32 {
+    pub fn height_of(&mut self, tool: Tool) -> &mut f32 {
         match tool {
             Tool::Floor => &mut self.params.floor,
             Tool::Block => &mut self.params.block_h,
@@ -435,8 +596,36 @@ impl App {
         Open { top: self.params.top, deep: (!self.params.through).then_some(self.params.deep) }
     }
 
-    /// A door where it touches the foot of the wall, a window anywhere else.
-    fn opening_tool(&mut self, inp: &In, hit: Option<Hit>, step: f32, now: f64) {
+    /// A door where it touches the foot of the wall, a window anywhere else. A
+    /// click places the usual size; dragging draws it as large as one wants.
+    fn opening_tool(&mut self, inp: &In, hit: Option<Hit>, ro: Vec3, rd: Vec3, step: f32, now: f64) {
+        if let Drag::OpenDraw { on, start, n, aligned, press, big } = self.drag {
+            let Some(part) = self.scene.part(on) else {
+                self.drag = Drag::None;
+                return;
+            };
+            let big = big || inp.pos.map_or(false, |p| self.dragged(press, p));
+            let open = Open { deep: self.deep_in(layout::reach(part, n) * 2.0), ..self.open_params() };
+            let found = if big {
+                let den = rd.dot(n);
+                let there = (den.abs() > 1e-4).then(|| (start - ro).dot(n) / den).filter(|t| *t > 0.0).map(|t| ro + rd * t);
+                there.and_then(|b| layout::opening_drawn(part, start, b, n, open, step, aligned, [false; 2]))
+            } else {
+                self.usual_opening(part, start, n, open, step, aligned)
+            };
+            if inp.p_down {
+                if let Some((neg, door)) = &found {
+                    self.show_new_opening(on, neg, *door, big);
+                }
+                self.drag = Drag::OpenDraw { on, start, n, aligned, press, big };
+                return;
+            }
+            self.drag = Drag::None;
+            if let Some((neg, door)) = found {
+                self.place_opening(on, neg, door, n, now);
+            }
+            return;
+        }
         let Some(h) = hit else { return };
         let up = self.scene.node(h.id).parent;
         if matches!(self.scene.node(up).recipe.as_deref(), Some(Recipe::Door(_))) {
@@ -448,39 +637,61 @@ impl App {
             return;
         }
         let Some(part) = self.scene.part(h.id).filter(|p| !p.negative) else { return };
-        let p = &self.params;
         // With the align key the opening follows the part, however it was turned.
         let n = if inp.align { h.normal } else { axis_snap(h.normal) };
-        let Some((neg, door)) = layout::door_or_window(part, h.point, n, (p.door_w, p.door_h), (p.win_w, p.win_h), self.open_params(), step, inp.align, layout::NEAR_FOOT) else { return };
-        let name = if door { tr!("Door", "Porta") } else { tr!("Window", "Janela") };
-        let solid = (!p.negate).then(|| doors::piece(&neg, part, None));
-        self.measure = Some(match self.opening_measure(h.id, &neg) {
-            Some(m) => format!("{name} · {m}"),
-            None => name.into(),
-        });
-        if let Some(t) = solid {
-            if inp.p_pressed {
-                let id = self.create_tree(&t, n, now);
-                self.expanded.remove(&id);
-            } else {
-                self.show(&t);
-            }
-            return;
+        let open = Open { deep: self.deep_in(layout::reach(part, n) * 2.0), ..self.open_params() };
+        let Some((neg, door)) = self.usual_opening(part, h.point, n, open, step, inp.align) else { return };
+        self.show_new_opening(h.id, &neg, door, false);
+        if inp.p_pressed {
+            self.drag = Drag::OpenDraw { on: h.id, start: h.point, n, aligned: inp.align, press: self.mouse, big: false };
         }
-        if !inp.p_pressed {
-            self.live_only = Some(h.id);
-            self.preview.push(neg);
+    }
+
+    /// The size of the options, around a point of a wall.
+    fn usual_opening(&self, part: &Part, at: Vec3, n: Vec3, open: Open, step: f32, aligned: bool) -> Option<(Part, bool)> {
+        let p = &self.params;
+        layout::door_or_window(part, at, n, (p.door_w, p.door_h), (p.win_w, p.win_h), open, step, aligned, layout::NEAR_FOOT)
+    }
+
+    /// Shows a door or window before it is there.
+    fn show_new_opening(&mut self, on: Id, neg: &Part, door: bool, drawn: bool) {
+        let name = if door { tr!("Door", "Porta") } else { tr!("Window", "Janela") };
+        let mut text = name.to_string();
+        if drawn {
+            let low = if door { 0.1 } else { 0.0 };
+            text += &format!(" · {:.2} × {:.2}", neg.size.x, neg.size.y - low);
+        }
+        if let Some(m) = self.opening_measure(on, neg) {
+            text += &format!(" · {m}");
+        }
+        self.measure = Some(text);
+        let solid = if self.params.negate { None } else { self.scene.part(on).map(|w| doors::piece(neg, w, None)) };
+        match solid {
+            Some(t) => self.show(&t),
+            None => {
+                self.live_only = Some(on);
+                self.preview.push(neg.clone());
+            }
+        }
+    }
+
+    fn place_opening(&mut self, on: Id, neg: Part, door: bool, n: Vec3, now: f64) {
+        let Some(part) = self.scene.part(on) else { return };
+        if !self.params.negate {
+            let t = doors::piece(&neg, part, None);
+            let id = self.create_tree(&t, n, now);
+            self.expanded.remove(&id);
             return;
         }
         let before = self.scene.clone();
-        match self.add_opening(h.id, name, neg.clone()) {
+        match self.add_opening(on, if door { tr!("Door", "Porta") } else { tr!("Window", "Janela") }, neg.clone()) {
             Ok(idx) => {
-                self.opening_cut(h.id, &neg, now);
+                self.opening_cut(on, &neg, now);
                 self.scene_changed_from(before);
-                let target = self.click_target(h.id, false);
+                let target = self.click_target(on, false);
                 self.set_sel(vec![target]);
                 // The new opening starts selected, ready to be resized or removed.
-                self.open_sel = Some((h.id, idx));
+                self.open_sel = Some((on, idx));
             }
             Err(e) => {
                 self.scene = before;
@@ -503,22 +714,23 @@ impl App {
         let Some(start) = start else {
             self.cursor_pt = Some(pt);
             if inp.p_pressed && over {
-                self.drag = Drag::Draw { start: pt, y: 0.0, plane: Some(plane), frame: None, on: Some(on) };
+                self.drag = Drag::Draw { start: pt, y: 0.0, plane: Some(plane), frame: None, on: Some(on), rise: None };
             }
             return;
         };
         let thick = self.scene.part(on).map_or(0.0, |p| layout::reach(p, plane.n) * 2.0);
+        let mut let_go = false;
         if self.lift_down(inp.mods) {
             pt = self.pull_depth(inp, v, pt, plane.n, thick, ro, rd, step);
-        } else {
-            self.lift = None;
+        } else if let Some(l) = self.lift.take() {
+            (pt, let_go) = (l.at, true);
         }
         self.cursor_pt = Some(pt);
         let d = pt - start;
         self.measure = Some(format!("{:.2} × {:.2}{}", d.dot(plane.u).abs(), d.dot(plane.v).abs(), self.depth_note()));
-        let deep = self.open_params().deep;
+        let deep = self.deep_in(thick);
         let neg = self.scene.part(on).and_then(|p| walls::hole(p, &plane, start, pt, deep));
-        if inp.p_down {
+        if inp.p_down && !(let_go && neg.is_some()) {
             // Only as deep as this part, nothing behind it is touched.
             self.live_only = deep.map(|_| on);
             self.preview.extend(neg);
@@ -639,7 +851,7 @@ impl App {
     }
 
     /// Every run that can be clicked now.
-    fn runs(&self) -> Vec<Id> {
+    pub fn runs(&self) -> Vec<Id> {
         let mut out: Vec<Id> = self.flat.iter().filter(|f| f.pickable && self.scene.exists(f.id) && self.in_run(f.id)).map(|f| self.scene.node(f.id).parent).collect();
         out.sort_unstable();
         out.dedup();
@@ -647,8 +859,8 @@ impl App {
     }
 
     /// Fences have no wall in them to line up with: their points count.
-    fn fence_lines(&self, t: &mut Targets, skip: Option<Id>) {
-        for id in self.runs().into_iter().filter(|i| Some(*i) != skip) {
+    fn fence_lines(&self, t: &mut Targets, skip: &[Id]) {
+        for id in self.runs().into_iter().filter(|i| !skip.contains(i)) {
             let Some(m) = self.made(id) else { continue };
             if let Recipe::Run(r) = &*m.recipe {
                 if r.style == walls::WallStyle::Fence {
@@ -660,12 +872,12 @@ impl App {
         }
     }
 
-    /// The loose end of a run at this point: it and whether it is its first one.
-    fn loose_end(&self, at: Vec3) -> Option<(Id, bool, Run)> {
+    /// The loose end of a run of this style at this point: it and whether it is its first one.
+    fn loose_end(&self, at: Vec3, style: walls::WallStyle) -> Option<(Id, bool, Run)> {
         for id in self.runs() {
             let Some(m) = self.made(id) else { continue };
             let Recipe::Run(r) = &*m.recipe else { continue };
-            if r.closed || (m.at.rot * Vec3::Y).y < 0.9999 {
+            if r.closed || r.style != style || (m.at.rot * Vec3::Y).y < 0.9999 {
                 continue;
             }
             for (k, front) in [(r.pts.len() - 1, false), (0, true)] {
@@ -678,7 +890,7 @@ impl App {
     }
 
     /// Point by point; the stretch being drawn is shown until the next click.
-    fn wall_tool(&mut self, inp: &In, over: bool, v: &Vp, raw: Vec3, mut pt: Vec3, touched: Option<Vec3>, y: f32, frame: Option<Align>, lifted: bool, note: String, step: f32, now: f64) {
+    fn wall_tool(&mut self, inp: &In, over: bool, let_go: bool, v: &Vp, raw: Vec3, mut pt: Vec3, touched: Option<Vec3>, y: f32, frame: Option<Align>, lifted: bool, note: String, step: f32, now: f64) {
         let world = |p: Vec3| frame.map_or(p, |f| f.world(p));
         let back = |p: Vec3| frame.map_or(p, |f| f.local(p));
         let laid = self.laid();
@@ -703,14 +915,14 @@ impl App {
             let ang = (d.z.atan2(d.x) / (PI / 4.0)).round() * (PI / 4.0);
             pt = a + Vec3::new(ang.cos(), 0.0, ang.sin()) * snap::grid(d.length(), step);
             self.guides.clear();
-        } else if !lifted && !inp.mods.alt {
+        } else if !lifted && !inp.mods.alt && over {
             // Ends and middle lines of other walls pull the point, the first one of this run too.
             let px = self.cam.world_per_px(world(raw), v.rect.height()) * 13.0;
             let tol = px.min(step.max(0.6) * 0.95);
             let thick = self.params.walls[self.params.wall_style.index()][1];
             let on_first = |p: &Vec3| touched.map_or(false, |q| flat(back(q)).distance(flat(*p)) < thick + 0.2);
             let own = first.filter(|p| p.distance(raw) < tol * 1.4 || on_first(p)).map(Mark::Vertex);
-            let mark = own.or_else(|| if frame.is_none() { self.targets_all().wall_end(raw, tol) } else { None });
+            let mark = own.or_else(|| if frame.is_none() { self.targets_all().wall_end(raw, tol, step) } else { None });
             if let Some(m) = mark.filter(|m| from.map_or(true, |a| a.distance(m.point()) > 0.05)) {
                 pt = m.point();
                 self.mark = Some(m);
@@ -718,13 +930,15 @@ impl App {
             }
         }
         self.cursor_pt = Some(world(pt));
+        self.draw_last = Some((raw, pt));
         let Some(a) = from else {
             if inp.p_pressed && over {
                 let mut l = Laying { id: None, start: pt, y, frame, front: false, added: 0 };
                 // At the loose end of another one, it goes on from there, just like it.
-                if let Some((id, front, r)) = self.loose_end(world(pt)).filter(|_| !self.cfg.cut_mode) {
+                // The style chosen in the options stays: another one starts its own run there.
+                let style = self.params.wall_style;
+                if let Some((id, front, r)) = self.loose_end(world(pt), style).filter(|_| !self.cfg.cut_mode) {
                     (l.id, l.front) = (Some(id), front);
-                    self.params.wall_style = r.style;
                     self.params.walls[r.style.index()] = [r.h, r.t];
                     self.params.posts = r.posts;
                     self.set_sel(vec![id]);
@@ -736,7 +950,8 @@ impl App {
         };
         let Some(l) = self.laying else { return };
         self.measure = Some(format!("{:.2}{note}", (pt - a).length()));
-        let clicked = inp.p_pressed && over;
+        // Letting go of the height key leaves the stretch there, like a click.
+        let clicked = inp.p_pressed && over || let_go;
         if a.distance(pt) < 0.05 {
             if clicked {
                 // Clicking the last point again ends it.
@@ -775,10 +990,8 @@ impl App {
         };
         (run.h, run.t, run.style, run.posts) = (h, t, self.params.wall_style, self.params.posts);
         let own = l.id.unwrap_or(Id::MAX);
-        if !run.closed && up.y > 0.9999 {
-            let last = run.pts.len() - 1;
-            run.tips = [(0, run.dir(0)), (last, -run.dir(run.segs() - 1))].map(|(k, d)| self.meets(at.world(run.at(k)), at.rot * d, t, own));
-        }
+        run.tips = [0.0; 2];
+        run.joints = self.joins().joints(own, &at, &run);
         let new = if l.front && !closing { 0 } else { run.segs() - 1 };
         let whole = Recipe::Run(run.clone());
         if !clicked {
@@ -795,6 +1008,7 @@ impl App {
         match &laid {
             None => {
                 let id = self.create_tree(&whole.tree(run.style.name(), &at), up, now);
+                self.rejoin_runs(&[id]);
                 self.expanded.remove(&id);
                 self.laying = Some(Laying { id: Some(id), added: l.added + 1, ..l });
             }
@@ -846,10 +1060,12 @@ impl App {
         let [h, t] = p.walls[p.wall_style.index()];
         let new = Run { style: p.wall_style, h, t, posts: p.posts, ..r.clone() };
         if new != r {
-            self.push_undo();
+            // A number being dragged is one step.
+            let step = !self.prop_session;
+            self.begin_prop_edit();
             self.rename_run(id, &r, &new);
             self.remake(id, &m, Recipe::Run(new), &m.at, &r.same());
-            if let Some(l) = &mut self.laying {
+            if let Some(l) = self.laying.as_mut().filter(|_| step) {
                 l.added += 1;
             }
         }
@@ -860,12 +1076,6 @@ impl App {
         if old.style != new.style && self.scene.node(id).name == old.style.name() {
             self.scene.node_mut(id).name = new.style.name().into();
         }
-    }
-
-    /// How far past `at` a wall `t` thick, going away towards `away`, has to go
-    /// to close the corner with other walls that end there.
-    fn meets(&self, at: Vec3, away: Vec3, t: f32, skip: Id) -> f32 {
-        self.wall_ends(at, skip).iter().map(|e| walls::corner(t, away, e.away)).fold(0.0, f32::max)
     }
 
     /// The run whose points can be pulled: the only thing selected, or the one
@@ -897,10 +1107,12 @@ impl App {
         ((0..r.pts.len()).map(|k| at(r.at(k))).collect(), (0..r.segs()).filter(|s| !gone(*s)).map(|s| at((r.at(s) + r.at(s + 1)) * 0.5)).collect())
     }
 
-    /// Grabs a point of the selected run, or makes one in the middle of a stretch.
-    pub fn grab_run(&mut self, ball: usize, press: eframe::egui::Pos2) -> Option<Drag> {
+    /// Grabs a point of the selected run, or makes one in the middle of a
+    /// stretch. `alone`: other walls that end there stay where they are.
+    pub fn grab_run(&mut self, ball: usize, press: eframe::egui::Pos2, alone: bool) -> Option<Drag> {
         let (id, made, r) = self.run_selected()?;
-        let (run, from, k) = if ball < r.pts.len() {
+        let new = ball >= r.pts.len();
+        let (run, from, k) = if !new {
             (r.clone(), r.same(), ball)
         } else {
             let gone = |s: usize| !made.pieces.iter().zip(&made.ids).any(|(p, i)| p.seg == Some(s) && i.is_some());
@@ -908,81 +1120,110 @@ impl App {
             let (n, f) = r.with_point(s, (r.pts[s] + r.pts[(s + 1) % r.pts.len()]) * 0.5);
             (n, f, s + 1)
         };
+        // The ball is halfway up the wall, and that is the height the mouse moves it at.
+        let hold = made.at.rot * Vec3::Y * (r.h * 0.5);
+        let mv = self.run_move(id, made, run, from, vec![k], alone);
+        Some(self.run_drag(mv, k, hold, false, new, press))
+    }
+
+    /// Grabs pieces of a run, which move with the points they stand on.
+    pub fn grab_piece(&mut self, grab: Vec3, press: eframe::egui::Pos2, rd: Vec3) -> Option<Drag> {
+        let ids = self.selected_parts();
+        let (id, made, run, ks) = self.run_points(&ids)?;
+        // Seen from the side there is no ground to move it on.
+        if rd.dot(made.at.rot * Vec3::Y).abs() < 0.05 {
+            return None;
+        }
+        let g = made.at.local(grab);
+        let home = |k: &usize| run.pts[*k].distance(flat(g));
+        let k = ks.iter().copied().min_by(|a, b| home(a).total_cmp(&home(b)))?;
+        let hold = grab - made.at.world(run.at(k));
+        let from = run.same();
+        let mv = self.run_move(id, made, run, from, ks, false);
+        Some(self.run_drag(mv, k, hold, true, false, press))
+    }
+
+    fn run_drag(&self, mv: RunMove, k: usize, hold: Vec3, piece: bool, new: bool, press: eframe::egui::Pos2) -> Drag {
+        let mut skip = mv.linked();
+        skip.push(mv.id);
         let mut t = Targets::default();
-        for f in self.flat.iter().filter(|f| f.pickable && self.scene.get(f.id).map_or(false, |n| n.parent != id)) {
+        for f in self.flat.iter().filter(|f| f.pickable && self.scene.get(f.id).map_or(false, |n| !skip.contains(&n.parent))) {
             if let Some(p) = self.scene.part(f.id).filter(|p| !p.negative) {
                 t.add(p);
             }
         }
-        self.fence_lines(&mut t, Some(id));
+        self.fence_lines(&mut t, &skip);
         // Its own other points, to close it or to line up with them.
-        for (_, p) in r.pts.iter().enumerate().filter(|(i, _)| ball >= r.pts.len() || *i != k) {
-            let w = made.at.world(Vec3::new(p.x, 0.0, p.y));
-            t.add_point_box(w);
+        for (_, p) in mv.run.pts.iter().enumerate().filter(|(i, _)| !mv.ks.contains(i)) {
+            t.add_point_box(mv.made.at.world(Vec3::new(p.x, 0.0, p.y)));
         }
-        let new = ball >= r.pts.len();
-        Some(Drag::RunPoint(Box::new(RunDrag { before: self.scene.clone(), id, to: run.pts[k], made, run, from, k, targets: Rc::new(t), new, press, moved: false, pushed: false })))
+        Drag::RunPoint(Box::new(RunDrag { k, to: mv.run.pts[k], hold, piece, mv, targets: Rc::new(t), new, press, moved: piece, pushed: false }))
     }
 
     pub fn run_point_input(&mut self, inp: &In, v: &Vp, ro: Vec3, rd: Vec3, now: f64) {
         let Drag::RunPoint(mut d) = std::mem::replace(&mut self.drag, Drag::None) else { return };
-        let at = d.made.at;
+        let at = d.mv.made.at;
+        let (id, n) = (d.mv.id, d.mv.run.pts.len());
+        let last = n - 1;
+        let start = d.mv.run.pts[d.k];
+        // One end can be pulled over the other.
+        let far = (!d.mv.run.closed && last > 2 && d.mv.ks.len() == 1 && (d.k == 0 || d.k == last)).then(|| d.mv.run.pts[last - d.k]);
         if !inp.p_down {
             if d.pushed || d.new {
-                let mut run = Run { ..d.run.clone() };
-                run.pts[d.k] = d.to;
-                let last = run.pts.len() - 1;
-                let shut = !run.closed && last > 2 && (d.k == 0 || d.k == last) && run.pts[0].distance(run.pts[last]) < 0.02;
-                self.scene = d.before.clone();
-                self.retip(d.id, &at, &mut run);
-                if shut {
-                    // One end on the other: the run closes there.
-                    let (r, _) = run.without(last).unwrap_or_else(|| (run.clone(), run.same()));
-                    let (r, from) = Run { closed: false, ..r }.with_closed(true);
-                    let from = from.into_iter().enumerate().map(|(i, f)| if f.is_empty() { d.from.last().cloned().unwrap_or_default() } else { d.from[i].clone() }).collect::<Vec<_>>();
-                    self.remake(d.id, &d.made, Recipe::Run(r), &at, &from);
-                } else {
-                    self.remake(d.id, &d.made, Recipe::Run(run), &at, &d.from);
+                if !d.pushed {
+                    self.run_moved(&d.mv, Vec2::ZERO);
                 }
-                self.scene_changed_from(d.before);
+                if let (Some(_), Some(m)) = (far.filter(|o| o.distance(d.to) < 0.02), self.made(id)) {
+                    // One end on the other: the run closes there.
+                    if let Recipe::Run(r) = (*m.recipe).clone() {
+                        if let Some((r, _)) = r.without(last) {
+                            let (r, from) = r.with_closed(true);
+                            let from: Vec<Vec<usize>> = from.into_iter().enumerate().map(|(i, f)| vec![if f.is_empty() { last - 1 } else { i }]).collect();
+                            self.remake(id, &m, Recipe::Run(r), &at, &from);
+                        }
+                    }
+                }
+                self.scene_changed_from(d.mv.before);
                 let mut parts = Vec::new();
-                self.scene.parts_under(d.id, &mut parts);
+                self.scene.parts_under(id, &mut parts);
                 self.settle_parts(&parts, now);
             }
-            // The point stays picked: Delete takes it out.
-            self.run_pt = Some((d.id, d.k));
+            if !d.piece {
+                // The point stays picked: Delete takes it out.
+                self.run_pt = Some((id, d.k));
+            }
             self.dirty = true;
             return;
         }
         let step = self.grid_step(inp.mods.command);
         let up = at.rot * Vec3::Y;
-        let home = at.world(Vec3::new(d.run.pts[d.k].x, 0.0, d.run.pts[d.k].y));
+        let home = at.world(Vec3::new(start.x, 0.0, start.y));
         let mut to = d.to;
         let den = rd.dot(up);
-        // The ball is halfway up the wall, and that is the height the mouse moves it at.
-        let half = up * (d.run.h * 0.5);
-        let away = (home + half - ro).dot(up);
-        d.moved = d.moved || inp.pos.map_or(false, |p| p.distance(d.press) > 4.0);
+        let away = (home + d.hold - ro).dot(up);
+        d.moved = d.moved || inp.pos.map_or(false, |p| p.distance(d.press) > self.cfg.drag_px * 0.5);
         if d.moved && den.abs() > 1e-4 && away / den > 0.0 {
-            let raw = ro + rd * (away / den) - half;
+            let raw = ro + rd * (away / den) - d.hold;
             if up.y > 0.9999 {
                 let mut p = Vec3::new(snap::grid(raw.x, step), home.y, snap::grid(raw.z, step));
                 let tol = self.pull(raw, v, step);
-                if inp.mods.shift {
+                if inp.mods.shift && d.piece {
+                    // Only along one of the axes.
+                    let l = raw - home;
+                    p = if l.x.abs() > l.z.abs() { Vec3::new(p.x, home.y, home.z) } else { Vec3::new(home.x, home.y, p.z) };
+                } else if inp.mods.shift {
                     // Multiples of 45° from the point before it.
-                    let n = d.run.pts.len();
-                    let o = if d.k > 0 { d.k - 1 } else if d.run.closed { n - 1 } else { 1 };
-                    let o = at.world(d.run.at(o));
+                    let o = if d.k > 0 { d.k - 1 } else if d.mv.run.closed { last } else { 1 };
+                    let o = at.world(d.mv.run.at(o));
                     let l = raw - o;
                     let ang = (l.z.atan2(l.x) / (PI / 4.0)).round() * (PI / 4.0);
                     p = o + Vec3::new(ang.cos(), 0.0, ang.sin()) * snap::grid(l.length(), step);
                 } else if !inp.mods.alt {
-                    let last = d.run.pts.len() - 1;
-                    let other = (!d.run.closed && last > 2 && (d.k == 0 || d.k == last)).then(|| at.world(d.run.at(last - d.k)));
+                    let other = far.map(|o| at.world(Vec3::new(o.x, 0.0, o.y)));
                     if let Some(o) = other.filter(|o| o.distance(raw) < tol.max(0.3) * 1.4) {
                         p = o;
                         self.mark = Some(Mark::Vertex(o));
-                    } else if let Some(m) = d.targets.wall_end(raw, tol.max(0.3)) {
+                    } else if let Some(m) = d.targets.wall_end(raw, tol.max(0.3), step) {
                         p = m.point();
                         self.mark = Some(m);
                     } else if self.cfg.guides {
@@ -1001,40 +1242,31 @@ impl App {
                 to = Vec2::new(snap::grid(l.x, step), snap::grid(l.z, step));
             }
         }
+        // Two points in the same place are only fine when that closes it.
         if to.distance(d.to) > 1e-4 {
-            let mut run = d.run.clone();
-            run.pts[d.k] = to;
-            // Two points in the same place are only fine when that closes it.
-            let n = run.pts.len();
-            let near = |a: usize, b: usize| run.pts[a].distance(run.pts[b]) < 0.2;
-            let squeezed = (d.k > 0 && near(d.k, d.k - 1)) || (d.k + 1 < n && near(d.k, d.k + 1)) || (run.closed && (d.k == 0 || d.k == n - 1) && near(0, n - 1));
-            if !squeezed {
-                self.scene = d.before.clone();
-                self.retip(d.id, &at, &mut run);
-                self.remake(d.id, &d.made, Recipe::Run(run), &at, &d.from);
-                self.modified = true;
+            if self.run_moved(&d.mv, to - start) {
                 (d.to, d.pushed) = (to, true);
+            } else if d.pushed {
+                self.run_moved(&d.mv, d.to - start);
             }
         }
-        let here = at.world(Vec3::new(d.to.x, 0.0, d.to.y));
-        self.measure = Some({
-            let n = d.run.pts.len();
-            let len = |o: usize| trf!("{:.2}", "{:.2}", d.to.distance(d.run.pts[o]));
-            let prev = (d.k > 0).then(|| d.k - 1).or(d.run.closed.then(|| n - 1));
-            let next = (d.k + 1 < n).then(|| d.k + 1).or(d.run.closed.then_some(0));
-            [prev, next].into_iter().flatten().map(len).collect::<Vec<_>>().join(" · ")
-        });
-        self.cursor_pt = Some(here);
+        let by = d.to - start;
+        // How long the stretches that change are now.
+        let moved = |k: usize| d.mv.ks.contains(&(k % n));
+        let point = |k: usize| d.mv.run.pts[k % n] + if moved(k) { by } else { Vec2::ZERO };
+        let long: Vec<String> = (0..d.mv.run.segs()).filter(|s| moved(*s) != moved(s + 1)).take(4).map(|s| format!("{:.2}", point(s).distance(point(s + 1)))).collect();
+        self.measure = Some(long.join(" · ")).filter(|s| !s.is_empty()).or_else(|| Some(format!("{:+.2}  {:+.2}", by.x, by.y)));
+        self.cursor_pt = Some(at.world(Vec3::new(d.to.x, 0.0, d.to.y)));
         self.drag = Drag::RunPoint(d);
     }
 
-    /// Works out again how far the loose ends go to meet other walls.
-    fn retip(&self, id: Id, at: &Align, run: &mut Run) {
-        if run.closed || run.segs() == 0 || (at.rot * Vec3::Y).y < 0.9999 {
-            return;
-        }
-        let last = run.pts.len() - 1;
-        run.tips = [(0, run.dir(0)), (last, -run.dir(run.segs() - 1))].map(|(k, d)| self.meets(at.world(run.at(k)), at.rot * d, run.t, id));
+    /// The walls to come are like this one. The one being drawn would go back
+    /// to the options otherwise.
+    pub fn next_like(&mut self, r: &Run) {
+        let p = &mut self.params;
+        p.wall_style = r.style;
+        p.walls[r.style.index()] = [r.h, r.t];
+        p.posts = r.posts;
     }
 
     /// Changes the selected run from the panel, as one step of the history.
@@ -1043,8 +1275,6 @@ impl App {
         if let Recipe::Run(old) = &*m.recipe {
             self.rename_run(id, old, &new);
         }
-        let mut new = new;
-        self.retip(id, &m.at, &mut new);
         self.remake(id, &m, Recipe::Run(new), &m.at, &from);
     }
 
@@ -1104,56 +1334,11 @@ impl App {
             let Some(l) = walls::wall_line(p) else { continue };
             for (is_b, q) in [(false, l.a), (true, l.b)] {
                 if q.distance(at) < 0.05 {
-                    out.push(End { id: f.id, is_b, away: if is_b { -l.dir() } else { l.dir() } });
+                    out.push(End { id: f.id, is_b });
                 }
             }
         }
         out
-    }
-
-    /// Is this point in the middle of another wall?
-    fn on_wall(&self, at: Vec3, skip: Id) -> bool {
-        self.flat.iter().filter(|f| f.pickable && f.id != skip).filter_map(|f| self.scene.part(f.id)).filter(|p| p.wall.is_some()).filter_map(walls::wall_line).any(|l| {
-            (l.a.y - at.y).abs() < 0.6 && snap::on_segment(at, l.a, l.b).distance(at) < 0.05
-        })
-    }
-
-    /// Closes the corners of these walls, and of the ones they meet.
-    pub fn rejoin(&mut self, ids: &[Id]) {
-        let mut all: Vec<Id> = ids.to_vec();
-        for id in ids {
-            if let Some(l) = self.scene.part(*id).filter(|p| p.wall.is_some()).and_then(walls::wall_line) {
-                for at in [l.a, l.b] {
-                    all.extend(self.wall_ends(at, *id).iter().map(|e| e.id));
-                }
-            }
-        }
-        all.sort_unstable();
-        all.dedup();
-        for id in all {
-            let Some(p) = self.scene.part(id).filter(|p| p.wall.is_some() && !self.in_run(id)) else { continue };
-            let Some(l) = walls::wall_line(p) else { continue };
-            let mut e = l.e;
-            for (k, at, away) in [(0, l.a, l.dir()), (1, l.b, -l.dir())] {
-                let ends = self.wall_ends(at, id);
-                e[k] = if !ends.is_empty() {
-                    ends.iter().map(|x| walls::corner(l.t, away, x.away)).fold(0.0, f32::max)
-                } else if self.on_wall(at, id) {
-                    0.0
-                } else {
-                    e[k].min(l.t * 0.5)
-                };
-            }
-            if (e[0] - l.e[0]).abs().max((e[1] - l.e[1]).abs()) < 1e-3 {
-                continue;
-            }
-            if let Some(n) = walls::rebuild(p, l.a, l.b, e, false) {
-                if let Some(p) = self.scene.part_mut(id) {
-                    *p = n;
-                }
-            }
-        }
-        self.dirty = true;
     }
 
     /// The wall whose ends can be pulled: the only one selected.
@@ -1216,7 +1401,7 @@ impl App {
                     p = o + Vec3::new(ang.cos(), 0.0, ang.sin()) * snap::grid(d.length(), step);
                 }
             } else if !inp.mods.alt {
-                if let Some(m) = targets.wall_end(raw, tol.max(0.3)) {
+                if let Some(m) = targets.wall_end(raw, tol.max(0.3), step) {
                     p = m.point();
                     self.mark = Some(m);
                 } else if self.cfg.guides {

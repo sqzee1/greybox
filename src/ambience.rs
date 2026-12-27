@@ -53,7 +53,7 @@ fn card(ui: &mut egui::Ui, t: &Theme, size: egui::Vec2, name: &str, on: bool, pa
     resp.clicked()
 }
 
-fn open_folder(dir: &std::path::Path) {
+pub fn open_folder(dir: &std::path::Path) {
     let _ = std::fs::create_dir_all(dir);
     let program = if cfg!(windows) {
         "explorer"

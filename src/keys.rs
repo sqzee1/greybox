@@ -33,6 +33,8 @@ pub enum Cmd {
     ShowAll,
     /// Moves the selection one step: axis and direction.
     Nudge(u8, bool),
+    /// The selection goes down to rest on what is below it.
+    DropDown,
     /// A gesture that follows the mouse (`modal`).
     Do(Op),
     /// The same gestures, inside a mesh only.
@@ -66,6 +68,7 @@ pub enum Cmd {
     ToolRamp,
     ToolDoor,
     ToolBrush,
+    ToolRuler,
     ToolHole,
     ToolWheel,
     AddMenu,
@@ -82,7 +85,14 @@ pub enum Cmd {
     Library,
     Explorer,
     Ambience,
+    /// The window with all the materials.
+    Materials,
+    /// Only the scene, and pictures of it.
+    Photo,
     Focus,
+    /// Models from other programs: into the world, or in the place of the selection.
+    Import,
+    Replace,
     ToggleView,
     View3D,
     ViewTop,
@@ -193,6 +203,7 @@ pub const CMDS: &[Info] = &[
     c(Cmd::Nudge(2, true), "nudge_closer", "Nudge closer", "Empurrar para perto", Group::Edit, &["Down"]),
     c(Cmd::Nudge(1, true), "nudge_up", "Nudge up", "Empurrar para cima", Group::Edit, &["PageUp"]),
     c(Cmd::Nudge(1, false), "nudge_down", "Nudge down", "Empurrar para baixo", Group::Edit, &["PageDown"]),
+    c(Cmd::DropDown, "drop_down", "Rest on what is below", "Apoiar no que está embaixo", Group::Edit, &["End"]),
     c(Cmd::GroupModel, "group_model", "Group as model", "Agrupar como modelo", Group::Parts, &["Ctrl+G"]),
     c(Cmd::GroupFolder, "group_folder", "Group into folder", "Agrupar em pasta", Group::Parts, &["Ctrl+Alt+G"]),
     c(Cmd::Ungroup, "ungroup", "Ungroup", "Desagrupar", Group::Parts, &["Ctrl+U"]),
@@ -202,6 +213,8 @@ pub const CMDS: &[Info] = &[
     c(Cmd::CutMode, "cut_mode", "Subtract mode: what is drawn cuts", "Modo Subtrair: o que você desenha recorta", Group::Parts, &["K"]),
     c(Cmd::Separate, "separate", "Separate union", "Separar união", Group::Parts, &["P", "Ctrl+Shift+U"]),
     c(Cmd::EditMesh, "edit_mesh", "Edit mesh (in and out)", "Editar malha (entrar e sair)", Group::Parts, &["Tab"]),
+    c(Cmd::Import, "import", "Import a 3D model", "Importar modelo 3D", Group::Parts, &["Ctrl+Shift+I"]),
+    c(Cmd::Replace, "replace", "Replace with a 3D model", "Substituir por modelo 3D", Group::Parts, &["Ctrl+Shift+R"]),
     c(Cmd::SavePreset, "save_preset", "Save selection as preset", "Salvar seleção como preset", Group::Parts, &["Ctrl+P"]),
     c(Cmd::ToolBlock, "tool_block", "Block", "Bloco", Group::Tools, &["1", "B"]),
     c(Cmd::ToolWall, "tool_wall", "Wall or fence (again: next style)", "Muro ou cerca (de novo: próximo estilo)", Group::Tools, &["2"]),
@@ -212,6 +225,7 @@ pub const CMDS: &[Info] = &[
     c(Cmd::ToolRamp, "tool_ramp", "Ramp", "Rampa", Group::Tools, &["7"]),
     c(Cmd::ToolDoor, "tool_door", "Door or window", "Porta ou janela", Group::Tools, &["8"]),
     c(Cmd::ToolBrush, "tool_brush", "Preset brush", "Pincel de presets", Group::Tools, &["9"]),
+    c(Cmd::ToolRuler, "tool_ruler", "Ruler", "Régua", Group::Tools, &["J"]),
     c(Cmd::ToolHole, "tool_hole", "Hole", "Vão", Group::Tools, &["0"]),
     c(Cmd::ToolSelect, "tool_select", "Select tool", "Ferramenta Selecionar", Group::Tools, &["Ctrl+1"]),
     c(Cmd::ToolMove, "tool_move", "Move tool (arrows)", "Ferramenta Mover (setas)", Group::Tools, &["Ctrl+2"]),
@@ -262,6 +276,8 @@ pub const CMDS: &[Info] = &[
     c(Cmd::Mesh(MeshOp::Outwards), "mesh_outwards", "Turn faces outwards", "Virar faces para fora", Group::Mesh, &["Ctrl+Shift+N"]),
     c(Cmd::Explorer, "explorer", "Show / hide the explorer", "Mostrar / esconder o explorador", Group::View, &["O"]),
     c(Cmd::Ambience, "ambience", "Weather and music", "Clima e música", Group::View, &["L"]),
+    c(Cmd::Materials, "materials", "Materials", "Materiais", Group::View, &["Shift+M"]),
+    c(Cmd::Photo, "photo", "Photo mode", "Modo foto", Group::View, &["F12"]),
     c(Cmd::Focus, "focus", "Focus selection", "Focar na seleção", Group::View, &["F"]),
     c(Cmd::ToggleView, "toggle_view", "Toggle 3D / floor plan", "Alternar 3D / planta", Group::View, &["V"]),
     c(Cmd::View3D, "view_3d", "3D view", "Vista 3D", Group::View, &["F5"]),

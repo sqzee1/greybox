@@ -27,6 +27,8 @@ pub struct Config {
     pub axis_local: bool,
     /// Lines up what is moved or drawn with the parts around it.
     pub guides: bool,
+    /// How far what is being changed is from the parts around.
+    pub distances: bool,
     /// Vertices jump to the corner under the mouse.
     pub snap_vertex: bool,
     /// Vertices left on top of each other become one.
@@ -42,14 +44,21 @@ pub struct Config {
     pub collide: bool,
     /// A click on a model selects the part under the mouse, not the whole model.
     pub pick_parts: bool,
+    /// How far the mouse has to go with the button down, in points, before a
+    /// click becomes a drag.
+    pub drag_px: f32,
     /// Key that, held while drawing, adjusts the height: "Ctrl", "Shift" or "Alt".
     pub lift_key: String,
     /// Shortcuts that differ from the defaults (command → key combos).
     pub keys: BTreeMap<String, Vec<String>>,
     /// Interface language: "en" or "pt-BR".
     pub language: String,
-    /// Roblox asset id of the grid image, put on the parts of an .rbxm export.
+    /// Roblox asset id of an image for the parts of an .rbxm; empty: the grid.
     pub rbx_texture: String,
+    /// The materials of Roblox in an .rbxm, instead of everything in greybox.
+    pub rbx_materials: bool,
+    /// The other formats: one file for each model.
+    pub export_each: bool,
     /// Sky, light and air over the scene; off keeps the plain colors of the theme.
     pub weather_on: bool,
     pub weather: String,
@@ -70,8 +79,15 @@ pub struct Config {
     /// Pieces kept in the favorites of the build wheel, and the last one used.
     pub favorites: Vec<String>,
     pub last_piece: String,
+    /// The options of the tools as they were left (see `layout::Params`).
+    pub tools: serde_json::Value,
     pub show_explorer: bool,
     pub explorer_w: f32,
+    pub photo: crate::photo::PhotoCfg,
+    /// Parts of the properties opened or closed by hand.
+    pub folds: BTreeMap<String, bool>,
+    /// The measures of the ruler stay on the screen with the other tools.
+    pub ruler_keep: bool,
 }
 
 impl Default for Config {
@@ -91,6 +107,7 @@ impl Default for Config {
             anim_speed: 1.0,
             axis_local: false,
             guides: true,
+            distances: true,
             snap_vertex: true,
             auto_merge: false,
             follow_surface: false,
@@ -99,10 +116,13 @@ impl Default for Config {
             show_hints: false,
             collide: true,
             pick_parts: false,
+            drag_px: 10.0,
             lift_key: "Ctrl".into(),
             keys: BTreeMap::new(),
             language: "en".into(),
             rbx_texture: String::new(),
+            rbx_materials: false,
+            export_each: false,
             weather_on: true,
             weather: "day".into(),
             particles: true,
@@ -117,8 +137,12 @@ impl Default for Config {
             brush: Default::default(),
             favorites: Vec::new(),
             last_piece: "block".into(),
+            tools: serde_json::Value::Null,
             show_explorer: true,
             explorer_w: 248.0,
+            photo: Default::default(),
+            folds: BTreeMap::new(),
+            ruler_keep: false,
         }
     }
 }

@@ -309,7 +309,7 @@ pub fn to_mesh(polys: &[Poly]) -> Option<(Vec3, Vec3, PolyMesh)> {
     if faces.is_empty() {
         return None;
     }
-    Some((c.as_vec3(), s.as_vec3(), PolyMesh { verts, faces }))
+    Some((c.as_vec3(), s.as_vec3(), PolyMesh { verts, faces, skin: None }))
 }
 
 #[cfg(test)]

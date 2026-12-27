@@ -212,6 +212,10 @@ impl App {
             }
             return;
         }
+        if plain.iter().filter_map(|id| self.scene.part(*id)).any(|p| p.shape.mesh().faces.len() > 20_000) {
+            self.say(tr!("This model has too much detail to be edited here: change it in Blender and replace it.", "Este modelo tem detalhe demais para editar aqui: mude no Blender e substitua."), true, now);
+            return;
+        }
         if plain.len() > 60 {
             self.say(tr!("Too many parts at once: select up to 60.", "Peças demais de uma vez: selecione até 60."), true, now);
             return;
@@ -626,7 +630,7 @@ impl App {
                         }
                     }
                     Drag::None
-                } else if mouse.distance(start) > 4.0 {
+                } else if self.dragged(start, mouse) {
                     if was {
                         // Pulling a face moves it in and out; the rest follows the mouse.
                         let out = if mode == Elem::Face { self.pull_direction() } else { None };

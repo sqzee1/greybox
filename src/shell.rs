@@ -8,10 +8,13 @@ use crate::audio::Sfx;
 use crate::camera::View;
 use crate::icons::{self, Icon};
 use crate::keys::Cmd;
-use crate::panels::{self, accent_btn, action_btn, mini_btn, palette_grid, rgb, section, semi, sep, toggle_btn, tool_btn, xyz_row, ISLAND_R};
+use crate::scene::{Kind, Shape, MIN_SIZE};
+use crate::viewport::AXIS_COLORS;
+use crate::panels::{self, accent_btn, action_btn, mini_btn, rgb, section, semi, sep, toggle_btn, tool_btn, xyz_row, ISLAND_R};
 use crate::presets::{self, Rand};
 use crate::theme::{mix, Theme};
 use crate::weather::{Shade, WEATHERS};
+use glam::Vec3;
 use eframe::egui::{self, pos2, vec2, Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, StrokeKind};
 
 /// Distance from the islands to the edge of the window, and between them.
@@ -77,7 +80,6 @@ fn float<R>(ctx: &egui::Context, t: &Theme, id: &str, at: Pos2, pivot: Align2, m
         .pivot(pivot)
         .fixed_pos(at)
         .constrain(false)
-        .fade_in(false)
         .show(ctx, |ui| frame(t).inner_margin(egui::Margin::same(margin)).show(ui, add).inner);
     (out.response.rect, out.inner)
 }
@@ -346,8 +348,16 @@ impl App {
                 if tool_btn(ui, t, icon, None, self.ambience == Some(0), &tip) {
                     self.acts.push(Act::Ambience(0));
                 }
+                let tip = self.tip(tr!("Materials: wood, brick, metal… and your own", "Materiais: madeira, tijolo, metal… e os seus"), Cmd::Materials);
+                if tool_btn(ui, t, Icon::Material, None, self.mat_dlg.is_some(), &tip) {
+                    self.run_cmd(Cmd::Materials);
+                }
                 if tool_btn(ui, t, Icon::Note, None, self.ambience == Some(1), tr!("Music and sounds", "Músicas e sons")) {
                     self.acts.push(Act::Ambience(1));
+                }
+                let tip = self.tip(tr!("Photo mode: hides everything and takes pictures in up to 8K", "Modo foto: esconde tudo e tira fotos em até 8K"), Cmd::Photo);
+                if tool_btn(ui, t, Icon::Camera, None, false, &tip) {
+                    self.run_cmd(Cmd::Photo);
                 }
                 ui.add_space(4.0);
                 let tip = self.tip(tr!("Export the scene to FBX, glTF, OBJ or Roblox (.rbxm)", "Exportar a cena para FBX, glTF, OBJ ou Roblox (.rbxm)"), Cmd::Export);
@@ -444,6 +454,16 @@ impl App {
                     self.exit_edit();
                     self.acts.push(Act::Tool(if on { Tool::Select } else { Tool::Brush }));
                 }
+                let on = self.tool == Tool::Ruler;
+                let tip = self.tip(tr!("Ruler: measure between two points", "Régua: medir entre dois pontos"), Cmd::ToolRuler);
+                let (r, resp) = btn(ui, Icon::Ruler, on, &tip);
+                if on {
+                    active = Some(r);
+                }
+                if resp.clicked() {
+                    self.exit_edit();
+                    self.acts.push(Act::Tool(if on { Tool::Select } else { Tool::Ruler }));
+                }
                 let (r, resp) = btn(ui, Icon::Wheel, false, &self.wheel_tip());
                 if resp.clicked() {
                     wheel = Some(r.center());
@@ -472,26 +492,43 @@ impl App {
     fn options_bar(&mut self, ctx: &egui::Context) {
         let tool = self.tool;
         if !tool.is_layout() {
-            self.shell.options = Rect::NOTHING;
+            self.selection_bar(ctx);
             return;
         }
         let t = self.theme();
+        let at = pos2(self.shell.dock.center().x, self.shell.dock.top() - GAP);
+        if tool == Tool::Ruler {
+            let (rect, _) = float(ctx, t, "island_options", at, Align2::CENTER_BOTTOM, 5, |ui| {
+                panels::row(ui, |ui| {
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    bar_title(ui, t, Icon::Ruler, tr!("Ruler", "Régua").into());
+                    self.ruler_bar(ui, t);
+                });
+            });
+            self.shell.stack_top = rect.top();
+            self.shell.options = rect;
+            return;
+        }
         let (icon, name) = self.tool_face();
+        // A wall says which one it is.
+        let (icon, name) = if tool == Tool::Wall { (self.params.wall_style.icon(), self.params.wall_style.name()) } else { (icon, name) };
         let name = if tool == Tool::Stamp { self.preset_sel.and_then(|i| self.presets.get(i)).map_or(String::new(), |p| p.name.clone()) } else { name.to_string() };
         let rotate = self.tip(tr!("Rotate 90°", "Girar 90°"), Cmd::RotateY);
         let (mut turn, mut reroll) = (false, false);
         let (mut cutting, mut flip_cut) = (self.cfg.cut_mode, false);
         let cut_tip = self.tip(tr!("Subtract: what you draw cuts everything it goes through", "Subtrair: o que você desenha recorta tudo que atravessa"), Cmd::CutMode);
-        let at = pos2(self.shell.dock.center().x, self.shell.dock.top() - GAP);
         let mut brush = self.cfg.brush.clone();
+        let coat = self.coat_next();
+        let (mut pick, mut dress, mut window) = (None, None, None);
+        if tool == Tool::Door {
+            self.sync_door_options();
+        }
+        let was = self.params.clone();
         let p = &mut self.params;
         let (rect, _) = float(ctx, t, "island_options", at, Align2::CENTER_BOTTOM, 5, |ui| {
             panels::row(ui, |ui| {
                 ui.spacing_mut().item_spacing.x = 5.0;
-                let (r, _) = ui.allocate_exact_size(vec2(22.0, 24.0), Sense::hover());
-                icons::paint(ui.painter(), Rect::from_center_size(r.center(), vec2(15.0, 15.0)), icon, t.accent);
-                panels::field_label(ui, semi(name, 13.0), None, t.text);
-                sep(ui, t);
+                bar_title(ui, t, icon, name);
                 if tool == Tool::Block {
                     opt(ui, t, tr!("Height", "Altura"), &mut p.block_h, 0.1..=500.0, 0.25);
                 }
@@ -503,11 +540,10 @@ impl App {
                 }
                 match tool {
                     Tool::Wall => {
-                        egui::ComboBox::from_id_salt("wall_style").width(104.0).selected_text(p.wall_style.name()).show_ui(ui, |ui| {
-                            for s in crate::walls::WallStyle::ALL {
-                                ui.selectable_value(&mut p.wall_style, s, s.name());
-                            }
-                        });
+                        if let Some(s) = style_btns(ui, t, p.wall_style) {
+                            p.wall_style = s;
+                        }
+                        sep(ui, t);
                         let size = &mut p.walls[p.wall_style.index()];
                         opt(ui, t, tr!("Height", "Altura"), &mut size[0], 0.2..=500.0, 0.25);
                         opt(ui, t, tr!("Thickness", "Espessura"), &mut size[1], 0.1..=50.0, 0.1);
@@ -520,7 +556,16 @@ impl App {
                         ui.checkbox(&mut p.room_ceiling, tr!("Ceiling", "Teto"));
                     }
                     Tool::Stairs => {
-                        opt(ui, t, tr!("Step", "Degrau"), &mut p.step, 0.1..=20.0, 0.05);
+                        let mut n = crate::layout::step_count(p.height, p.step);
+                        panels::field_label(ui, egui::RichText::new(tr!("Steps", "Degraus")).size(12.0), None, t.text_dim);
+                        if ui
+                            .add_sized([42.0, panels::FIELD_H], egui::DragValue::new(&mut n).range(1..=400).speed(0.1))
+                            .on_hover_text(tr!("While drawing, the mouse wheel changes it one by one (or Shift + wheel before drawing)", "Ao desenhar, a roda do mouse muda de um em um (ou Shift + roda antes de desenhar)"))
+                            .changed()
+                        {
+                            p.step = p.height / n as f32;
+                        }
+                        opt(ui, t, tr!("Step", "Degrau"), &mut p.step, 0.05..=20.0, 0.05);
                     }
                     Tool::Door => {
                         for (name, w, h) in [(tr!("Door", "Porta"), &mut p.door_w, &mut p.door_h), (tr!("Window", "Janela"), &mut p.win_w, &mut p.win_h)] {
@@ -540,9 +585,8 @@ impl App {
                             "On: opens the wall. Off: a solid door or window, set in the wall.",
                             "Ligado: abre a parede. Desligado: uma porta ou janela sólida, encaixada na parede."
                         ));
-                        if p.negate {
-                            depth_opt(ui, t, p);
-                        }
+                        // It stays there turned off, so the bar does not move under the mouse.
+                        ui.add_enabled_ui(p.negate, |ui| depth_opt(ui, t, p));
                     }
                     Tool::Hole => depth_opt(ui, t, p),
                     Tool::Brush => {
@@ -575,7 +619,8 @@ impl App {
                 ));
                 if !matches!(tool, Tool::Stamp | Tool::Brush) {
                     sep(ui, t);
-                    piece_color(ui, t, &mut p.color);
+                    pick = piece_color(ui, t, &coat);
+                    (dress, window) = crate::matui::piece_material(ui, t, &mut self.mats, p.mat.as_ref().map(|m| m.id.as_str()), &coat);
                 }
                 if matches!(tool, Tool::Block | Tool::Ramp) {
                     sep(ui, t);
@@ -585,6 +630,7 @@ impl App {
         });
         self.shell.stack_top = rect.top();
         self.shell.options = rect;
+        self.bar_picks(pick, dress, window);
         if brush != self.cfg.brush {
             self.cfg.brush = brush;
             self.cfg.save();
@@ -592,6 +638,10 @@ impl App {
         if tool == Tool::Wall {
             // The run being drawn follows what is chosen here.
             self.restyle_laid();
+        }
+        if tool == Tool::Door {
+            // What is selected follows them too.
+            self.apply_door_options(&was);
         }
         if flip_cut {
             self.acts.push(Act::Flip(Opt::Cut));
@@ -603,6 +653,105 @@ impl App {
         if reroll {
             self.reroll_stamp();
             self.sound(Sfx::Swap, 1.0);
+        }
+    }
+
+    /// What was picked in the bar: for the selection and for what comes next.
+    fn bar_picks(&mut self, pick: Option<crate::paint::Pick>, dress: Option<Option<String>>, window: Option<Option<u32>>) {
+        if let Some(p) = pick {
+            self.paint_both(&p);
+        }
+        if let Some(id) = dress {
+            self.dress_both(id);
+        }
+        if let Some(sel) = window {
+            self.mat_dlg = Some(crate::matui::MatDlg::at(sel));
+        }
+    }
+
+    /// The same bar for what is selected: its measures, color and material
+    /// or, for a wall, its style.
+    fn selection_bar(&mut self, ctx: &egui::Context) {
+        let parts = self.selected_parts();
+        let first = parts.iter().filter_map(|id| self.scene.part(*id)).find(|p| !p.negative).cloned();
+        let (Some(first), true) = (first, self.edit.is_none()) else {
+            self.shell.options = Rect::NOTHING;
+            return;
+        };
+        let t = self.theme();
+        let run = self.run_selected();
+        let one = match self.sel[..] {
+            [id] => self.scene.part(id).filter(|p| !p.negative).map(|p| (id, p.size, p.merged.is_some() || !matches!(p.shape, Shape::Block | Shape::Wedge))),
+            _ => None,
+        };
+        let coat = self.coat_of(&first);
+        let mat = first.mat.as_ref().map(|m| m.id.clone());
+        let (icon, name) = match (&run, &one, &self.sel[..]) {
+            (Some((_, _, r)), ..) => (r.style.icon(), r.style.name().to_string()),
+            (_, _, [id]) => {
+                let n = self.scene.node(*id);
+                let icon = match &n.kind {
+                    Kind::Part(p) if p.merged.is_some() => Icon::Union,
+                    Kind::Part(p) if matches!(p.shape, Shape::Wedge) => Icon::Ramp,
+                    Kind::Part(_) => Icon::Block,
+                    Kind::Folder => Icon::Folder,
+                    Kind::Model => Icon::Model,
+                };
+                (icon, n.name.chars().take(18).collect())
+            }
+            _ => (Icon::Select, trf!("{} parts", "{} peças", parts.len())),
+        };
+        let step = if self.cfg.move_snap_on { self.cfg.move_snap } else { 0.1 };
+        let mut size = one.map_or(Vec3::ONE, |o| o.1);
+        let mut new = run.as_ref().map(|r| r.2.clone());
+        let (mut pick, mut dress, mut window) = (None, None, None);
+        let at = pos2(self.shell.dock.center().x, self.shell.dock.top() - GAP);
+        let (rect, _) = float(ctx, t, "island_options", at, Align2::CENTER_BOTTOM, 5, |ui| {
+            panels::row(ui, |ui| {
+                ui.spacing_mut().item_spacing.x = 5.0;
+                bar_title(ui, t, icon, name);
+                if let Some(r) = &mut new {
+                    if let Some(s) = style_btns(ui, t, r.style) {
+                        *r = r.restyled(s);
+                    }
+                    sep(ui, t);
+                    opt(ui, t, tr!("Height", "Altura"), &mut r.h, 0.2..=500.0, 0.25);
+                    opt(ui, t, tr!("Thickness", "Espessura"), &mut r.t, 0.1..=50.0, 0.1);
+                    if r.style == crate::walls::WallStyle::Fence {
+                        opt(ui, t, tr!("Posts every", "Postes a cada"), &mut r.posts, 1.0..=100.0, 0.25);
+                    }
+                    sep(ui, t);
+                } else if one.is_some() {
+                    for (i, c) in AXIS_COLORS.iter().enumerate() {
+                        panels::field_label(ui, semi(["X", "Y", "Z"][i], 12.0), None, *c);
+                        ui.add_sized([50.0, panels::FIELD_H], egui::DragValue::new(&mut size[i]).range(MIN_SIZE..=f32::MAX).speed(step).max_decimals(2))
+                            .on_hover_text([tr!("Width", "Largura"), tr!("Height", "Altura"), tr!("Depth", "Fundo")][i]);
+                    }
+                    sep(ui, t);
+                }
+                pick = piece_color(ui, t, &coat);
+                (dress, window) = crate::matui::piece_material(ui, t, &mut self.mats, mat.as_deref(), &coat);
+            });
+        });
+        self.shell.stack_top = rect.top();
+        self.shell.options = rect;
+        self.bar_picks(pick, dress, window);
+        if let (Some((id, _, old)), Some(new)) = (run, new) {
+            if new != old {
+                self.begin_prop_edit();
+                self.next_like(&new);
+                let from = old.same();
+                self.change_run(id, new, from);
+            }
+        }
+        if let Some((id, was, _)) = one.filter(|o| o.1 != size) {
+            self.begin_prop_edit();
+            if let Some(p) = self.scene.part_mut(id) {
+                // It grows from its foot.
+                p.size = size.max(Vec3::splat(MIN_SIZE));
+                p.pos += p.rot * Vec3::Y * ((p.size.y - was.y) * 0.5);
+            }
+            self.touch();
         }
     }
 
@@ -741,7 +890,7 @@ impl App {
         }
         let side = 52.0 + 4.0 * hov;
         if let Some(th) = self.thumb(i) {
-            th.paint(&p, Rect::from_center_size(pos2(rect.center().x, rect.top() + 35.0), vec2(side, side)), 1.0);
+            th.paint(&p, Rect::from_center_size(pos2(rect.center().x, rect.top() + 35.0), vec2(side, side)), 1.0, self.mats.shot(th.key));
         }
         if self.is_favorite(&format!("preset:{}", preset.name)) {
             icons::paint(&p, Rect::from_center_size(rect.right_top() + vec2(-12.0, 12.0), vec2(11.0, 11.0)), Icon::Star, Color32::from_rgb(255, 217, 138));
@@ -967,6 +1116,12 @@ impl App {
                 "Arraste o buraco para movê-lo pela parede ou para outra parede · as bolinhas mudam o tamanho · clique seleciona · Del fecha · Alt ignora"
             )
             .to_string()
+        } else if self.rising() {
+            trf!(
+                "Move the mouse to pull the height · click leaves it there · or hold {} and let go of it · Esc or right-click cancels",
+                "Mova o mouse para puxar a altura · clique deixa a peça aí · ou segure {} e solte · Esc ou botão direito cancela",
+                self.cfg.lift_key
+            )
         } else {
             use crate::modal::Op;
             let mut s = self.tool.hint().replace("{key}", &self.cfg.lift_key).replace("{align}", &key(Cmd::Align));
@@ -1035,7 +1190,7 @@ impl App {
         self.shell.hint_h = 0.0;
         // A gesture always says which keys it takes.
         // They would be over the window that is open.
-        let window = self.settings.is_some() || self.show_help || self.ambience.is_some() || self.export_dlg.is_some();
+        let window = self.settings.is_some() || self.show_help || self.ambience.is_some() || self.mat_dlg.is_some() || self.export_dlg.is_some();
         if window || (!self.cfg.show_hints && self.modal.is_none()) {
             return;
         }
@@ -1065,31 +1220,35 @@ impl App {
     }
 }
 
-/// Color of the piece being drawn: a swatch that opens the quick colors.
-fn piece_color(ui: &mut egui::Ui, t: &Theme, color: &mut [u8; 3]) {
-    panels::field_label(ui, egui::RichText::new(tr!("Color", "Cor")).size(12.0), None, t.text_dim);
-    let (rect, resp) = ui.allocate_exact_size(vec2(34.0, 22.0), Sense::click());
-    ui.painter().rect_filled(rect, 6.0, rgb(*color));
-    ui.painter().rect_stroke(rect, 6.0, Stroke::new(1.0_f32, if resp.hovered() { t.text } else { t.border }), StrokeKind::Inside);
-    let id = ui.make_persistent_id("piece_color");
-    if resp.clicked() {
-        ui.memory_mut(|m| m.toggle_popup(id));
-    }
-    egui::popup::popup_above_or_below_widget(ui, id, &resp, egui::AboveOrBelow::Above, egui::PopupCloseBehavior::CloseOnClickOutside, |ui| {
-        ui.set_min_width(230.0);
-        if let Some(c) = palette_grid(ui, t, *color) {
-            *color = c;
-        }
-        ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            if let Some(c) = panels::color_field(ui, "tool_color_hex", *color) {
-                *color = c;
+/// Picture and name at the start of the bar.
+fn bar_title(ui: &mut egui::Ui, t: &Theme, icon: Icon, name: String) {
+    let (r, _) = ui.allocate_exact_size(vec2(22.0, 24.0), Sense::hover());
+    icons::paint(ui.painter(), Rect::from_center_size(r.center(), vec2(15.0, 15.0)), icon, t.accent);
+    panels::field_label(ui, semi(name, 13.0), None, t.text);
+    sep(ui, t);
+}
+
+/// One button for each style of wall: a click and it is that one.
+fn style_btns(ui: &mut egui::Ui, t: &Theme, now: crate::walls::WallStyle) -> Option<crate::walls::WallStyle> {
+    let mut out = None;
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing.x = 2.0;
+        for s in crate::walls::WallStyle::ALL {
+            let (r, resp) = ui.allocate_exact_size(vec2(28.0, panels::FIELD_H), Sense::click());
+            let on = s == now;
+            let bg = if on { t.accent } else if resp.hovered() { t.hover } else { Color32::TRANSPARENT };
+            ui.painter().rect_filled(r, 7.0, bg);
+            icons::paint(ui.painter(), Rect::from_center_size(r.center(), vec2(16.0, 16.0)), s.icon(), if on { t.on_accent } else { t.text });
+            if resp.on_hover_text(s.name()).clicked() {
+                out = Some(s);
             }
-        });
-        let mut c = rgb(*color);
-        ui.spacing_mut().slider_width = 248.0;
-        if egui::color_picker::color_picker_color32(ui, &mut c, egui::color_picker::Alpha::Opaque) {
-            *color = [c.r(), c.g(), c.b()];
         }
     });
+    out
+}
+
+/// Color of the piece: a sample that opens the colors and the gradient.
+fn piece_color(ui: &mut egui::Ui, t: &Theme, coat: &crate::paint::Coat) -> Option<crate::paint::Pick> {
+    panels::field_label(ui, egui::RichText::new(tr!("Color", "Cor")).size(12.0), None, t.text_dim);
+    crate::paint::button(ui, t, "piece_color", coat, vec2(34.0, 22.0), true)
 }

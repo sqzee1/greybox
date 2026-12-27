@@ -7,8 +7,10 @@ use crate::editmesh::{El, Elem};
 use crate::fx::Pose;
 use crate::keys::Cmd;
 use crate::layout::{self, Align, Plane};
+use crate::materials::Library;
 use crate::panels;
 use crate::render::{self, push_seg, FrameParams, MeshBuf, Seg, Vtx};
+use crate::solids::{Inst, Insts, Solids};
 use crate::scene::*;
 use crate::snap::{self, Mark, Targets};
 use eframe::egui::{self, pos2, vec2, Align2, Color32, FontId, Pos2, Rect, Sense, Stroke};
@@ -44,24 +46,26 @@ pub enum AxisKind {
 }
 
 pub struct AxisDrag {
-    kind: AxisKind,
+    pub kind: AxisKind,
     idx: usize,
-    dir: Vec3,
+    pub dir: Vec3,
     sign: f32,
     t0: f32,
     value: f32,
-    starts: Vec<Start>,
+    pub starts: Vec<Start>,
     single: bool,
     center: Vec3,
     half: Vec3,
-    pushed: bool,
+    pub pushed: bool,
     /// The part was created by this drag, one step thick, with Shift held.
     fresh: bool,
     /// Scale keys held at the last update: (both sides, keep proportions).
     keys: (bool, bool),
-    targets: Rc<Targets>,
+    pub targets: Rc<Targets>,
     /// Middle of the box around what is moved, when it started.
     home: Vec3,
+    /// Where the button went down; none once the mouse has really left there.
+    press: Option<Pos2>,
 }
 
 /// A part after a scale drag: the selection is stretched by `f` along each
@@ -86,8 +90,9 @@ pub enum Drag {
     Axis(AxisDrag),
     /// Layout drawing: `plane` is the face (wall, ceiling) when it is not the ground.
     /// With a `frame`, everything is drawn in that frame's own space.
-    /// `on`: the part it was started over.
-    Draw { start: Vec3, y: f32, plane: Option<Plane>, frame: Option<Align>, on: Option<Id> },
+    /// `on`: the part it was started over. `rise`: the base is done and the
+    /// mouse, with no button held, pulls the height until the next click.
+    Draw { start: Vec3, y: f32, plane: Option<Plane>, frame: Option<Align>, on: Option<Id>, rise: Option<crate::drawing::Rise> },
     /// Pressed on an element of a mesh; `was`: it was already picked.
     EditPress { start: Pos2, el: Option<(usize, El)>, was: bool },
     /// Pulling the corner where these walls meet: each as it was, and whether
@@ -104,8 +109,11 @@ pub enum Drag {
     /// `tilted`: it follows a turned part, and keeps doing so wherever it goes.
     /// `from`: the part it was in. `solid`: it is a solid door, and which.
     Opening { before: Scene, from: Id, name: String, neg: Part, door: bool, off: Vec2, tilted: bool, solid: Option<Tree> },
-    /// Pulling one side of a cut, from `at` along that axis of it.
-    OpenSize { before: Scene, id: Id, name: String, neg: Part, axis: usize, side: f32, at: Vec3, t0: f32, solid: Option<Tree> },
+    /// Pulling one side of a cut, or how deep it goes.
+    OpenSize(Box<crate::cuts::SizeDrag>),
+    /// Drawing a door or window from this point of that part. `big`: the mouse
+    /// left the point, so it is as large as what was drawn and not the usual size.
+    OpenDraw { on: Id, start: Vec3, n: Vec3, aligned: bool, press: Pos2, big: bool },
 }
 
 impl Drag {
@@ -259,22 +267,167 @@ fn col(c: Color32, a: u8) -> [u8; 4] {
     [c.r(), c.g(), c.b(), a]
 }
 
-/// `xf` moves the part from where it is, while it is being animated.
-fn push_part(part: &Part, color: [u8; 4], xf: Option<Affine3A>, buf: &mut MeshBuf) {
+/// How a part shows its material: which one, tiles per stud, turn and whether
+/// the color of the part goes over it.
+#[derive(Clone, Copy)]
+struct Dress {
+    mat: u32,
+    k: f32,
+    turn: f32,
+    tint: bool,
+}
+
+/// What is about to be drawn: triangles in place and parts made of shared
+/// meshes, for each batch.
+struct Heap<'a> {
+    bufs: [MeshBuf; render::BATCHES],
+    insts: [Insts; render::BATCHES],
+    tris: [usize; render::BATCHES],
+    solids: &'a mut Solids,
+    /// The shape changes all the time: a shared mesh would not last.
+    brief: bool,
+}
+
+impl Heap<'_> {
+    /// Adds a part to a batch. `tone` and `xf` as in `push_part`; `plain`:
+    /// `tone` leaves the colors as they are.
+    fn put(&mut self, batch: usize, p: &Part, tone: &dyn Fn([u8; 3]) -> [u8; 4], plain: bool, xf: Option<Affine3A>, dress: Option<Dress>) {
+        let grad = p.grad.is_some() && !p.negative && dress.is_none_or(|d| d.tint);
+        // Colors that change on the way cannot come from the mesh.
+        let shared = if self.brief || grad && !plain { None } else { self.solids.of(p, grad) };
+        let Some((solid, tris)) = shared else { return push_part(p, tone, xf, dress, &mut self.bufs[batch]) };
+        let mesh = p.shape.mesh();
+        let mut kind = if dress.is_some_and(|d| d.tint) { render::TINTED } else { 0 };
+        let mut uv = dress.map_or([0.0; 2], |d| [d.k, d.turn]);
+        if let Some(s) = &mesh.skin {
+            if !s.nrm.is_empty() {
+                kind |= render::HAS_NORMAL;
+            }
+            if let Some(d) = dress.filter(|_| !s.uv.is_empty()) {
+                // The pattern of the model itself: only the scale of the part counts.
+                let k = p.mat.as_ref().map_or(1.0, |m| 1.0 / m.scale.max(0.01));
+                kind |= render::HAS_UV;
+                uv = [d.turn.cos() * k, d.turn.sin() * k];
+            }
+        }
+        self.insts[batch].push(dress.map(|d| d.mat), solid, Inst::new(p, xf, tone(p.color), grad, kind, uv));
+        self.tris[batch] += tris;
+    }
+}
+
+/// `tone`: what a color of the part turns into here. `xf` moves the part from
+/// where it is, while it is being animated.
+fn push_part(part: &Part, tone: &dyn Fn([u8; 3]) -> [u8; 4], xf: Option<Affine3A>, dress: Option<Dress>, buf: &mut MeshBuf) {
+    let color = tone(part.color);
+    let grad = part.grad.as_deref().filter(|_| !part.negative && dress.is_none_or(|d| d.tint));
     let mesh = part.shape.mesh();
     let base = buf.verts.len() as u32;
     let goff = part.rot.inverse() * part.pos;
-    for v in &mesh.verts {
-        let l = *v * part.size;
+    let kind = if dress.is_some_and(|d| d.tint) { render::TINTED } else { 0 };
+    let laid = dress.map_or([0.0; 2], |d| [d.k, d.turn]);
+    let lane = dress.map(|d| d.mat);
+    if let Some(skin) = &mesh.skin {
+        // An imported model: every corner of a face is a point of its own.
+        let corners: usize = mesh.faces.iter().map(|f| f.len()).sum();
+        let (has_uv, has_nrm) = (skin.uv.len() == corners && dress.is_some(), skin.nrm.len() == corners);
+        let kind = kind | if has_uv { render::HAS_UV } else { 0 } | if has_nrm { render::HAS_NORMAL } else { 0 };
+        let inv = 1.0 / part.size.max(Vec3::splat(1e-6));
+        let turn = dress.map_or(0.0, |d| d.turn);
+        let (sin, cos) = turn.sin_cos();
+        // The pattern of the model itself: only the scale of the part counts.
+        let scale = part.mat.as_ref().map_or(1.0, |m| 1.0 / m.scale.max(0.01));
+        let mut at = 0;
+        let mut ring: Vec<u32> = Vec::new();
+        buf.verts.reserve(corners);
+        let from = buf.lane(lane).len();
+        for f in &mesh.faces {
+            let first = buf.verts.len() as u32;
+            for (i, vi) in f.iter().enumerate() {
+                let color = grad.map_or(color, |g| tone(g.at(mesh.verts[*vi as usize][g.axis()] + 0.5)));
+                let l = mesh.verts[*vi as usize] * part.size;
+                let mut w = part.pos + part.rot * l;
+                if let Some(m) = &xf {
+                    w = m.transform_point3(w);
+                }
+                let mut nrm = [0, 0, 0, kind];
+                if has_nrm {
+                    let n = skin.nrm[at + i];
+                    let n = Vec3::new(n[0] as f32, n[1] as f32, n[2] as f32) * inv;
+                    let n = (part.rot * n).normalize_or_zero() * 127.0;
+                    nrm = [n.x as i8, n.y as i8, n.z as i8, kind];
+                }
+                let uv = if has_uv {
+                    let [u, v] = skin.uv[at + i];
+                    [(u * cos - v * sin) * scale, (u * sin + v * cos) * scale]
+                } else {
+                    laid
+                };
+                buf.verts.push(Vtx { pos: w.to_array(), grid: (l + goff).to_array(), color, nrm, uv });
+            }
+            ring.clear();
+            ring.extend(0..f.len() as u32);
+            let out = buf.lane(lane);
+            if f.len() == 3 {
+                out.extend([first, first + 1, first + 2]);
+            } else {
+                crate::mesh::split_face(&ring, |i| mesh.verts[f[i as usize] as usize] * part.size, |a, b, c| out.extend([first + a, first + b, first + c]));
+            }
+            at += f.len();
+        }
+        if mesh.open() {
+            // Seen from behind as well.
+            let out = buf.lane(lane);
+            let back: Vec<u32> = out[from..].chunks_exact(3).flat_map(|t| [t[0], t[2], t[1]]).collect();
+            out.extend(back);
+        }
+        return;
+    }
+    let vert = |v: Vec3, color: [u8; 4]| {
+        let l = v * part.size;
         let mut w = part.pos + part.rot * l;
         if let Some(m) = &xf {
             w = m.transform_point3(w);
         }
-        buf.verts.push(Vtx { pos: w.to_array(), grid: (l + goff).to_array(), color });
+        Vtx { pos: w.to_array(), grid: (l + goff).to_array(), color, nrm: [0, 0, 0, kind], uv: laid }
+    };
+    if let Some(g) = grad {
+        // The faces are cut where the colors change.
+        let bands = g.bands();
+        let mut tris = Vec::new();
+        for f in &mesh.faces {
+            let at = |i: u32| mesh.verts[i as usize];
+            tris.clear();
+            if f.len() == 4 && crate::mesh::is_convex(f, |i| at(i) * part.size) {
+                tris.push(vec![at(f[0]), at(f[1]), at(f[2]), at(f[3])]);
+            } else {
+                crate::mesh::split_face(f, |i| at(i) * part.size, |a, b, c| tris.push(vec![at(a), at(b), at(c)]));
+            }
+            for ring in &tris {
+                g.cut(&bands, ring, |pts, cols| {
+                    let first = buf.verts.len() as u32;
+                    buf.verts.extend(pts.iter().zip(cols).map(|(p, c)| vert(*p, tone(*c))));
+                    let out = buf.lane(lane);
+                    (2..pts.len() as u32).for_each(|i| out.extend([first, first + i - 1, first + i]));
+                });
+            }
+        }
+        return;
     }
+    buf.verts.extend(mesh.verts.iter().map(|v| vert(*v, color)));
+    let out = buf.lane(lane);
     for f in &mesh.faces {
-        crate::mesh::split_face(f, |i| mesh.verts[i as usize] * part.size, |a, b, c| buf.idx.extend([base + a, base + b, base + c]));
+        crate::mesh::split_face(f, |i| mesh.verts[i as usize] * part.size, |a, b, c| out.extend([base + a, base + b, base + c]));
     }
+}
+
+/// The material of a part as the 3D view needs it, and how solid it is. Asks
+/// for the images of the material the first time it is seen.
+fn dress(lib: &mut Library, p: &Part) -> (Option<Dress>, u8) {
+    let Some(m) = &p.mat else { return (None, 255) };
+    let Some(e) = lib.get(&m.id) else { return (None, 255) };
+    let alpha = (e.mat.alpha.clamp(0.02, 1.0) * 255.0) as u8;
+    let d = Dress { mat: 0, k: 1.0 / (e.mat.tile * m.scale).max(0.01), turn: m.turn.to_radians(), tint: m.tint || !e.own_color() };
+    (lib.need(&m.id).map(|mat| Dress { mat, ..d }), alpha)
 }
 
 /// Every polygon edge of a part, for the wireframe: dark on light parts,
@@ -284,7 +437,7 @@ fn push_wire(part: &Part, out: &mut Vec<Seg>) {
     let bright = !part.negative && 0.299 * r + 0.587 * g + 0.114 * b > 0.42;
     let color = if bright { [0, 0, 0, 165] } else { [255, 255, 255, 135] };
     let wv = part.world_verts();
-    for (a, b) in part.shape.mesh().edges() {
+    for (a, b) in part.shape.mesh().outline().iter().copied() {
         push_seg(out, wv[a as usize], wv[b as usize], color, 1.15);
     }
 }
@@ -329,7 +482,7 @@ fn push_outline(out: &mut Vec<Seg>, part: &Part, color: [u8; 4], w: f32) {
     }
     let m = part.shape.mesh();
     let wv = part.world_verts();
-    for (a, b) in m.edges() {
+    for (a, b) in m.outline().iter().copied() {
         push_seg(out, wv[a as usize], wv[b as usize], color, w);
     }
 }
@@ -343,11 +496,29 @@ impl App {
         }
     }
 
+    /// Has the mouse gone far enough from where it was pressed to be dragging,
+    /// and not just clicking with an unsteady hand? A quick click gets more room.
+    pub fn dragged(&self, from: Pos2, to: Pos2) -> bool {
+        let quick = self.now - self.press_t < 0.16;
+        from.distance(to) > self.cfg.drag_px * if quick { 2.0 } else { 1.0 }
+    }
+
     pub fn pick(&self, ro: Vec3, rd: Vec3, skip_selected: bool) -> Option<Hit> {
+        let _t = crate::clock::span("pick");
         let mut best: Option<(f32, Id, Vec3)> = None;
-        for f in &self.flat {
+        let along = rd.normalize_or_zero();
+        let balls = if self.dirty { &[][..] } else { &self.balls[..] };
+        for (i, f) in self.flat.iter().enumerate() {
             if !f.pickable || (skip_selected && f.selected) {
                 continue;
+            }
+            // Most parts are nowhere near the ray.
+            if let Some((at, reach)) = balls.get(i) {
+                let to = *at - ro;
+                let ahead = to.dot(along);
+                if to.length_squared() - ahead * ahead > *reach || ahead < 0.0 && ahead * ahead > *reach {
+                    continue;
+                }
             }
             let Some(p) = self.scene.part(f.id) else { continue };
             if let Some((t, n)) = p.ray(ro, rd) {
@@ -530,6 +701,7 @@ impl App {
             keys: (false, false),
             targets: self.targets(),
             home,
+            press: (!extrude).then_some(self.mouse),
         }))
     }
 
@@ -626,10 +798,18 @@ impl App {
             keys: (false, false),
             targets: self.targets(),
             home,
+            press: Some(mouse),
         }))
     }
 
     fn update_axis(&mut self, d: &mut AxisDrag, v: &Vp, mouse: Pos2, ro: Vec3, rd: Vec3, mods: egui::Modifiers) {
+        if let Some(p) = d.press {
+            // A handle is grabbed on purpose, so it takes half of what a part does.
+            if p.distance(mouse) < self.cfg.drag_px * 0.5 {
+                return;
+            }
+            d.press = None;
+        }
         let delta = match d.kind {
             AxisKind::Rotate => {
                 let c = v.project(d.center).unwrap_or(v.rect.center());
@@ -658,6 +838,13 @@ impl App {
                         if let Some((at, g)) = d.targets.align_at(i, side, b, tol) {
                             out = (at - d.center[i]) * d.dir[i] - d.half[d.idx];
                             self.guides = vec![g];
+                        } else {
+                            // As long as another part around.
+                            let from = d.center[i] - d.dir[i] * d.half[d.idx];
+                            if let Some((at, g)) = d.targets.same_size(i, from, side, b, tol).filter(|_| !mods.shift) {
+                                out = (at - d.center[i]) * d.dir[i] - d.half[d.idx];
+                                self.alike.push(g);
+                            }
                         }
                     }
                 }
@@ -684,6 +871,10 @@ impl App {
         if !d.pushed {
             self.push_undo();
             d.pushed = true;
+            if d.kind == AxisKind::Move {
+                let ids: Vec<Id> = d.starts.iter().map(|s| s.id).collect();
+                self.begin_follow(&ids);
+            }
         }
         let k = if sym { 2.0 } else { 1.0 };
         // The gizmo of one part follows that part; with several it follows the world.
@@ -716,6 +907,9 @@ impl App {
                 }
                 AxisKind::Scale => (p.pos, p.size) = stretched(s, anchor, axes, factor),
             }
+        }
+        if d.kind == AxisKind::Move {
+            self.follow_moved(d.dir * delta);
         }
         self.dirty_dyn = true;
         self.modified = true;
@@ -891,7 +1085,7 @@ impl App {
                 AxisKind::Scale => Handling::Stretch,
                 AxisKind::Rotate => Handling::Turn,
             },
-            Drag::Draw { .. } | Drag::OpenSize { .. } => Handling::Stretch,
+            Drag::Draw { .. } | Drag::OpenSize(_) | Drag::OpenDraw { big: true, .. } => Handling::Stretch,
             _ if self.laying.is_some() && !self.preview.is_empty() => Handling::Stretch,
             _ => Handling::None,
         }
@@ -959,7 +1153,7 @@ impl App {
                 self.speed_scroll_t = now;
                 self.say(trf!("Camera speed: {speed:.0}", "Velocidade da câmera: {speed:.0}"), false, now);
             }
-        } else if self.modal.as_ref().map_or(false, |m| m.takes_wheel()) || (self.tool == Tool::Brush && inp.mods.shift) {
+        } else if self.modal.as_ref().map_or(false, |m| m.takes_wheel()) || (self.tool == Tool::Brush && inp.mods.shift) || self.steps_wheel(inp) {
             // The wheel changes a number of what is being done.
         } else if over && inp.scroll != 0.0 && now - self.speed_scroll_t > 0.5 {
             if let (Some(p), Some((o, d))) = (inp.pos, ray) {
@@ -1042,7 +1236,7 @@ impl App {
                 if point.is_none() {
                     self.run_pt = None;
                 }
-                if let Some(d) = end.and_then(|i| self.grab_wall_end(i)).or_else(|| point.and_then(|i| self.grab_run(i, mouse))) {
+                if let Some(d) = end.and_then(|i| self.grab_wall_end(i)).or_else(|| point.and_then(|i| self.grab_run(i, mouse, inp.mods.alt))) {
                     self.drag = d;
                 } else if let Some(d) = ball.and_then(|i| self.grab_ball(v, i, ro, rd, inp.mods.shift)) {
                     self.drag = d;
@@ -1103,7 +1297,7 @@ impl App {
                     }
                     self.last_click = Some((mouse, now));
                     Drag::None
-                } else if (mouse - start).length() > 4.0 {
+                } else if self.dragged(start, mouse) {
                     match hit {
                         Some((grab, part)) => {
                             // Shift leaves a copy behind.
@@ -1116,7 +1310,9 @@ impl App {
                                 let (ro, rd) = self.cam.ray(v.ndc(start), v.aspect);
                                 self.carry_door(ro, rd)
                             };
-                            if let Some(d) = slide {
+                            // A piece of a wall takes the stretches around it along.
+                            let piece = if copied || multi { None } else { self.grab_piece(grab, start, rd) };
+                            if let Some(d) = slide.or(piece) {
                                 self.drag = d;
                                 return;
                             }
@@ -1164,6 +1360,8 @@ impl App {
                         if !pushed && (aligned.is_some() || (pivot - center0).length_squared() > 0.0) {
                             self.push_undo();
                             pushed = true;
+                            let ids: Vec<Id> = starts.iter().map(|s| s.id).collect();
+                            self.begin_follow(&ids);
                         }
                         if pushed {
                             for s in &starts {
@@ -1176,6 +1374,9 @@ impl App {
                                 }
                             }
                             let d = pivot - center0;
+                            if aligned.is_none() {
+                                self.follow_moved(d);
+                            }
                             self.measure = Some(format!("{:+.2}  {:+.2}  {:+.2}", d.x, d.y, d.z));
                             self.dirty_dyn = true;
                             self.modified = true;
@@ -1270,6 +1471,7 @@ impl App {
 
     /// Lists again the parts there are, after something came or went.
     pub fn relist(&mut self, now: f64) {
+        let _t = crate::clock::span("relist");
         if !self.scene.exists(self.edit_root) {
             self.edit_root = ROOT;
         }
@@ -1287,18 +1489,27 @@ impl App {
         }
         self.flat = flat;
         self.walk_root = self.edit_root;
-        (self.near, self.near_all) = (None, None);
+        (self.near, self.near_all, self.joins_seen, self.rest_gaps) = (None, None, None, None);
         self.dirty = true;
     }
 
     fn build_batches(&mut self, now: f64) {
+        // Images of materials that arrived since the last frame.
+        if !self.mats.fresh.is_empty() || self.mats.looks_new {
+            if let Ok(mut r) = self.renderer.lock() {
+                r.pending_mats.append(&mut self.mats.fresh);
+                if std::mem::take(&mut self.mats.looks_new) {
+                    r.looks = self.mats.list.iter().enumerate().map(|(i, e)| (i as u32, e.look())).collect();
+                }
+            }
+        }
         // What is dimmed and what can be picked follows the model being edited.
         self.dirty |= self.walk_root != self.edit_root;
         if self.dirty {
             self.relist(now);
         }
         if self.dirty_dyn {
-            (self.near, self.near_all) = (None, None);
+            (self.near, self.near_all, self.joins_seen, self.rest_gaps) = (None, None, None, None);
         }
         // A part being animated is drawn with the selected ones, every frame.
         self.dirty |= std::mem::take(&mut self.fx.started);
@@ -1308,19 +1519,46 @@ impl App {
             return;
         }
         let t = self.theme();
-        let mut bufs: [MeshBuf; render::BATCHES] = Default::default();
+        let _t = crate::clock::span(if do_static { "build all" } else { "build moving" });
+        let mut heap = Heap { bufs: Default::default(), insts: Default::default(), tris: Default::default(), solids: &mut self.solids, brief: false };
         // Polygon edges of the static and of the selected parts.
-        let wire_on = self.cfg.wireframe;
+        let photo = self.photo.is_some();
+        let wire_on = if photo { self.cfg.photo.wireframe } else { self.cfg.wireframe };
         let mut wire: [Vec<Seg>; 2] = Default::default();
-        for f in &self.flat {
+        if do_static {
+            self.movers.clear();
+            self.balls.clear();
+        }
+        let mut still: Option<(Vec3, Vec3)> = None;
+        let some: Vec<usize> = if do_static { (0..self.flat.len()).collect() } else { self.movers.clone() };
+        for i in some {
+            let f = &self.flat[i];
             let xf = self.fx.xf(f.id, now);
             // A part being cut is drawn as it will be, every time it changes.
             let live = self.live.parts.get(&f.id);
             let moves = f.selected || xf.is_some() || live.is_some();
-            if (moves && !do_dyn) || (!moves && !do_static) {
+            if do_static {
+                // What moves can be anywhere the next time it is aimed at.
+                let mut ball = (Vec3::ZERO, f32::INFINITY);
+                if moves {
+                    self.movers.push(i);
+                } else if let Some(p) = self.scene.part(f.id) {
+                    let (lo, hi) = p.aabb();
+                    still = Some(still.map_or((lo, hi), |b| (b.0.min(lo), b.1.max(hi))));
+                    // A little more than half of the diagonal, for rounding far from the middle.
+                    ball = (p.pos, p.size.length_squared() * 0.2501 + 0.01 + p.pos.length_squared() * 1e-7);
+                }
+                self.balls.push(ball);
+            }
+            if !moves && !do_static {
                 continue;
             }
             let Some(p) = live.or_else(|| self.scene.part(f.id)) else { continue };
+            if photo && p.negative {
+                // Cuts still to be made are a tool, not part of the scene.
+                continue;
+            }
+            heap.brief = live.is_some() || moves && self.edit.as_ref().is_some_and(|e| e.items.iter().any(|i| i.part == f.id));
             let base = if moves { render::DYN_OPAQUE } else { render::STATIC_OPAQUE };
             if wire_on {
                 let out = &mut wire[moves as usize];
@@ -1329,59 +1567,71 @@ impl App {
                 move_segs(out, from, xf);
             }
             if p.negative {
-                push_part(p, [255, 84, 84, if f.dim { 50 } else { 105 }], xf, &mut bufs[base + 1]);
-            } else if f.dim {
+                heap.put(base + 1, p, &|_| [255, 84, 84, if f.dim { 50 } else { 105 }], false, xf, None);
+            } else if f.dim && !photo {
                 // Outside the model being edited: faded toward the background color.
                 let bg = t.sky_bottom;
                 let mix = |a: u8, b: u8| ((a as u16 * 2 + b as u16 * 3) / 5) as u8;
-                push_part(p, [mix(p.color[0], bg.r()), mix(p.color[1], bg.g()), mix(p.color[2], bg.b()), 255], xf, &mut bufs[base]);
+                heap.put(base, p, &|c| [mix(c[0], bg.r()), mix(c[1], bg.g()), mix(c[2], bg.b()), 255], false, xf, None);
             } else {
-                push_part(p, rgba(p.color, 255), xf, &mut bufs[base]);
+                let (dress, alpha) = dress(&mut self.mats, p);
+                heap.put(if alpha < 255 { base + 1 } else { base }, p, &|c| rgba(c, alpha), true, xf, dress);
             }
         }
+        heap.brief = false;
         if do_dyn {
             // Inside a hole that is already shown, the part that cuts it is only a hint.
             let faint = !self.live.parts.is_empty();
             for (i, p) in self.preview.iter().enumerate() {
                 let c = if p.negative { [255, 84, 84, if faint { 34 } else { 96 }] } else { col(t.accent, 54) };
-                push_part(p, c, self.fx.preview_xf(i), &mut bufs[render::PREVIEW]);
+                heap.put(render::PREVIEW, p, &|_| c, false, self.fx.preview_xf(i), None);
             }
             for (p, m) in self.fx.ghosts(now) {
-                let (c, i) = if p.negative { ([255, 84, 84, 105], render::DYN_ALPHA) } else { (rgba(p.color, 255), render::DYN_OPAQUE) };
-                push_part(p, c, Some(m), &mut bufs[i]);
+                let (d, a) = dress(&mut self.mats, p);
+                let i = if p.negative || a < 255 { render::DYN_ALPHA } else { render::DYN_OPAQUE };
+                heap.put(i, p, &|c| if p.negative { [255, 84, 84, 105] } else { rgba(c, a) }, true, Some(m), d.filter(|_| !p.negative));
             }
         }
-        let count = |a: &MeshBuf, b: &MeshBuf| (a.idx.len() + b.idx.len()) / 3;
+        let Heap { bufs, mut insts, tris, .. } = heap;
+        insts.iter_mut().for_each(Insts::sort);
+        let count = |i: usize| bufs[i].tris() + tris[i] + bufs[i + 1].tris() + tris[i + 1];
         if do_static {
-            self.tris[0] = count(&bufs[render::STATIC_OPAQUE], &bufs[render::STATIC_ALPHA]);
+            self.tris[0] = count(render::STATIC_OPAQUE);
+            self.still_box = still;
+            self.solids.sweep();
         }
         if do_dyn {
-            self.tris[1] = count(&bufs[render::DYN_OPAQUE], &bufs[render::DYN_ALPHA]);
+            self.tris[1] = count(render::DYN_OPAQUE);
         }
-        let [so, sa, d_o, da, pre] = bufs;
         let [wire_static, wire_dyn] = wire;
         if let Ok(mut r) = self.renderer.lock() {
+            r.pending_solids.append(&mut self.solids.fresh);
+            r.gone_solids.append(&mut self.solids.gone);
+            for (i, (buf, list)) in bufs.into_iter().zip(insts).enumerate() {
+                let fixed = matches!(i, render::STATIC_OPAQUE | render::STATIC_ALPHA);
+                if if fixed { do_static } else { do_dyn } {
+                    r.pending[i] = Some(buf);
+                    r.pending_insts[i] = Some(list);
+                }
+            }
             if do_static {
-                r.pending[render::STATIC_OPAQUE] = Some(so);
-                r.pending[render::STATIC_ALPHA] = Some(sa);
                 r.pending_wire[0] = Some(wire_static);
             }
             if do_dyn {
-                r.pending[render::DYN_OPAQUE] = Some(d_o);
-                r.pending[render::DYN_ALPHA] = Some(da);
-                r.pending[render::PREVIEW] = Some(pre);
                 r.pending_wire[1] = Some(wire_dyn);
             }
         }
         // The shadow map is fitted around everything that can cast a shadow.
-        let ids: Vec<Id> = self.flat.iter().map(|f| f.id).collect();
-        self.light = self.scene.bounds(&ids).map(|(lo, hi)| render::Light::fit(lo.min(Vec3::ZERO), hi.max(Vec3::ZERO)));
+        let ids: Vec<Id> = self.movers.iter().map(|i| self.flat[*i].id).collect();
+        let all = self.still_box.into_iter().chain(self.scene.bounds(&ids)).reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)));
+        self.light = all.map(|(lo, hi)| render::Light::fit(lo.min(Vec3::ZERO), hi.max(Vec3::ZERO)));
         self.preview_drawn = !self.preview.is_empty();
         self.dirty = false;
         self.dirty_dyn = false;
     }
 
     fn build_lines(&self, v: &Vp, now: f64) -> Vec<Seg> {
+        let _t = crate::clock::span("lines");
         let t = self.theme();
         let mut out = Vec::new();
         let accent = col(t.accent, 255);
@@ -1506,6 +1756,7 @@ impl App {
     // ---- frame -------------------------------------------------------------
 
     pub fn viewport(&mut self, ui: &mut egui::Ui) {
+        let _t = crate::clock::span("viewport");
         let rect = ui.available_rect_before_wrap();
         let resp = ui.allocate_rect(rect, Sense::click_and_drag());
         if rect.width() < 16.0 || rect.height() < 16.0 {
@@ -1549,6 +1800,12 @@ impl App {
                 i.time,
             )
         });
+        let photo = self.photo.is_some();
+        if photo {
+            // Nothing to pick here: both buttons look around.
+            inp.s_pressed |= inp.p_pressed;
+            inp.s_down |= inp.p_down;
+        }
         let over = resp.hovered() && !self.wheel.busy() && inp.pos.map_or(false, |p| rect.contains(p) && !self.overlay_rects.iter().any(|r| r.contains(p)));
 
         let aspect = rect.width() / rect.height();
@@ -1562,7 +1819,10 @@ impl App {
             ui.ctx().request_repaint();
         }
         let was = (self.cam.pos, self.cam.yaw, self.cam.pitch, self.cam.center, self.cam.ortho_h);
-        self.camera_input(ui.ctx(), &inp, over, &pre);
+        let posing = self.posing();
+        if !posing {
+            self.camera_input(ui.ctx(), &inp, over, &pre);
+        }
         if was != (self.cam.pos, self.cam.yaw, self.cam.pitch, self.cam.center, self.cam.ortho_h) {
             // Whoever moves the camera takes it from there.
             self.fly = None;
@@ -1574,22 +1834,26 @@ impl App {
         self.measure = None;
         self.preview.clear();
         self.guides.clear();
+        self.alike.clear();
         self.mark = None;
         self.live_only = None;
         self.brush_ring = None;
         self.want_frame = self.fly.is_some();
         self.now = now;
         self.fx.slow = self.cfg.anim_len();
+        if inp.p_pressed {
+            self.press_t = now;
+        }
         inp.s_click = resp.secondary_clicked() && !self.speed_scrolled;
         if inp.s_pressed {
             self.swallow_right = false;
         }
-        if inp.s_click && self.modal.is_none() && self.edit.is_none() && !inp.mods.shift && (self.tool.is_layout() || !matches!(self.drag, Drag::None)) {
+        if inp.s_click && !photo && self.modal.is_none() && self.edit.is_none() && !inp.mods.shift && (self.tool.is_layout() || !matches!(self.drag, Drag::None)) {
             // Right-click is one step back: the point, the wall, the tool.
             self.escape();
             self.swallow_right = true;
         }
-        if let Some(mouse) = inp.pos {
+        if let Some(mouse) = inp.pos.filter(|_| !photo) {
             self.mouse = mouse;
             let (ro, rd) = self.cam.ray(v.ndc(mouse), aspect);
             if self.modal.is_some() {
@@ -1604,7 +1868,7 @@ impl App {
                 self.transform_input(&resp, &inp, over, &v, mouse, ro, rd, now);
             }
         }
-        let menu = !self.swallow_right && !self.speed_scrolled && (!self.tool.is_layout() || self.edit.is_some() || inp.mods.shift);
+        let menu = !photo && !self.swallow_right && !self.speed_scrolled && (!self.tool.is_layout() || self.edit.is_some() || inp.mods.shift);
         if menu || ui.ctx().is_context_menu_open() {
             resp.context_menu(|ui| {
                 ui.set_min_width(220.0);
@@ -1628,6 +1892,11 @@ impl App {
             });
         }
 
+        if !photo {
+            self.measure_gaps(&inp);
+        }
+        let alike = std::mem::take(&mut self.alike);
+        self.gaps.extend(alike);
         self.update_live(now);
         if self.handling() == Handling::None {
             self.fx.let_go();
@@ -1641,8 +1910,11 @@ impl App {
         rested |= over_now;
         // What has come to rest goes back to the batch it belongs to.
         self.dirty |= rested;
-        self.build_batches(now);
-        let lines = self.build_lines(&v, now);
+        // While a picture is taken what it shows stays as it is.
+        if !posing || self.dirty {
+            self.build_batches(now);
+        }
+        let lines = if photo { Vec::new() } else { self.build_lines(&v, now) };
 
         // Air: the weather fading in or out, the dust in it and the effects.
         let (look, fading) = self.air.update(&self.cfg.weather, self.cfg.weather_on, self.shade, now);
@@ -1656,7 +1928,8 @@ impl App {
                 self.look_dist = (self.scene_dist(self.cam.pos, self.cam.forward()).clamp(6.0, 600.0), now);
             }
             let (eye, fwd, r, u) = (self.cam.pos, self.cam.forward(), self.cam.right(), self.cam.up());
-            self.air.dust(&look, self.cfg.particles, eye, fwd, self.look_dist.0, r, u, now, &mut bits)
+            let show = if photo { self.cfg.photo.air } else { self.cfg.particles };
+            self.air.dust(&look, show, eye, fwd, self.look_dist.0, r, u, now, &mut bits)
         };
         if moving || fading {
             ui.ctx().request_repaint();
@@ -1667,7 +1940,9 @@ impl App {
         let error = match self.renderer.lock() {
             Ok(mut r) => {
                 r.pending_lines = Some(lines);
-                r.pending_fx = Some(bits);
+                if !posing {
+                    r.pending_fx = Some(bits);
+                }
                 r.error.clone()
             }
             Err(_) => None,
@@ -1693,23 +1968,34 @@ impl App {
                 depth = [mid - ext, mid + ext, 1.0];
             }
         }
+        let c = &self.cfg;
+        // What is drawn over the scene: the photo mode has its own choices.
+        let (show_grid, tex_grid, wire) =
+            if photo { (c.photo.ground_grid, c.photo.part_grid, c.photo.wireframe) } else { (c.show_grid, c.tex_grid, c.wireframe) };
         let params = FrameParams {
             view_proj: v.m,
             eye: self.cam.eye(),
             fwd: self.cam.forward(),
             ortho: self.cam.is_ortho(),
-            show_grid: self.cfg.show_grid,
+            show_grid,
             // The grid texture would hide the polygon edges.
-            tex_grid: self.cfg.tex_grid && !self.cfg.wireframe,
-            wire: self.cfg.wireframe,
+            tex_grid: tex_grid && !wire,
+            wire,
             light: self.light.filter(|_| self.cfg.shadows && !self.cam.is_ortho()),
             shade: self.shade,
             look,
             fog_range: self.air.fog_range(&look),
+            env: {
+                // The sky of the weather or, without it, a clear studio.
+                let studio = [Vec3::new(0.80, 0.84, 0.90), Vec3::new(0.64, 0.66, 0.68), Vec3::new(0.33, 0.32, 0.31)];
+                let sky = [look.sky[0], look.sky[1], look.sky[2]];
+                std::array::from_fn(|i| studio[i].lerp(sky[i], look.sky_a * 0.8))
+            },
             edge_glow: {
                 let k = ui.ctx().animate_bool_with_time(egui::Id::new("mesh_edit_glow"), self.edit.is_some(), 0.25);
                 [0.95, 0.635, 0.36, 0.34 * k]
             },
+            fine: None,
             px_per_stud: {
                 let h = rect.height() * ui.ctx().pixels_per_point();
                 if self.cam.is_ortho() { h / self.cam.ortho_h } else { h * 0.5 / (self.cam.fov * 0.5).tan() }
@@ -1731,6 +2017,9 @@ impl App {
             depth,
             grid_extent: if self.cam.is_ortho() { self.cam.ortho_h * aspect.max(1.0) * 1.6 } else { 900.0 },
         };
+        if photo && !moving {
+            self.photo_shot(&params, rect, ui.ctx().pixels_per_point());
+        }
         let renderer = self.renderer.clone();
         ui.painter().add(egui::PaintCallback {
             rect,
@@ -1742,8 +2031,10 @@ impl App {
             })),
         });
 
-        self.overlay(ui, &v, &inp, over);
-        self.viewport_ui(ui, rect, error);
+        if !photo {
+            self.overlay(ui, &v, &inp, over);
+            self.viewport_ui(ui, rect, error);
+        }
     }
 
     // ---- 2D overlay --------------------------------------------------------
@@ -1800,6 +2091,8 @@ impl App {
         }
 
         self.ball_overlay(ui, &p, v, mouse, over);
+        self.paint_gaps(&p, v, t);
+        self.paint_ruler(&p, v, t);
         // From the pivot to the mouse, as far as the turn or the scale goes.
         if let Some(c) = self.modal_anchor().and_then(|c| v.project(c)) {
             p.extend(egui::Shape::dashed_line(&[c, mouse], Stroke::new(1.5_f32, t.text.gamma_multiply(0.7)), 5.0, 4.0));
@@ -1828,8 +2121,8 @@ impl App {
             return;
         }
         if let Drag::RunPoint(d) = &self.drag {
-            let at = d.made.at.world(Vec3::new(d.to.x, d.run.h * 0.5, d.to.y));
-            if let Some(s) = v.project(at) {
+            let at = d.mv.made.at.world(Vec3::new(d.to.x, d.mv.run.h * 0.5, d.to.y));
+            if let Some(s) = v.project(at).filter(|_| !d.piece) {
                 ball(p, s, 8.0, HOT);
             }
             return;
@@ -1844,15 +2137,17 @@ impl App {
             }
             return;
         }
+        if let Drag::OpenSize(d) = &self.drag {
+            draw_grip(p, v, &d.shown, HOT, 1.35);
+            return;
+        }
         if !matches!(self.drag, Drag::None) || !matches!(self.tool, Tool::Select | Tool::Door | Tool::Hole) {
             return;
         }
-        let (holes, hot_hole) = self.opening_balls(v, mouse);
-        for (i, at) in holes.iter().enumerate() {
-            if let Some(s) = v.project(*at) {
-                let k = grow(ui, ("hole", i), over && hot_hole == Some(i));
-                ball(p, s, 6.0 * (1.0 + 0.35 * k), crate::theme::mix(Color32::WHITE, HOT, k));
-            }
+        let (holes, hot_hole) = self.opening_grips(v, mouse);
+        for (i, g) in holes.iter().enumerate() {
+            let k = grow(ui, ("hole", i), over && hot_hole == Some(i));
+            draw_grip(p, v, g, crate::theme::mix(AXIS_COLORS[g.axis], HOT, k), 1.0 + 0.35 * k);
         }
         if self.tool != Tool::Select || !holes.is_empty() {
             return;
@@ -1957,7 +2252,7 @@ impl App {
                 Color32::from_rgb(235, 110, 110),
             );
         }
-        if self.tool.is_layout() && !matches!(self.tool, Tool::Door | Tool::Hole | Tool::Stamp | Tool::Brush) && matches!(self.cam.view, View::Front | View::Side) {
+        if self.tool.is_layout() && !matches!(self.tool, Tool::Door | Tool::Hole | Tool::Stamp | Tool::Brush | Tool::Ruler) && matches!(self.cam.view, View::Front | View::Side) {
             let p = ui.painter_at(rect);
             let galley = p.layout_no_wrap(tr!("Draw in the 3D view or the Plan view", "Desenhe na vista 3D ou na Planta").to_string(), FontId::proportional(12.5), t.text);
             let r = Rect::from_center_size(pos2(rect.center().x, self.shell.stack_top - 28.0), galley.size() + vec2(24.0, 12.0));
@@ -2024,6 +2319,17 @@ fn ball(p: &egui::Painter, at: Pos2, r: f32, c: Color32) {
     p.circle_filled(at, r + 1.4, Color32::from_black_alpha((c.a() as f32 * 0.6) as u8));
     p.circle_filled(at, r, c);
     p.circle_filled(at - vec2(r, r) * 0.3, r * 0.28, Color32::from_white_alpha((c.a() as f32 * 0.45) as u8));
+}
+
+/// A handle of a door, window or hole: a ball, with an arrow if it is the depth.
+fn draw_grip(p: &egui::Painter, v: &Vp, g: &crate::cuts::Grip, c: Color32, k: f32) {
+    let Some((s, tips)) = g.on_screen(v) else { return };
+    for b in tips {
+        // A dark line below keeps it readable over any color.
+        p.line_segment([s, b], Stroke::new(5.0_f32, Color32::from_black_alpha(110)));
+        arrow(p, s, s + (b - s) * (0.9 + 0.1 * k), c);
+    }
+    ball(p, s, 6.0 * k, c);
 }
 
 fn diamond(p: &egui::Painter, at: Pos2, r: f32, c: Color32) {

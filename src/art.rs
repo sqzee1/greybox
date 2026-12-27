@@ -3,12 +3,15 @@
 //!
 //! The low-poly drawings come from Pentagon Builder by Deimox.
 
+use crate::materials::{Library, Look};
+use crate::matgen::Maps;
+use crate::paint::Gradient;
 use crate::presets::Preset;
 use crate::scene::Part;
 use crate::theme::mix;
 use crate::weather::{Fall, Weather};
 use eframe::egui::{self, pos2, vec2, Color32, Mesh, Pos2, Rect};
-use glam::Vec3;
+use glam::{Vec2, Vec3};
 use std::f32::consts::{PI, TAU};
 
 /// Stable pseudo-random value from 0 to 1 for a point and a seed.
@@ -214,11 +217,16 @@ pub fn cover(p: &egui::Painter, r: Rect, album: &str) {
     p.add(egui::Shape::mesh(m));
 }
 
-/// A preset seen from a corner, kept as flat triangles in a 1x1 square.
-pub struct Thumb(Vec<([Pos2; 3], [u8; 3])>);
+/// A preset seen from a corner: flat triangles in a 1x1 square and, when it
+/// has materials or gradients, what is needed to draw it with them.
+pub struct Thumb {
+    pub key: u64,
+    flat: Vec<([Pos2; 3], [u8; 3])>,
+    pub shot: std::cell::RefCell<Option<Shot>>,
+}
 
 /// Identifies what a preset looks like, to know when its thumbnail is out of date.
-pub fn thumb_key(p: &Preset) -> u64 {
+pub fn thumb_key(p: &Preset, lib: &Library) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut s = std::collections::hash_map::DefaultHasher::new();
     p.tree.each_part(&mut |q| {
@@ -226,12 +234,31 @@ pub fn thumb_key(p: &Preset) -> u64 {
             v.to_bits().hash(&mut s);
         }
         q.color.hash(&mut s);
+        if let Some(m) = &q.mat {
+            (&m.id, m.scale.to_bits(), m.turn.to_bits(), m.tint, lib.get(&m.id).map(|e| e.rev)).hash(&mut s);
+        }
+        if let Some(g) = &q.grad {
+            g.axis.hash(&mut s);
+            g.stops.iter().for_each(|k| (k.0.to_bits(), k.1).hash(&mut s));
+        }
     });
     s.finish()
 }
 
+/// Where the thumbnails are seen from.
+fn corner() -> [Vec3; 3] {
+    let to_eye = Vec3::new(0.62, 0.62, 0.62).normalize();
+    let right = Vec3::Y.cross(to_eye).normalize();
+    [right, to_eye.cross(right), to_eye]
+}
+
+/// How light a face is there.
+fn lamp(n: Vec3) -> f32 {
+    0.55 + 0.5 * n.dot(Vec3::new(0.35, 0.85, 0.55).normalize()).max(0.0)
+}
+
 impl Thumb {
-    pub fn new(preset: &Preset) -> Thumb {
+    pub fn new(preset: &Preset, key: u64, lib: &Library) -> Thumb {
         let mut parts: Vec<Part> = Vec::new();
         preset.tree.each_part(&mut |p| {
             if !p.negative {
@@ -241,10 +268,7 @@ impl Thumb {
         // The big pieces tell what it is; the small ones would not be seen.
         parts.sort_by(|a, b| (b.size.x * b.size.y * b.size.z).total_cmp(&(a.size.x * a.size.y * a.size.z)));
         parts.truncate(90);
-        let to_eye = Vec3::new(0.62, 0.62, 0.62).normalize();
-        let right = Vec3::Y.cross(to_eye).normalize();
-        let up = to_eye.cross(right);
-        let light = Vec3::new(0.35, 0.85, 0.55).normalize();
+        let [right, up, to_eye] = corner();
         let mut faces: Vec<(f32, Vec<Pos2>, [u8; 3])> = Vec::new();
         for p in &parts {
             let wv = p.world_verts();
@@ -257,10 +281,9 @@ impl Thumb {
                 if n.dot(to_eye) <= 1e-3 {
                     continue;
                 }
-                let k = 0.55 + 0.5 * n.dot(light).max(0.0);
                 let mid = f.iter().map(|i| wv[*i as usize]).sum::<Vec3>() / f.len() as f32;
                 let pts = f.iter().map(|i| wv[*i as usize]).map(|v| pos2(v.dot(right), -v.dot(up))).collect();
-                faces.push((mid.dot(to_eye), pts, p.color.map(|c| (c as f32 * k).min(255.0) as u8)));
+                faces.push((mid.dot(to_eye), pts, p.color.map(|c| (c as f32 * lamp(n)).min(255.0) as u8)));
             }
         }
         faces.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -268,18 +291,25 @@ impl Thumb {
         faces.iter().flat_map(|f| &f.1).for_each(|p| all.extend_with(*p));
         let k = 1.0 / all.width().max(all.height()).max(1e-3);
         let fit = |p: Pos2| ((p - all.center()) * k + vec2(0.5, 0.5)).to_pos2();
-        let mut out = Vec::new();
+        let mut flat = Vec::new();
         for (_, pts, color) in &faces {
             for i in 1..pts.len() - 1 {
-                out.push(([fit(pts[0]), fit(pts[i]), fit(pts[i + 1])], *color));
+                flat.push(([fit(pts[0]), fit(pts[i]), fit(pts[i + 1])], *color));
             }
         }
-        Thumb(out)
+        let rich = !faces.is_empty() && parts.iter().any(|p| p.mat.is_some() || p.grad.is_some());
+        let shot = rich.then(|| Shot::new(&parts, lib, k, |v| fit(pos2(v.dot(right), -v.dot(up)))));
+        Thumb { key, flat, shot: shot.into() }
     }
 
-    pub fn paint(&self, p: &egui::Painter, r: Rect, alpha: f32) {
+    /// `picture`: how it looks with its materials, once that is drawn.
+    pub fn paint(&self, p: &egui::Painter, r: Rect, alpha: f32, picture: Option<egui::TextureId>) {
+        if let Some(id) = picture {
+            p.image(id, r, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE.gamma_multiply(alpha));
+            return;
+        }
         let mut m = Mesh::default();
-        for (t, color) in &self.0 {
+        for (t, color) in &self.flat {
             let i = m.vertices.len() as u32;
             let color = Color32::from_rgb(color[0], color[1], color[2]).gamma_multiply(alpha);
             for v in t {
@@ -288,5 +318,161 @@ impl Thumb {
             m.add_triangle(i, i + 1, i + 2);
         }
         p.add(egui::Shape::mesh(m));
+    }
+}
+
+/// A triangle of a preset with materials.
+struct Tri {
+    /// On the picture, from 0 to 1, and how close it is.
+    p: [Vec3; 3],
+    uv: [Vec2; 3],
+    /// Where each corner is along the gradient.
+    t: [f32; 3],
+    lit: f32,
+    look: usize,
+}
+
+/// How the triangles of a part are painted.
+struct Coating {
+    color: [f32; 3],
+    grad: Option<Gradient>,
+    /// Which of the materials, and whether the color goes over it.
+    mat: Option<(usize, bool)>,
+    /// How much of a tile fits in the width of the picture.
+    tiles: f32,
+}
+
+/// All that is needed to draw a preset with its materials in another thread.
+pub struct Shot {
+    tris: Vec<Tri>,
+    looks: Vec<Coating>,
+    /// The materials, by their number in the library.
+    pub mats: Vec<u32>,
+}
+
+impl Shot {
+    fn new(parts: &[Part], lib: &Library, k: f32, fit: impl Fn(Vec3) -> Pos2) -> Shot {
+        let to_eye = corner()[2];
+        let mut s = Shot { tris: Vec::new(), looks: Vec::new(), mats: Vec::new() };
+        for p in parts {
+            let slot = p.mat.as_ref().and_then(|m| Some((m, lib.slot(&m.id)?)));
+            let mat = slot.map(|(m, slot)| {
+                let i = s.mats.iter().position(|q| *q == slot).unwrap_or_else(|| {
+                    s.mats.push(slot);
+                    s.mats.len() - 1
+                });
+                (i, m.tint || lib.entry(slot).is_some_and(|e| !e.own_color()))
+            });
+            let bare = mat.is_some_and(|m| !m.1);
+            let tile = slot.map_or(1.0, |(m, slot)| lib.entry(slot).map_or(8.0, |e| e.mat.tile) * m.scale).max(0.01);
+            let look = s.looks.len();
+            s.looks.push(Coating { color: p.color.map(|c| c as f32 / 255.0), grad: p.grad.as_deref().filter(|_| !bare).cloned(), mat, tiles: 1.0 / (k * tile).max(1e-6) });
+            // The same coordinates the exported files have.
+            let m = crate::export::ExMesh::new(&Part { grad: None, ..p.clone() }, 1.0, lib, &mut Default::default());
+            let ax = p.grad.as_ref().map_or(0, |g| g.axis());
+            let mut at = 0;
+            for f in &m.faces {
+                let w: Vec<Vec3> = f.iter().map(|i| p.pos + p.rot * m.verts[*i as usize]).collect();
+                for i in 1..f.len().saturating_sub(1) {
+                    let q = [0, i, i + 1];
+                    let n = (w[q[1]] - w[0]).cross(w[q[2]] - w[0]).normalize_or_zero();
+                    if n.dot(to_eye) <= 1e-3 {
+                        continue;
+                    }
+                    s.tris.push(Tri {
+                        p: q.map(|i| {
+                            let v = fit(w[i]);
+                            Vec3::new(v.x, v.y, w[i].dot(to_eye))
+                        }),
+                        uv: q.map(|i| m.uvs[at + i]),
+                        t: q.map(|i| m.verts[f[i] as usize][ax] / p.size[ax].max(1e-6) + 0.5),
+                        lit: lamp(n),
+                        look,
+                    });
+                }
+                at += f.len();
+            }
+        }
+        s
+    }
+
+    /// Draws it, `side` pixels wide and high, with the images of its materials.
+    pub fn draw(&self, side: u32, maps: &[std::sync::Arc<Maps>], looks: &[Look]) -> Vec<[u8; 4]> {
+        const AA: usize = 2;
+        let n = side as usize * AA;
+        // A pattern too fine to be seen is drawn larger, and the images are
+        // brought down to about the size they show at.
+        let sized: Vec<(f32, Maps)> = self
+            .looks
+            .iter()
+            .map(|l| {
+                let Some((i, _)) = l.mat else { return (1.0, Maps::default()) };
+                let px = n as f32 / l.tiles.max(1e-6);
+                let grow = (n as f32 * 0.55 / px).max(1.0);
+                (1.0 / grow, maps[i].shrunk(((px * grow) as u32).clamp(8, 256)))
+            })
+            .collect();
+        let mut depth = vec![f32::MIN; n * n];
+        let mut out = vec![[0f32; 4]; n * n];
+        for t in &self.tris {
+            let q = t.p.map(|p| p.truncate() * n as f32);
+            let area = (q[1] - q[0]).perp_dot(q[2] - q[0]);
+            if area.abs() < 1e-4 {
+                continue;
+            }
+            let lo = q[0].min(q[1]).min(q[2]).floor().max(Vec2::ZERO);
+            let hi = q[0].max(q[1]).max(q[2]).ceil().min(Vec2::splat(n as f32));
+            let l = &self.looks[t.look];
+            let (grow, m) = &sized[t.look];
+            for y in lo.y as usize..hi.y as usize {
+                for x in lo.x as usize..hi.x as usize {
+                    let p = Vec2::new(x as f32 + 0.5, y as f32 + 0.5);
+                    let w = [(q[1] - p).perp_dot(q[2] - p) / area, (q[2] - p).perp_dot(q[0] - p) / area, (q[0] - p).perp_dot(q[1] - p) / area];
+                    // A hair over the edge, so there are no lines between triangles.
+                    if w.iter().any(|w| *w < -1e-3) {
+                        continue;
+                    }
+                    let z = t.p[0].z * w[0] + t.p[1].z * w[1] + t.p[2].z * w[2];
+                    let i = y * n + x;
+                    if z <= depth[i] {
+                        continue;
+                    }
+                    depth[i] = z;
+                    let over = l.grad.as_ref().map_or(l.color, |g| g.at(t.t[0] * w[0] + t.t[1] * w[1] + t.t[2] * w[2]).map(|c| c as f32 / 255.0));
+                    let (mut c, mut lit, mut alpha) = (over, t.lit, 1.0);
+                    if let (Some((k, tint)), false) = (l.mat, m.color.is_empty()) {
+                        let uv = (t.uv[0] * w[0] + t.uv[1] * w[1] + t.uv[2] * w[2]) * *grow;
+                        let (u, v) = ((uv.x.rem_euclid(1.0) * m.w as f32) as u32 % m.w, (uv.y.rem_euclid(1.0) * m.h as f32) as u32 % m.h);
+                        let j = (v * m.w + u) as usize;
+                        let (b, d, look) = (m.color[j], m.detail[j], &looks[k]);
+                        let f = [b[0], b[1], b[2]].map(|v| v as f32 / 255.0);
+                        c = if tint { over.map(|o| o * crate::materials::shade(f, m.avg)) } else { std::array::from_fn(|i| f[i] * look.color[i]) };
+                        // The relief, with the light from above on the left.
+                        let bump = ((d[0] as f32 - 127.5) * -0.5 + (d[1] as f32 - 127.5) * 0.8) / 127.5 * look.relief;
+                        lit *= (1.0 + bump * 0.9).clamp(0.55, 1.35) * (0.45 + 0.55 * b[3] as f32 / 255.0);
+                        if let Some(g) = &m.glow {
+                            let g = g[j].map(|v| v as f32 / 255.0 * look.glow);
+                            c = std::array::from_fn(|i| c[i] + if tint { over[i] * g[0].max(g[1]).max(g[2]) } else { g[i] });
+                        }
+                        alpha = look.alpha.max(0.45);
+                    }
+                    out[i] = [c[0] * lit, c[1] * lit, c[2] * lit, alpha];
+                }
+            }
+        }
+        let side = side as usize;
+        (0..side * side)
+            .map(|i| {
+                let (x, y) = (i % side * AA, i / side * AA);
+                let mut s = [0f32; 4];
+                for k in 0..AA * AA {
+                    let c = out[(y + k / AA) * n + x + k % AA];
+                    (0..3).for_each(|j| s[j] += c[j].min(1.0) * c[3]);
+                    s[3] += c[3];
+                }
+                let a = s[3].max(1e-6);
+                [s[0] / a * 255.0, s[1] / a * 255.0, s[2] / a * 255.0, s[3] / (AA * AA) as f32 * 255.0].map(|v| (v + 0.5) as u8)
+            })
+            .collect()
     }
 }

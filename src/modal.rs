@@ -315,6 +315,10 @@ impl App {
         let foot = Vec3::new(mid.x, lo.y, mid.z);
         let rest = lo.y.abs() < 0.05 || self.pick(foot + Vec3::Y * 0.1, Vec3::NEG_Y, true).map_or(false, |h| (h.point.y - lo.y).abs() < 0.05);
         let targets = self.targets();
+        self.follow = None;
+        if op == Op::Move {
+            self.begin_follow(&ids);
+        }
         Ok(Modal { rest, ..self.blank(op, Body::Parts(starts), lo, hi, mid, own, targets) })
     }
 
@@ -419,11 +423,11 @@ impl App {
         let ids = self.selected_parts();
         let Some((lo, hi)) = self.scene.bounds(&ids) else { return };
         let c = (lo + hi) * 0.5;
-        for id in &ids {
-            if let Some(p) = self.scene.part_mut(*id) {
-                match a {
-                    Again::Move(d, _) => p.pos += d,
-                    Again::Turn(q, _) => {
+        match a {
+            Again::Move(d, _) => self.shift_parts(&ids, d),
+            Again::Turn(q, _) => {
+                for id in &ids {
+                    if let Some(p) = self.scene.part_mut(*id) {
                         p.pos = c + q * (p.pos - c);
                         p.rot = (q * p.rot).normalize();
                     }
@@ -522,14 +526,28 @@ impl App {
         if op != m.op {
             let _ = self.modal_put(&mut m, &Pose::REST);
             m.op = op;
+            if let (Op::Move, None, Body::Parts(starts)) = (op, &self.follow, &m.body) {
+                let ids: Vec<Id> = starts.iter().map(|s| s.id).collect();
+                self.begin_follow(&ids);
+            }
         }
         (m.from, m.lock, m.to, m.shown) = (mouse, Lock::None, Pose::REST, Pose::REST);
         m.typed.clear();
         self.modal = Some(m);
     }
 
+    /// The parts a gesture is moving or stretching, and what is around them.
+    pub fn modal_moving(&self) -> Option<(Vec<Id>, Rc<Targets>)> {
+        let m = self.modal.as_ref()?;
+        match &m.body {
+            Body::Parts(s) if matches!(m.op, Op::Move | Op::Scale) && m.to != Pose::REST => Some((s.iter().map(|s| s.id).collect(), m.targets.clone())),
+            _ => None,
+        }
+    }
+
     pub fn modal_cancel(&mut self) {
         let Some(m) = self.modal.take() else { return };
+        self.follow = None;
         let now_at: Vec<(Id, crate::fx::Pose)> = match &m.body {
             Body::Parts(s) => s.iter().take(400).filter_map(|s| self.scene.part(s.id).map(|p| (s.id, crate::fx::Pose::of(p)))).collect(),
             _ => Vec::new(),
@@ -878,6 +896,9 @@ impl App {
                         Op::Scale => (p.pos, p.size) = stretched(s, pivot, axes, pose.scale),
                         _ => {}
                     }
+                }
+                if m.op == Op::Move {
+                    self.follow_moved(pose.shift);
                 }
             }
             Body::Mesh(pieces) => {

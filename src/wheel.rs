@@ -587,7 +587,7 @@ impl App {
                 Face::Preset(i) => {
                     let side = r * 1.32;
                     if let Some(th) = self.thumb(*i) {
-                        th.paint(p, Rect::from_center_size(at, vec2(side, side)), alpha * fade);
+                        th.paint(p, Rect::from_center_size(at, vec2(side, side)), alpha * fade, self.mats.shot(th.key));
                     }
                 }
             }
@@ -643,9 +643,9 @@ impl App {
     /// The thumbnail of a preset, made the first time it is asked for.
     pub fn thumb(&self, i: usize) -> Option<std::rc::Rc<art::Thumb>> {
         let preset = self.presets.get(i)?;
-        let key = art::thumb_key(preset);
+        let key = art::thumb_key(preset, &self.mats);
         let mut all = self.thumbs.borrow_mut();
-        Some(all.entry(key).or_insert_with(|| std::rc::Rc::new(art::Thumb::new(preset))).clone())
+        Some(all.entry(key).or_insert_with(|| std::rc::Rc::new(art::Thumb::new(preset, key, &self.mats))).clone())
     }
 
     /// Title with the key of the wheel, for the button that opens it.

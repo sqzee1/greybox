@@ -2,7 +2,9 @@
 //! undo snapshot only costs a copy of pointers.
 
 use crate::doors::Open;
-use crate::mesh::{self, PolyMesh};
+use crate::materials::Surface;
+use crate::mesh::{self, PolyMesh, Skin};
+use crate::paint::Gradient;
 use crate::recipe::Recipe;
 use glam::{Mat3, Quat, Vec3};
 use serde::{Deserialize, Serialize};
@@ -18,7 +20,7 @@ pub const MIN_SIZE: f32 = 0.05;
 pub enum Shape {
     Block,
     Wedge,
-    Mesh(Rc<PolyMesh>),
+    Mesh(#[serde(with = "mesh::shared")] Rc<PolyMesh>),
 }
 
 /// What a file may hold: the shapes above plus the cylinders, cones and
@@ -27,7 +29,7 @@ pub enum Shape {
 enum SavedShape {
     Block,
     Wedge,
-    Mesh(Rc<PolyMesh>),
+    Mesh(#[serde(with = "mesh::shared")] Rc<PolyMesh>),
     Prism(u8),
     Cone(u8),
     Sphere,
@@ -61,6 +63,7 @@ impl Shape {
         match self {
             Shape::Block => tr!("Block", "Bloco"),
             Shape::Wedge => tr!("Ramp", "Rampa"),
+            Shape::Mesh(m) if m.skin.is_some() => tr!("Imported model", "Modelo importado"),
             Shape::Mesh(_) => tr!("Edited mesh", "Malha editada"),
         }
     }
@@ -94,6 +97,13 @@ pub struct Part {
     /// Which piece of its recipe this is (see `recipe`); 0: none.
     #[serde(default, skip_serializing_if = "zero")]
     pub tag: u32,
+    /// What it is made of; nothing: plain, with the grid of the blockout.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mat: Option<Rc<Surface>>,
+    /// Several colors along one of its sides, instead of `color`, which is
+    /// then the one all of them together look like.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grad: Option<Rc<Gradient>>,
 }
 
 fn zero(v: &u32) -> bool {
@@ -102,11 +112,19 @@ fn zero(v: &u32) -> bool {
 
 impl Part {
     pub fn block(pos: Vec3, size: Vec3, color: [u8; 3]) -> Part {
-        Part { pos, rot: Quat::IDENTITY, size, color, shape: Shape::Block, negative: false, merged: None, wall: None, open: None, tag: 0 }
+        Part { pos, rot: Quat::IDENTITY, size, color, shape: Shape::Block, negative: false, merged: None, wall: None, open: None, tag: 0, mat: None, grad: None }
+    }
+
+    /// Takes the color and the material of another.
+    pub fn paint_like(&mut self, p: &Part) {
+        self.color = p.color;
+        self.mat = p.mat.clone();
+        self.grad = p.grad.clone();
     }
 
     pub fn world_verts(&self) -> Vec<Vec3> {
-        self.shape.mesh().verts.iter().map(|v| self.pos + self.rot * (*v * self.size)).collect()
+        let m = Mat3::from_quat(self.rot) * Mat3::from_diagonal(self.size);
+        self.shape.mesh().verts.iter().map(|v| self.pos + m * *v).collect()
     }
 
     pub fn axes(&self) -> [Vec3; 3] {
@@ -180,6 +198,11 @@ impl Part {
         let lo = inv * (o - self.pos);
         let ld = inv * d;
         let m = self.shape.mesh();
+        // In the space of the mesh the distances along the ray stay the same.
+        let size = self.size.max(Vec3::splat(1e-6));
+        if let Some(hit) = m.quick_hit(lo / size, ld / size) {
+            return hit;
+        }
         let at = |i: u32| m.verts[i as usize] * self.size;
         let mut best: Option<(f32, usize)> = None;
         for (fi, f) in m.faces.iter().enumerate() {
@@ -207,6 +230,7 @@ impl Part {
             Shape::Mesh(m) => Shape::Mesh(Rc::new(PolyMesh {
                 verts: m.verts.iter().map(|v| Vec3::new(-v.x, v.y, v.z)).collect(),
                 faces: m.faces.iter().map(|f| f.iter().rev().copied().collect()).collect(),
+                skin: m.skin.as_ref().map(|s| Rc::new(s.mirrored(&m.faces))),
             })),
             // Blocks and ramps are the same from both sides.
             s => s.clone(),
@@ -241,7 +265,15 @@ impl Part {
         let s = (hi - lo).max(Vec3::splat(1e-3));
         self.pos = self.rot * c;
         self.size = s;
-        self.shape = Shape::Mesh(Rc::new(PolyMesh { verts: local.iter().map(|v| (*v - c) / s).collect(), faces: m.f.clone() }));
+        // Points that only moved keep the texture where it was; the smooth
+        // shading has to be worked out from the new shape.
+        let skin = match &self.shape {
+            Shape::Mesh(old) if old.faces == m.f => old.skin.as_ref().filter(|s| !s.uv.is_empty()).map(|s| Rc::new(Skin { uv: s.uv.clone(), ..Default::default() })),
+            _ => None,
+        };
+        self.shape = Shape::Mesh(Rc::new(PolyMesh { verts: local.iter().map(|v| (*v - c) / s).collect(), faces: m.f.clone(), skin }));
+        // Shaped by hand, it is no longer a wall that knows where it ends.
+        self.wall = None;
     }
 
     /// If the edited mesh is a perfect block or wedge again, switch back to the
@@ -627,12 +659,21 @@ impl Scene {
 
     /// Removes from the list the nodes that have an ancestor also in the list.
     pub fn top_level(&self, ids: &[Id]) -> Vec<Id> {
+        // Asked many times in a frame, sometimes with everything selected.
+        let mut all = vec![false; if ids.len() > 1 { self.nodes.len() } else { 0 }];
+        ids.iter().for_each(|id| all.get_mut(*id as usize).into_iter().for_each(|a| *a = true));
         ids.iter()
             .copied()
             .filter(|id| self.exists(*id) && *id != ROOT)
             .filter(|id| {
-                let p = self.node(*id).parent;
-                !ids.iter().any(|o| *o != *id && self.is_ancestor(*o, p) && *o != ROOT)
+                let mut up = self.node(*id).parent;
+                while up != ROOT {
+                    if all.get(up as usize) == Some(&true) {
+                        return false;
+                    }
+                    up = self.node(up).parent;
+                }
+                true
             })
             .collect()
     }

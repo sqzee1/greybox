@@ -32,15 +32,6 @@ impl Top {
             Top::Pointed => tr!("Pointed", "Ogiva"),
         }
     }
-
-    /// The top that fits: without room above its straight part, a lower one.
-    pub fn fitting(self, w: f32, h: f32) -> Top {
-        match self {
-            Top::Pointed if h >= w * 0.8 + 1.0 => Top::Pointed,
-            Top::Pointed | Top::Arch if h >= w * 0.5 + 1.0 => Top::Arch,
-            _ => Top::Flat,
-        }
-    }
 }
 
 /// What a hole needs besides its box.
@@ -52,34 +43,38 @@ pub struct Open {
     pub deep: Option<f32>,
 }
 
-/// How much of the height is above the straight sides.
-fn rise(w: f32, top: Top) -> f32 {
-    match top {
+/// How much of the height is above the straight sides. A top that is too tall
+/// for the opening is flattened, so there is always one to see.
+fn rise(w: f32, h: f32, top: Top) -> f32 {
+    let full = match top {
         Top::Flat => 0.0,
         Top::Arch => w * 0.5,
         // Two arcs 0.8 × the width in radius that meet at the top.
         Top::Pointed => (0.64f32 - 0.09).sqrt() * w,
-    }
+    };
+    full.min(h - (h * 0.25).min(1.0))
 }
 
 /// The outline of an opening, counterclockwise from its bottom left corner:
 /// `w` wide around x = 0 and from y = 0 to `h`.
 pub fn outline(w: f32, h: f32, top: Top) -> Vec<Vec2> {
-    trace(w, h, top.fitting(w, h))
+    trace(w, h, top, rise(w, h, top))
 }
 
-/// The same, with this top even where it leaves little room below it.
-fn trace(w: f32, h: f32, top: Top) -> Vec<Vec2> {
+/// The same, with a top `up` tall.
+fn trace(w: f32, h: f32, top: Top, up: f32) -> Vec<Vec2> {
     let mut out = vec![Vec2::new(-w * 0.5, 0.0), Vec2::new(w * 0.5, 0.0)];
-    let spring = (h - rise(w, top)).max(0.02);
+    let spring = (h - up).max(0.02);
+    let k = (h - spring) / rise(w, f32::MAX, top).max(1e-3);
     let steps = |r: f32, ang: f32, lo: f32, hi: f32| (r * ang / 0.7).round().clamp(lo, hi) as usize;
     match top {
         Top::Flat => out.extend([Vec2::new(w * 0.5, h), Vec2::new(-w * 0.5, h)]),
         Top::Arch => {
-            let (r, n) = (w * 0.5, steps(w * 0.5, PI, 6.0, 16.0));
+            // An even number, so there is a corner at the very top.
+            let (r, n) = (w * 0.5, steps(w * 0.5, PI * 0.5, 3.0, 8.0) * 2);
             out.extend((0..=n).map(|i| {
                 let a = PI * i as f32 / n as f32;
-                Vec2::new(r * a.cos(), spring + r * a.sin())
+                Vec2::new(r * a.cos(), spring + r * a.sin() * k)
             }));
         }
         Top::Pointed => {
@@ -89,7 +84,7 @@ fn trace(w: f32, h: f32, top: Top) -> Vec<Vec2> {
             let side: Vec<Vec2> = (0..=n)
                 .map(|i| {
                     let a = last * i as f32 / n as f32;
-                    Vec2::new(w * 0.5 - r + r * a.cos(), spring + r * a.sin())
+                    Vec2::new(w * 0.5 - r + r * a.cos(), spring + r * a.sin() * k)
                 })
                 .collect();
             out.extend(&side);
@@ -102,9 +97,12 @@ fn trace(w: f32, h: f32, top: Top) -> Vec<Vec2> {
 /// The outline as boxes one over the other, for the formats that only have
 /// blocks.
 pub fn bands(p: &Part) -> Vec<Part> {
-    // A hole takes the top that fits its size; the leaf in a frame has the frame's.
-    let top = p.open.map_or(Top::Flat, |o| if p.negative { o.top.fitting(p.size.x, p.size.y) } else { o.top });
-    stripes(p.size.x, p.size.y, top)
+    // The outline is the first half of the corners of a slab.
+    let side: Vec<Vec2> = match (&p.shape, p.open) {
+        (Shape::Mesh(m), Some(_)) => m.verts[..m.verts.len() / 2].iter().map(|v| Vec2::new(v.x * p.size.x, (v.y + 0.5) * p.size.y)).collect(),
+        _ => outline(p.size.x, p.size.y, Top::Flat),
+    };
+    stripes(&side)
         .into_iter()
         .map(|(c, s)| Part {
             pos: p.pos + p.rot * Vec3::new(c.x, c.y - p.size.y * 0.5, 0.0),
@@ -116,26 +114,32 @@ pub fn bands(p: &Part) -> Vec<Part> {
         .collect()
 }
 
-fn stripes(w: f32, h: f32, top: Top) -> Vec<(Vec2, Vec2)> {
-    let up = rise(w, top);
-    let spring = (h - up).max(0.02);
+/// An outline as boxes: (middle, size). The straight part is a single one.
+fn stripes(side: &[Vec2]) -> Vec<(Vec2, Vec2)> {
+    let w = side[1].x - side[0].x;
+    let h = side.iter().fold(0.0, |h: f32, p| h.max(p.y));
+    let spring = side.iter().filter(|p| p.x > w * 0.4999).fold(0.0, |s: f32, p| s.max(p.y));
     let mut out = vec![(Vec2::new(0.0, spring * 0.5), Vec2::new(w, spring))];
-    let n = if up > 0.0 { (up / 0.4).round().clamp(4.0, 10.0) as usize } else { 0 };
+    let up = h - spring;
+    let n = if up > 1e-3 { (up / 0.4).round().clamp(4.0, 10.0) as usize } else { 0 };
     for i in 0..n {
-        let (a, b) = (up * i as f32 / n as f32, up * (i + 1) as f32 / n as f32);
+        let (a, b) = (spring + up * i as f32 / n as f32, spring + up * (i + 1) as f32 / n as f32);
         let y = (a + b) * 0.5;
-        let half = match top {
-            Top::Pointed => w * 0.5 - w * 0.8 + ((w * 0.8).powi(2) - y * y).max(0.0).sqrt(),
-            _ => ((w * 0.5).powi(2) - y * y).max(0.0).sqrt(),
-        };
-        out.push((Vec2::new(0.0, spring + y), Vec2::new(half.max(0.05) * 2.0, b - a)));
+        // As wide as the outline is there.
+        let half = (0..side.len())
+            .filter_map(|i| {
+                let (p, q) = (side[i], side[(i + 1) % side.len()]);
+                ((p.y - y) * (q.y - y) <= 0.0 && (p.y - q.y).abs() > 1e-6).then(|| (p.x + (q.x - p.x) * (y - p.y) / (q.y - p.y)).abs())
+            })
+            .fold(0.05, f32::max);
+        out.push((Vec2::new(0.0, y), Vec2::new(half * 2.0, b - a)));
     }
     out
 }
 
 /// A slab with the outline of an opening, in a box one unit wide.
-fn slab(w: f32, h: f32, top: Top) -> PolyMesh {
-    let o = trace(w, h, top);
+fn slab(w: f32, h: f32, top: Top, up: f32) -> PolyMesh {
+    let o = trace(w, h, top, up);
     let n = o.len() as u32;
     let mut verts = Vec::with_capacity(o.len() * 2);
     for z in [-0.5, 0.5] {
@@ -146,15 +150,15 @@ fn slab(w: f32, h: f32, top: Top) -> PolyMesh {
         let j = (i + 1) % n;
         vec![i, j, n + j, n + i]
     }));
-    PolyMesh { verts, faces }
+    PolyMesh { verts, faces, skin: None }
 }
 
 /// Gives a hole (or the leaf of a door) the outline that goes with its size.
 pub fn shape(p: &mut Part) {
     let Some(o) = p.open else { return };
-    p.shape = match o.top.fitting(p.size.x, p.size.y) {
+    p.shape = match o.top {
         Top::Flat => Shape::Block,
-        t => Shape::Mesh(Rc::new(slab(p.size.x, p.size.y, t))),
+        t => Shape::Mesh(Rc::new(slab(p.size.x, p.size.y, t, rise(p.size.x, p.size.y, t)))),
     };
 }
 
@@ -168,6 +172,9 @@ pub struct Door {
     /// On the floor: a leaf instead of panes, and no sill.
     pub door: bool,
     pub top: Top,
+    /// The thickness the user gave it; none: what goes with its wall.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thick: Option<f32>,
 }
 
 pub const FRAME: u8 = 0;
@@ -186,19 +193,20 @@ impl Door {
     }
 
     pub fn scaled(&self, k: Vec3) -> Door {
-        Door { w: self.w * k.x, h: self.h * k.y, d: self.d * k.z, ..*self }
+        let d = self.d * k.z;
+        Door { w: self.w * k.x, h: self.h * k.y, d, thick: if (k.z - 1.0).abs() > 1e-3 { Some(d) } else { self.thick }, ..*self }
     }
 
     pub fn build(&self) -> Vec<Piece> {
         let (w, h, d) = (self.w.max(0.3), self.h.max(0.3), self.d.max(0.05));
-        let top = self.top.fitting(w, h);
+        let top = self.top;
         let f = 0.4f32.min(w * 0.15).min(h * 0.15);
-        let spring = h - rise(w, top);
+        let spring = h - rise(w, h, top);
         let mut out = Vec::new();
         let mut add = |name: &str, role: u8, c: Vec2, size: Vec3, turn: f32| {
             let mut p = Part::block(Vec3::new(c.x, c.y - h * 0.5, 0.0), size, COLORS[role as usize]);
             p.rot = Quat::from_rotation_z(turn);
-            out.push(Piece { name: name.into(), part: p, role, seg: None });
+            out.push(Piece { name: name.into(), part: p, role, seg: None, pt: None });
         };
         let frame = tr!("Frame", "Caixilho");
         for s in [-1.0, 1.0] {
@@ -222,11 +230,13 @@ impl Door {
         // The straight part of the room inside the frame.
         let (iw, low) = (w - 2.0 * f, if top == Top::Flat { h - f } else { spring });
         // Top of the room inside the frame at `x`.
-        let up = |x: f32| match top {
-            Top::Flat => h - f,
-            Top::Arch => spring + ((w * 0.5 - f).powi(2) - x * x).max(0.0).sqrt(),
-            Top::Pointed => spring + ((w * 0.8 - f).powi(2) - (x.abs() + w * 0.3).powi(2)).max(0.0).sqrt(),
+        let inner = |x: f32| match top {
+            Top::Flat => 0.0,
+            Top::Arch => ((w * 0.5 - f).powi(2) - x * x).max(0.0).sqrt(),
+            Top::Pointed => ((w * 0.8 - f).powi(2) - (x.abs() + w * 0.3).powi(2)).max(0.0).sqrt(),
         };
+        let squash = (h - spring - f).max(0.05) / inner(0.0).max(1e-3);
+        let up = |x: f32| if top == Top::Flat { h - f } else { spring + inner(x) * squash };
         let bar = |x: f32| Vec3::new(0.25, up(x) - bottom + f * 0.5, d - 0.1);
         if self.door {
             if iw > 5.2 {
@@ -261,10 +271,10 @@ impl Door {
         let mut p = Part::block(Vec3::new(0.0, bottom + ph * 0.5 - h * 0.5, 0.0), Vec3::new(iw + f * 0.6, ph, d - 0.2), COLORS[role as usize]);
         if top != Top::Flat {
             // The same top as the frame, whatever would fit this smaller piece.
-            p.shape = Shape::Mesh(Rc::new(slab(p.size.x, ph, top)));
+            p.shape = Shape::Mesh(Rc::new(slab(p.size.x, ph, top, ph - (spring - bottom))));
             p.open = Some(Open { top, deep: None });
         }
-        out.push(Piece { name: shut.into(), part: p, role, seg: None });
+        out.push(Piece { name: shut.into(), part: p, role, seg: None, pt: None });
         out
     }
 }
@@ -272,10 +282,11 @@ impl Door {
 /// How far the frame shows on each side of the wall.
 const PROUD: f32 = 0.2;
 /// In walls up to this thick the piece shows on both sides.
-const THIN: f32 = 4.0;
+pub const THIN: f32 = 4.0;
 
 /// The solid door or window that goes where this hole is, and its place.
-pub fn from_hole(neg: &Part, wall: &Part) -> (Door, layout::Align) {
+/// `thick`: how thick, when it was changed by hand.
+pub fn from_hole(neg: &Part, wall: &Part, thick: Option<f32>) -> (Door, layout::Align) {
     let [_, v, n] = neg.axes();
     let door = layout::opening_sill(neg, wall).map_or(false, |s| s < -0.05);
     let (mid, r) = (wall.pos.dot(n), layout::reach(wall, n));
@@ -287,9 +298,12 @@ pub fn from_hole(neg: &Part, wall: &Part) -> (Door, layout::Align) {
         h -= under;
         pos += v * (under * 0.5);
     }
-    let (d, z) = if r * 2.0 <= THIN { (r * 2.0 + PROUD * 2.0, mid) } else { (1.2, mid + r + PROUD - 0.6) };
+    let thin = r * 2.0 <= THIN;
+    let d = thick.unwrap_or(if thin { r * 2.0 + PROUD * 2.0 } else { 1.2 });
+    // In a thick wall it is the face one sees that comes out.
+    let z = if thin { mid } else { mid + r + PROUD - 1.2 + d * 0.5 };
     pos += n * (z - pos.dot(n));
-    (Door { w: neg.size.x, h, d, door, top: neg.open.map_or(Top::Flat, |o| o.top) }, layout::Align { rot: neg.rot, pos })
+    (Door { w: neg.size.x, h, d, door, top: neg.open.map_or(Top::Flat, |o| o.top), thick }, layout::Align { rot: neg.rot, pos })
 }
 
 /// The hole a solid door or window makes in a wall.
@@ -314,13 +328,17 @@ pub fn to_hole(d: &Door, at: &layout::Align, wall: &Part, deep: Option<f32>) -> 
 
 /// The solid piece, ready to go into the scene. `like`: it keeps the colors of this one.
 pub fn piece(neg: &Part, wall: &Part, like: Option<&Tree>) -> Tree {
-    let (d, at) = from_hole(neg, wall);
+    let thick = like.and_then(|t| match t.recipe.as_deref() {
+        Some(Recipe::Door(d)) => d.thick,
+        _ => None,
+    });
+    let (d, at) = from_hole(neg, wall, thick);
     let mut t = Recipe::Door(d).tree(d.name(), &at);
     if let Some(old) = like {
         t.each_part_mut(&mut |p| {
             old.each_part(&mut |q| {
                 if q.tag >> 24 == p.tag >> 24 && q.tag != 0 {
-                    p.color = q.color;
+                    p.paint_like(q);
                 }
             })
         });
@@ -395,12 +413,17 @@ mod tests {
             let gone = 360.0 - left;
             assert!(gone < 24.0 && gone > 18.0 && (area == 0.0 || (gone - area).abs() < 0.8), "{top:?} {gone}");
             // As boxes, about the same.
-            let boxes: f32 = stripes(4.0, 6.0, top).iter().map(|b| b.1.x * b.1.y).sum();
+            let boxes: f32 = stripes(&outline(4.0, 6.0, top)).iter().map(|b| b.1.x * b.1.y).sum();
             assert!((boxes - gone).abs() < 0.8, "{top:?} {boxes} {gone}");
         }
-        // Too low for an arch: straight.
-        assert_eq!(Top::Pointed.fitting(6.0, 4.5), Top::Arch);
-        assert_eq!(Top::Arch.fitting(6.0, 3.0), Top::Flat);
+        // Too low for a round arch: a flatter one, with some of the sides left.
+        for (w, h) in [(6.0, 3.0), (12.0, 4.0), (6.0, 4.0)] {
+            for top in [Top::Arch, Top::Pointed] {
+                let o = outline(w, h, top);
+                let tall = o.iter().fold(0.0, |t: f32, p| t.max(p.y));
+                assert!((tall - h).abs() < 1e-3 && o[2].y >= h * 0.2 && o[2].y < h - 0.5, "{top:?} {w} {h} {o:?}");
+            }
+        }
     }
 
     #[test]
@@ -409,7 +432,7 @@ mod tests {
         for (y, door) in [(1.0, true), (7.0, false)] {
             let (hole, is_door) = layout::door_or_window(&w, Vec3::new(3.0, y, 0.5), Vec3::Z, (5.0, 8.0), (6.0, 4.0), Open { top: Top::Arch, deep: Some(0.5) }, 1.0, false, layout::NEAR_FOOT).unwrap();
             assert_eq!(is_door, door);
-            let (d, at) = from_hole(&hole, &w);
+            let (d, at) = from_hole(&hole, &w, None);
             assert_eq!((d.door, d.top), (door, Top::Arch));
             let back = to_hole(&d, &at, &w, Some(0.5));
             assert!((back.pos - hole.pos).length() < 1e-3 && (back.size - hole.size).length() < 1e-3, "{} {}", back.pos, hole.pos);
@@ -421,7 +444,7 @@ mod tests {
         for top in Top::ALL {
             for door in [true, false] {
                 for (w, h) in [(5.0, 8.0), (9.0, 12.0), (2.0, 3.0), (6.0, 4.0)] {
-                    let d = Door { w, h, d: 1.4, door, top };
+                    let d = Door { w, h, d: 1.4, door, top, thick: None };
                     let (mut lo, mut hi) = (Vec3::MAX, Vec3::MIN);
                     for p in d.build() {
                         assert!(p.part.size.min_element() > 0.0, "{d:?} {} {}", p.name, p.part.size);
@@ -434,7 +457,7 @@ mod tests {
             }
         }
         // Wider: two leaves, so more pieces.
-        let n = |w: f32| Door { w, h: 8.0, d: 1.4, door: true, top: Top::Flat }.build().len();
+        let n = |w: f32| Door { w, h: 8.0, d: 1.4, door: true, top: Top::Flat, thick: None }.build().len();
         assert!(n(9.0) > n(5.0));
     }
 }

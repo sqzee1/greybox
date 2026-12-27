@@ -1,17 +1,21 @@
-//! Roblox binary model (.rbxm): Part, WedgePart, Model, Folder and Texture.
+//! Roblox binary model (.rbxm): the map as a blockout, made only of Part and
+//! WedgePart, in Models and Folders, with a grid Texture on their faces.
 //!
-//! Edited meshes have no Part equivalent: they become a block the size of
-//! their bounding box. A union whose cuts are blocks lined up with the parts
-//! they cut comes out already cut: each block is split into the smaller
-//! blocks left around the holes, so a stairwell or a doorway is open in
-//! Studio. The top of an arch becomes a few steps. Any other union becomes a Model with the source parts (negative
-//! ones translucent, ready for Union/Negate in Studio).
+//! Nothing here tries to look like the real thing: that goes as GLB or FBX and
+//! takes the place of the boxes in Studio. An edited mesh or an imported model
+//! is a single box as big as it is, a gradient is a single color, and the
+//! materials are left out unless they are asked for.
 //!
-//! With a texture asset id, every face of every solid part gets a Texture
-//! with the prototype grid, tiled in studs like in the app.
+//! What matters to walk around the map stays: a union comes out cut, each
+//! block split into the smaller ones left around the holes, so a stairwell or
+//! a doorway is open. A round hole that is not a door is as big as its box, and
+//! one that is not lined up with what it cuts is left out.
 
-use crate::scene::{boxes_overlap, union_sources, Kind, Part, Shape, Tree};
+use crate::import::around;
+use crate::scene::{boxes_overlap, union_sources, Kind, Part, Shape, Tree, DEFAULT_COLOR};
+use super::RbxMat;
 use glam::{Mat3, Quat, Vec3};
+use std::collections::HashMap;
 
 const PART: usize = 0;
 const WEDGE: usize = 1;
@@ -19,8 +23,15 @@ const MODEL: usize = 2;
 const FOLDER: usize = 3;
 const TEXTURE: usize = 4;
 const CLASS_NAMES: [&str; 5] = ["Part", "WedgePart", "Model", "Folder", "Texture"];
-/// Studs covered by one tile of the grid image (8 x 8 cells of one stud).
-pub const GRID_TILE: f32 = 8.0;
+/// The grid of the Baseplate of Roblox Studio: 8 x 8 cells of one stud, white
+/// on nothing. Anyone can see it, so nothing has to be uploaded.
+const GRID: &str = "rbxassetid://6372755229";
+/// It goes on in black and faint, which is how the grid looks in the app.
+const GRID_CLEAR: f32 = 0.8;
+/// Studs covered by one tile of the grid.
+const GRID_TILE: f32 = 8.0;
+/// `Enum.Material.SmoothPlastic`, the one of the plain parts.
+pub const PLAIN: u32 = 272;
 /// NormalId of the faces across each local axis: (+, -).
 const FACES: [(u32, u32); 3] = [(0, 3), (1, 4), (2, 5)];
 
@@ -33,19 +44,20 @@ struct Inst {
     size: Vec3,
     color: [u8; 3],
     transparency: f32,
+    /// `Enum.Material`; the plain parts are smooth plastic.
+    material: u32,
+    variant: String,
     /// Texture only: the NormalId of its face.
     face: u32,
 }
 
 #[derive(Default)]
 pub struct Stats {
-    pub instances: usize,
+    pub parts: usize,
+    /// Boxes in the place of something with another shape.
     pub approx: usize,
-    /// Unions exported as their source parts (not cut).
-    pub unions: usize,
-    /// Unions exported already cut into blocks.
-    pub cut: usize,
-    pub textures: usize,
+    /// Holes that are not lined up with what they cut.
+    pub closed: usize,
 }
 
 /// What is left of the box `lo..hi` after taking `bmin..bmax` out of it: up
@@ -77,38 +89,71 @@ fn arched(p: &Part) -> bool {
     p.merged.is_none() && p.open.is_some() && matches!(p.shape, Shape::Mesh(_))
 }
 
-/// The source parts of a union, split into solid and negative ones. `false`
-/// when one of them is itself a union (a negative one) or a negative part
-/// that is not a block.
-fn leaves(t: &Tree, pos: &mut Vec<(String, Part)>, neg: &mut Vec<Part>) -> bool {
-    match &t.kind {
-        Kind::Part(p) => {
-            if arched(p) && p.negative {
-                // An arch, as blocks one over the other.
-                neg.extend(crate::doors::bands(p));
-                return true;
-            }
-            if p.merged.is_some() || (p.negative && !matches!(p.shape, Shape::Block)) {
-                return false;
-            }
-            if p.negative {
-                neg.push(p.clone());
-            } else {
-                pos.push((t.name.clone(), p.clone()));
-            }
-            true
+/// Is there anything solid to show in it?
+fn solid(t: &Tree) -> bool {
+    t.visible
+        && match &t.kind {
+            Kind::Part(p) => !p.negative,
+            _ => t.children.iter().any(solid),
         }
-        _ => t.children.iter().all(|c| leaves(c, pos, neg)),
+}
+
+/// A part that cuts, and whether it is a block and not only the box of one.
+type Cut = (Part, bool);
+
+/// The source parts of a union, split into the solid ones and the ones that
+/// cut. All of them end up as blocks or wedges, except for rounded doors.
+fn leaves(t: &Tree, pos: &mut Vec<(String, Part)>, neg: &mut Vec<Cut>, approx: &mut usize) {
+    let Kind::Part(p) = &t.kind else {
+        return t.children.iter().for_each(|c| leaves(c, pos, neg, approx));
+    };
+    let boxed = || Part { shape: Shape::Block, merged: None, open: None, ..p.clone() };
+    if p.negative {
+        if arched(p) {
+            // An arch, as blocks one over the other.
+            neg.extend(crate::doors::bands(p).into_iter().map(|b| (b, true)));
+        } else {
+            neg.push((boxed(), p.merged.is_none() && matches!(p.shape, Shape::Block)));
+        }
+    } else if p.merged.is_some() {
+        union_sources(p).iter().for_each(|c| leaves(c, pos, neg, approx));
+    } else if let Some(b) = wall(p) {
+        pos.extend(b.into_iter().map(|q| (t.name.clone(), q)));
+    } else if matches!(p.shape, Shape::Mesh(_)) && !arched(p) {
+        *approx += 1;
+        pos.push((t.name.clone(), boxed()));
+    } else {
+        pos.push((t.name.clone(), p.clone()));
     }
 }
 
-struct Ctx {
+/// A wall that meets another one at an angle, as blocks and wedges.
+fn wall(p: &Part) -> Option<Vec<Part>> {
+    p.wall.and_then(|_| crate::walls::bricks(p))
+}
+
+/// The box to cut out of a block, seen from the block. `None` when it does not
+/// lie along its sides.
+fn along(block: &Part, n: &Part) -> Option<(Vec3, Vec3)> {
+    let inv = block.rot.inverse();
+    let m = Mat3::from_quat((inv * n.rot).normalize());
+    let cols = [m.x_axis.abs(), m.y_axis.abs(), m.z_axis.abs()];
+    if cols.iter().any(|c| c.max_element() < 0.9995) {
+        return None;
+    }
+    let half = (cols[0] * n.size.x + cols[1] * n.size.y + cols[2] * n.size.z) * 0.5;
+    let c = inv * (n.pos - block.pos);
+    Some((c - half, c + half))
+}
+
+struct Ctx<'a> {
+    mats: &'a HashMap<String, RbxMat>,
     insts: Vec<Inst>,
     scale: f32,
     stats: Stats,
 }
 
-impl Ctx {
+impl Ctx<'_> {
     fn push(&mut self, class: usize, name: &str, parent: i32) -> i32 {
         self.insts.push(Inst {
             class,
@@ -117,108 +162,97 @@ impl Ctx {
             pos: Vec3::ZERO,
             rot: Quat::IDENTITY,
             size: Vec3::ONE,
-            color: [163, 162, 165],
+            color: DEFAULT_COLOR,
             transparency: 0.0,
+            material: PLAIN,
+            variant: String::new(),
             face: 0,
         });
         self.insts.len() as i32 - 1
     }
 
-    /// Exports a union already cut, when every cut is a block lined up with
-    /// the blocks it runs into. Returns `false` (and exports nothing) if not.
-    fn cut_union(&mut self, name: &str, p: &Part, parent: i32) -> bool {
+    /// Several parts in a Model, or the only one there is by itself.
+    fn several(&mut self, name: &str, list: Vec<(String, Part)>, parent: i32) {
+        match &list[..] {
+            [] => {}
+            [(_, one)] => self.part(name, one, parent),
+            _ => {
+                let id = self.push(MODEL, name, parent);
+                list.iter().for_each(|(n, p)| self.part(n, p, id));
+            }
+        }
+    }
+
+    /// A union as the blocks that are left of it.
+    fn union(&mut self, name: &str, p: &Part, parent: i32) {
         let (mut pos, mut neg) = (Vec::new(), Vec::new());
         for t in union_sources(p) {
-            if !leaves(&t, &mut pos, &mut neg) {
-                return false;
-            }
+            leaves(&t, &mut pos, &mut neg, &mut self.stats.approx);
         }
-        let mut plan: Vec<Option<Vec<(Vec3, Vec3)>>> = Vec::new();
-        for (_, sp) in &pos {
-            let hits: Vec<&Part> = neg.iter().filter(|n| boxes_overlap(sp, n)).collect();
-            if hits.is_empty() {
-                plan.push(None);
+        // Holes that ran into something, and the ones that got to cut it.
+        let (mut hit, mut open) = (vec![false; neg.len()], vec![false; neg.len()]);
+        let mut out = Vec::new();
+        for (n, mut sp) in pos {
+            // It may have been painted after it was made.
+            sp.paint_like(p);
+            let hits: Vec<usize> = (0..neg.len()).filter(|i| boxes_overlap(&sp, &neg[*i].0)).collect();
+            hits.iter().for_each(|i| hit[*i] = true);
+            if !matches!(sp.shape, Shape::Block) {
+                out.push((n, sp));
                 continue;
             }
-            if !matches!(sp.shape, Shape::Block) {
-                return false;
-            }
-            let inv = sp.rot.inverse();
-            let mut boxes = vec![(-sp.size * 0.5, sp.size * 0.5)];
-            for n in hits {
-                // The cut, seen from the block: it has to lie along its axes.
-                let m = Mat3::from_quat((inv * n.rot).normalize());
-                let cols = [m.x_axis.abs(), m.y_axis.abs(), m.z_axis.abs()];
-                if cols.iter().any(|c| c.max_element() < 0.9995) {
-                    return false;
-                }
-                let half = (cols[0] * n.size.x + cols[1] * n.size.y + cols[2] * n.size.z) * 0.5;
-                let c = inv * (n.pos - sp.pos);
+            let whole = (-sp.size * 0.5, sp.size * 0.5);
+            let (mut boxes, mut exact) = (vec![whole], true);
+            for i in hits {
+                let Some((lo, hi)) = along(&sp, &neg[i].0) else { continue };
+                open[i] = true;
+                exact &= neg[i].1;
                 let mut next = Vec::new();
-                for (lo, hi) in boxes {
-                    subtract_box(lo, hi, c - half, c + half, &mut next);
-                }
+                boxes.iter().for_each(|b| subtract_box(b.0, b.1, lo, hi, &mut next));
                 boxes = next;
             }
-            plan.push(Some(boxes));
-        }
-        self.stats.cut += 1;
-        let id = self.push(MODEL, name, parent);
-        for ((n, sp), boxes) in pos.iter().zip(plan) {
-            match boxes {
-                None => self.part(n, sp, id),
-                Some(boxes) => {
-                    for (lo, hi) in boxes {
-                        let piece = Part { pos: sp.pos + sp.rot * ((lo + hi) * 0.5), size: hi - lo, ..sp.clone() };
-                        self.part(n, &piece, id);
-                    }
-                }
+            if boxes.is_empty() && !exact {
+                // The box of the hole is bigger than the hole.
+                boxes = vec![whole];
             }
+            out.extend(boxes.into_iter().map(|(lo, hi)| (n.clone(), Part { pos: sp.pos + sp.rot * ((lo + hi) * 0.5), size: hi - lo, ..sp.clone() })));
         }
-        true
+        self.stats.closed += hit.iter().zip(&open).filter(|(hit, open)| **hit && !**open).count();
+        self.several(name, out, parent);
+    }
+
+    /// The color a part is seen with.
+    fn color(&self, p: &Part) -> [u8; 3] {
+        let own = p.mat.as_ref().filter(|s| !s.tint).and_then(|s| self.mats.get(&s.id)?.own);
+        own.unwrap_or(p.color)
     }
 
     fn part(&mut self, name: &str, p: &Part, parent: i32) {
-        if p.merged.is_some() && !p.negative && self.cut_union(name, p, parent) {
+        // What cuts is already out of what it cuts.
+        if p.negative {
             return;
         }
-        if let Some(m) = &p.merged {
-            // Union: exports the source parts, repositioned, inside a Model.
-            self.stats.unions += 1;
-            let id = self.push(MODEL, name, parent);
-            let s = p.size / m.size0;
-            for src in &m.sources {
-                let mut t = src.clone();
-                t.each_part_mut(&mut |sp| crate::scene::place_source(sp, p, s));
-                self.tree(&t, id);
-            }
-            if p.negative {
-                // A whole negative union: marks every part as negative.
-                let from = id as usize + 1;
-                for i in &mut self.insts[from..] {
-                    if i.class <= WEDGE {
-                        i.transparency = 0.6;
-                    }
-                }
-            }
-            return;
+        if p.merged.is_some() {
+            return self.union(name, p, parent);
         }
-        if arched(p) && !p.negative {
-            // The leaf or the glass of a rounded door, also as blocks.
-            let id = self.push(MODEL, name, parent);
-            for b in crate::doors::bands(p) {
-                self.part(name, &b, id);
-            }
-            return;
+        if let Some(list) = if arched(p) { Some(crate::doors::bands(p)) } else { wall(p) } {
+            return self.several(name, list.into_iter().map(|b| (name.to_string(), b)).collect(), parent);
         }
-        let class = match p.shape {
-            Shape::Wedge => WEDGE,
-            Shape::Block => PART,
-            Shape::Mesh(_) => {
-                self.stats.approx += 1;
-                PART
-            }
-        };
+        let color = self.color(p);
+        if matches!(p.shape, Shape::Mesh(_)) {
+            return self.stand_in(name, &Part { color, ..Part::block(p.pos, p.size, color) }, p.rot, parent);
+        }
+        let id = self.put(if matches!(p.shape, Shape::Wedge) { WEDGE } else { PART }, name, p, parent);
+        let inst = &mut self.insts[id];
+        inst.color = color;
+        if let Some(m) = p.mat.as_ref().and_then(|s| self.mats.get(&s.id)) {
+            inst.material = m.token;
+            inst.variant = m.variant.clone();
+            inst.transparency = 1.0 - m.alpha;
+        }
+    }
+
+    fn put(&mut self, class: usize, name: &str, p: &Part, parent: i32) -> usize {
         let id = self.push(class, name, parent) as usize;
         let scale = self.scale;
         let inst = &mut self.insts[id];
@@ -226,19 +260,39 @@ impl Ctx {
         inst.rot = p.rot.normalize();
         inst.size = (p.size * scale).max(Vec3::splat(0.001));
         inst.color = p.color;
-        if p.negative {
-            inst.transparency = 0.6;
-            inst.color = [255, 90, 90];
-            inst.name = trf!("{name} (negative)", "{name} (negativa)");
+        id
+    }
+
+    /// A plain box in the place of something more complex.
+    fn stand_in(&mut self, name: &str, p: &Part, rot: Quat, parent: i32) {
+        self.stats.approx += 1;
+        self.put(PART, name, &Part { rot, ..p.clone() }, parent);
+    }
+
+    /// Is it a model from another program, in several meshes? A single box
+    /// stands for all of it.
+    fn import(&mut self, t: &Tree, parent: i32) -> bool {
+        let mut parts = Vec::new();
+        for c in t.children.iter().filter(|c| c.visible) {
+            match &c.kind {
+                Kind::Part(p) if matches!(&p.shape, Shape::Mesh(m) if m.skin.is_some()) && !p.negative => parts.push(p),
+                _ => return false,
+            }
         }
+        let Some(s) = around(&parts) else { return false };
+        let color = self.color(parts[0]);
+        let color = if parts.iter().all(|p| self.color(p) == color) { color } else { DEFAULT_COLOR };
+        self.stand_in(&t.name, &Part::block(s.pos, s.size, color), s.rot, parent);
+        true
     }
 
     fn tree(&mut self, t: &Tree, parent: i32) {
-        if !t.visible {
+        if !solid(t) {
             return;
         }
         match &t.kind {
             Kind::Part(p) => self.part(&t.name, p, parent),
+            Kind::Model if self.import(t, parent) => {}
             Kind::Model | Kind::Folder => {
                 let class = if matches!(t.kind, Kind::Model) { MODEL } else { FOLDER };
                 let id = self.push(class, &t.name, parent);
@@ -368,36 +422,35 @@ fn prop_header(class: usize, name: &str, ty: u8) -> Vec<u8> {
     d
 }
 
-/// `texture`: content id of the grid image ("rbxassetid://..."), put on the
-/// faces of every solid part that are at least one stud wide.
-pub fn write(trees: &[Tree], scale: f32, texture: Option<&str>) -> (Vec<u8>, Stats) {
-    let mut ctx = Ctx { insts: Vec::new(), scale, stats: Stats::default() };
+/// `texture`: content id of the user's own image ("rbxassetid://...") for the
+/// faces of the parts, instead of the grid of Roblox.
+pub fn write(trees: &[Tree], scale: f32, texture: Option<&str>, mats: &HashMap<String, RbxMat>) -> (Vec<u8>, Stats) {
+    let mut ctx = Ctx { mats, insts: Vec::new(), scale, stats: Stats::default() };
     let root = ctx.push(MODEL, "Greybox", -1);
     for t in trees {
         ctx.tree(t, root);
     }
-    if texture.is_some() {
-        for id in 0..ctx.insts.len() {
-            let (class, size, solid) = (ctx.insts[id].class, ctx.insts[id].size, ctx.insts[id].transparency == 0.0);
-            if class > WEDGE || !solid {
+    for id in 0..ctx.insts.len() {
+        let i = &ctx.insts[id];
+        // A material takes the place of the grid.
+        let (class, size, plain) = (i.class, i.size, i.transparency == 0.0 && i.material == PLAIN && i.variant.is_empty());
+        if class > WEDGE {
+            continue;
+        }
+        ctx.stats.parts += 1;
+        for (axis, (plus, minus)) in FACES.iter().enumerate().filter(|_| plain) {
+            // Less than a cell wide it would only be noise.
+            let (a, b) = (size[(axis + 1) % 3], size[(axis + 2) % 3]);
+            if a.min(b) < 1.0 {
                 continue;
             }
-            for (axis, (plus, minus)) in FACES.iter().enumerate() {
-                let (a, b) = (size[(axis + 1) % 3], size[(axis + 2) % 3]);
-                if a.min(b) < 1.0 {
-                    continue;
-                }
-                for face in [*plus, *minus] {
-                    let t = ctx.push(TEXTURE, "Grid", id as i32) as usize;
-                    ctx.insts[t].face = face;
-                    ctx.stats.textures += 1;
-                }
+            for face in [*plus, *minus] {
+                let t = ctx.push(TEXTURE, "Grid", id as i32) as usize;
+                ctx.insts[t].face = face;
             }
         }
     }
-    let insts = &ctx.insts;
-    let mut stats = ctx.stats;
-    stats.instances = insts.len() - 1 - stats.textures;
+    let Ctx { insts, stats, .. } = ctx;
 
     // Only the classes actually used go into the file, with compact ids.
     let used: Vec<usize> = (0..CLASS_NAMES.len()).filter(|c| insts.iter().any(|i| i.class == *c)).collect();
@@ -435,9 +488,22 @@ pub fn write(trees: &[Tree], scale: f32, texture: Option<&str>) -> (Vec<u8>, Sta
         if *class == TEXTURE {
             let mut d = prop_header(cid, "Texture", 0x01);
             for _ in &list {
-                string(&mut d, texture.unwrap_or_default());
+                string(&mut d, texture.unwrap_or(GRID));
             }
             chunk(&mut out, b"PROP", &d);
+
+            // An image of the user's already has its own colors.
+            if texture.is_none() {
+                let mut d = prop_header(cid, "Color3", 0x0C);
+                for _ in 0..3 {
+                    floats(&mut d, &vec![0.0; list.len()]);
+                }
+                chunk(&mut out, b"PROP", &d);
+
+                let mut d = prop_header(cid, "Transparency", 0x04);
+                floats(&mut d, &vec![GRID_CLEAR; list.len()]);
+                chunk(&mut out, b"PROP", &d);
+            }
 
             let mut d = prop_header(cid, "Face", 0x12);
             interleave(&mut d, &list.iter().map(|i| i.face).collect::<Vec<_>>());
@@ -490,10 +556,20 @@ pub fn write(trees: &[Tree], scale: f32, texture: Option<&str>) -> (Vec<u8>, Sta
         floats(&mut d, &list.iter().map(|i| i.transparency).collect::<Vec<_>>());
         chunk(&mut out, b"PROP", &d);
 
-        // Material = SmoothPlastic (272); smooth surfaces.
-        for (name, value) in [("Material", 272u32), ("TopSurface", 0), ("BottomSurface", 0)] {
+        let mut d = prop_header(cid, "Material", 0x12);
+        interleave(&mut d, &list.iter().map(|i| i.material).collect::<Vec<_>>());
+        chunk(&mut out, b"PROP", &d);
+        if list.iter().any(|i| !i.variant.is_empty()) {
+            let mut d = prop_header(cid, "MaterialVariantSerialized", 0x01);
+            for i in &list {
+                string(&mut d, &i.variant);
+            }
+            chunk(&mut out, b"PROP", &d);
+        }
+        // Smooth surfaces.
+        for name in ["TopSurface", "BottomSurface"] {
             let mut d = prop_header(cid, name, 0x12);
-            interleave(&mut d, &vec![value; list.len()]);
+            interleave(&mut d, &vec![0; list.len()]);
             chunk(&mut out, b"PROP", &d);
         }
     }

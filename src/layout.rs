@@ -1,11 +1,16 @@
 //! Layout tools: generate parts from points drawn on the floor plan.
 
 use crate::doors::{self, Open, Top};
+use crate::materials::Surface;
 use crate::scene::{Kind, Part, Shape, Tree, DEFAULT_COLOR};
 use crate::walls::WallStyle;
 use glam::{Mat3, Quat, Vec3};
+use serde::{Deserialize, Serialize};
 
-#[derive(Clone)]
+/// The options of the pieces. They are kept in the settings, so each tool goes
+/// on the way it was left.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Params {
     pub height: f32,
     /// Blocks have a height of their own, the last one pulled with the mouse.
@@ -31,8 +36,12 @@ pub struct Params {
     /// Distance between the posts of a fence.
     pub posts: f32,
     /// Level (Y height) at which the floor plan is drawn.
+    #[serde(skip)]
     pub base_y: f32,
     pub color: [u8; 3],
+    /// Material of the new pieces, and their colors when they are several.
+    pub mat: Option<Surface>,
+    pub grad: Option<crate::paint::Gradient>,
 }
 
 impl Default for Params {
@@ -58,6 +67,8 @@ impl Default for Params {
             posts: 6.0,
             base_y: 0.0,
             color: DEFAULT_COLOR,
+            mat: None,
+            grad: None,
         }
     }
 }
@@ -121,9 +132,14 @@ fn run_dir(a: Vec3, b: Vec3) -> Option<(bool, f32, f32, f32)> {
     (run.abs() > 0.01 && width > 0.01).then_some((along_x, run.signum(), run.abs(), width))
 }
 
+/// How many steps stairs this tall have.
+pub fn step_count(h: f32, step: f32) -> u32 {
+    (h / step.max(0.02)).round().clamp(1.0, 400.0) as u32
+}
+
 pub fn stairs(a: Vec3, b: Vec3, y: f32, p: &Params) -> Option<Tree> {
     let (along_x, sign, run, width) = run_dir(a, b)?;
-    let n = (p.height / p.step.max(0.05)).round().clamp(1.0, 400.0);
+    let n = step_count(p.height, p.step) as f32;
     let sh = p.height / n;
     let tread = run / n;
     let c = (a + b) * 0.5;
@@ -161,6 +177,8 @@ pub fn ramp(a: Vec3, b: Vec3, y: f32, p: &Params) -> Option<Tree> {
         wall: None,
         open: None,
         tag: 0,
+        mat: None,
+        grad: None,
     };
     Some(Tree::part(tr!("Ramp", "Rampa"), part))
 }
@@ -438,14 +456,43 @@ pub fn opening(target: &Part, point: Vec3, normal: Vec3, size: (f32, f32), open:
         Sit::Foot => (bottom - 0.1 + (h + 0.1) * 0.5, h + 0.1),
         Sit::Free => (inside(ov + edge(point.dot(v) - ov - h * 0.5) + h * 0.5, v, h), h),
     };
-    let mut p = Part::block(u * cu + v * cv + n * point.dot(n), Vec3::new(w, height, 1.0), OPENING_COLOR);
+    Some(cutter(target, (u, v, n), u * cu + v * cv + n * point.dot(n), (w, height), open))
+}
+
+/// The cutting part of an opening, with its middle at `at` and these axes.
+fn cutter(target: &Part, (u, v, n): (Vec3, Vec3, Vec3), at: Vec3, (w, h): (f32, f32), open: Open) -> Part {
+    let mut p = Part::block(at, Vec3::new(w, h, 1.0), OPENING_COLOR);
     p.rot = Quat::from_mat3(&Mat3::from_cols(u, v, n)).normalize();
     p.negative = true;
     // The top of a hatch in the floor has nothing to be an arch of.
     p.open = Some(if v.y > 0.5 { open } else { Open { top: Top::Flat, ..open } });
     set_depth(&mut p, target);
     doors::shape(&mut p);
-    Some(p)
+    p
+}
+
+/// A door or window as large as the rectangle drawn between two points of a
+/// wall, cut off at its ends: a door when it reaches the foot of it. `free`:
+/// how much of the corner under the mouse was already put in place, across and up.
+pub fn opening_drawn(target: &Part, a: Vec3, b: Vec3, normal: Vec3, open: Open, snap: f32, aligned: bool, free: [bool; 2]) -> Option<(Part, bool)> {
+    let (u, v, n) = opening_axes(target, normal, aligned)?;
+    let span = |axis: Vec3, free: bool| {
+        let (mid, r) = (target.pos.dot(axis), reach(target, axis));
+        let o = if aligned { mid - r } else { 0.0 };
+        let grid = |x: f32| if snap > 0.0 { o + ((x - o) / snap).round() * snap } else { x };
+        let (p, q) = (grid(a.dot(axis)), if free { b.dot(axis) } else { grid(b.dot(axis)) });
+        (p.min(q).max(mid - r), p.max(q).min(mid + r), mid - r)
+    };
+    let ((u0, u1, _), (mut v0, v1, foot)) = (span(u, free[0]), span(v, free[1]));
+    if u1 - u0 < 0.2 || v1 - v0 < 0.2 {
+        return None;
+    }
+    let door = v.y > 0.5 && v0 - foot < NEAR_FOOT.min((v1 - v0) * 0.5);
+    if door {
+        v0 = foot - 0.1;
+    }
+    let at = u * ((u0 + u1) * 0.5) + v * ((v0 + v1) * 0.5) + n * a.dot(n);
+    Some((cutter(target, (u, v, n), at, (u1 - u0, v1 - v0), open), door))
 }
 
 /// A door when it would come closer than `near` to the foot of the wall, and a

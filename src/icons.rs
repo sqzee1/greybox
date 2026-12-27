@@ -64,11 +64,19 @@ pub enum Icon {
     Planet,
     Off,
     Note,
+    Camera,
     Speaker,
     Play,
     Pause,
     Next,
     Prev,
+    Material,
+    Ruler,
+    WallStone,
+    WallFence,
+    WallPlain,
+    WallLow,
+    WallBattle,
 }
 
 pub fn paint(p: &egui::Painter, r: Rect, icon: Icon, color: Color32) {
@@ -131,6 +139,50 @@ pub fn paint(p: &egui::Painter, r: Rect, icon: Icon, color: Color32) {
             line(&[(0.06, 0.3), (0.3, 0.4), (0.94, 0.2)]);
             line(&[(0.3, 0.4), (0.3, 0.92)]);
         }
+        Icon::Ruler => {
+            closed(&[(0.04, 0.72), (0.72, 0.04), (0.96, 0.28), (0.28, 0.96)]);
+            for k in 0..4 {
+                let k = 0.17 + k as f32 * 0.17;
+                let l = if (k * 100.0) as i32 % 2 == 0 { 0.13 } else { 0.09 };
+                line(&[(0.04 + k * 0.8, 0.72 - k * 0.8), (0.04 + k * 0.8 + l, 0.72 - k * 0.8 + l)]);
+            }
+        }
+        Icon::WallStone => {
+            rect(0.04, 0.26, 0.96, 0.82);
+            line(&[(0.04, 0.54), (0.96, 0.54)]);
+            line(&[(0.36, 0.26), (0.36, 0.54)]);
+            line(&[(0.7, 0.26), (0.7, 0.54)]);
+            line(&[(0.52, 0.54), (0.52, 0.82)]);
+        }
+        Icon::WallFence => {
+            for x in [0.12, 0.5, 0.88] {
+                line(&[(x, 0.16), (x, 0.88)]);
+            }
+            line(&[(0.02, 0.36), (0.98, 0.36)]);
+            line(&[(0.02, 0.64), (0.98, 0.64)]);
+        }
+        Icon::WallPlain => {
+            tint(&[(0.06, 0.12), (0.94, 0.12), (0.94, 0.86), (0.06, 0.86)]);
+            rect(0.06, 0.12, 0.94, 0.86);
+        }
+        Icon::WallLow => {
+            tint(&[(0.04, 0.54), (0.96, 0.54), (0.96, 0.86), (0.04, 0.86)]);
+            rect(0.04, 0.54, 0.96, 0.86);
+        }
+        Icon::WallBattle => closed(&[
+            (0.04, 0.86),
+            (0.04, 0.18),
+            (0.28, 0.18),
+            (0.28, 0.42),
+            (0.42, 0.42),
+            (0.42, 0.18),
+            (0.6, 0.18),
+            (0.6, 0.42),
+            (0.74, 0.42),
+            (0.74, 0.18),
+            (0.96, 0.18),
+            (0.96, 0.86),
+        ]),
         Icon::Room => {
             rect(0.08, 0.08, 0.92, 0.92);
             line(&[(0.08, 0.55), (0.42, 0.55)]);
@@ -401,6 +453,16 @@ pub fn paint(p: &egui::Painter, r: Rect, icon: Icon, color: Color32) {
             line(&[(0.36, 0.78), (0.36, 0.16), (0.86, 0.06), (0.86, 0.68)]);
             p.circle_filled(at(0.24, 0.79), r.width() * 0.14, color);
             p.circle_filled(at(0.74, 0.69), r.width() * 0.14, color);
+        }
+        Icon::Camera => {
+            closed(&[(0.06, 0.28), (0.3, 0.28), (0.38, 0.14), (0.62, 0.14), (0.7, 0.28), (0.94, 0.28), (0.94, 0.84), (0.06, 0.84)]);
+            p.circle_stroke(at(0.5, 0.55), r.width() * 0.17, s);
+        }
+        Icon::Material => {
+            // A ball with a smaller one coming out of it.
+            p.circle_stroke(at(0.5, 0.5), r.width() * 0.44, s);
+            p.circle_stroke(at(0.40, 0.40), r.width() * 0.22, s);
+            p.circle_filled(at(0.40, 0.40), r.width() * 0.10, color);
         }
         Icon::Speaker => {
             closed(&[(0.06, 0.36), (0.24, 0.36), (0.48, 0.14), (0.48, 0.86), (0.24, 0.64), (0.06, 0.64)]);

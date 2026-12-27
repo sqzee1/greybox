@@ -5,6 +5,7 @@ use crate::config::Config;
 use crate::editmesh::{El, Elem, MeshEdit};
 use crate::fx::Pose;
 use crate::keys::{Cmd, Combo, Keymap};
+use crate::materials::{self, Library, Slot};
 use crate::presets::{self, Preset};
 use crate::render::Renderer;
 use crate::scene::*;
@@ -19,8 +20,9 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{mpsc, Arc, Mutex};
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum Tool {
+    #[default]
     Select,
     Move,
     Scale,
@@ -39,6 +41,8 @@ pub enum Tool {
     Stamp,
     /// Scatters presets while the button is held.
     Brush,
+    /// Measures between two points.
+    Ruler,
 }
 
 impl Tool {
@@ -59,28 +63,28 @@ impl Tool {
             ),
             Tool::Rotate => tr!("Drag the rings to rotate around an axis · Ctrl inverts the snap", "Arraste os anéis para girar em torno do eixo · Ctrl inverte o encaixe"),
             Tool::Block => tr!(
-                "Drag to draw a block on the ground, on top of a part or on a wall: let go and it is there · hold {key} and move to change the height · hold {align} to follow a turned part · right-click puts it away",
-                "Arraste para desenhar um bloco no chão, em cima de uma peça ou numa parede: soltou, está pronto · segure {key} e mova para mudar a altura · segure {align} para seguir uma peça girada · botão direito guarda a ferramenta",
+                "Drag to draw the base on the ground, on top of a part or on a wall · let go and move to pull the height, click leaves it there · or hold {key} while drawing: letting go of it places the block · hold {align} to follow a turned part · right-click puts it away",
+                "Arraste para desenhar a base no chão, em cima de uma peça ou numa parede · solte e mova para puxar a altura, clique deixa pronto · ou segure {key} ao desenhar: soltar a tecla já coloca o bloco · segure {align} para seguir uma peça girada · botão direito guarda a ferramenta",
             ),
             Tool::Wall => tr!(
-                "Click at each corner; the first one closes it · {wall} again changes between wall, fence and the other styles · hold {key} and move to change the height · starting at the end of another one continues it · Shift locks to 45° · Backspace removes the last point · Enter or right-click finishes",
-                "Clique em cada canto; o primeiro fecha · {wall} de novo troca entre muro, cerca e os outros estilos · segure {key} e mova para mudar a altura · começar na ponta de outro continua ele · Shift trava em 45° · Backspace tira o último ponto · Enter ou botão direito termina",
+                "Click at each corner; the first one closes it · {wall} again changes between wall, fence and the other styles · hold {key} and move to change the height, letting go places the stretch · starting at the end of another one continues it · Shift locks to 45° · Backspace removes the last point · Enter or right-click finishes",
+                "Clique em cada canto; o primeiro fecha · {wall} de novo troca entre muro, cerca e os outros estilos · segure {key} e mova para mudar a altura, soltar já coloca o trecho · começar na ponta de outro continua ele · Shift trava em 45° · Backspace tira o último ponto · Enter ou botão direito termina",
             ),
             Tool::Room => tr!(
-                "Drag a rectangle to create a room with four walls · hold {key} and move to pull the height · the walls can be bent later by the balls at their ends · hold {align} to follow a turned part",
-                "Arraste um retângulo para criar uma sala com quatro paredes · segure {key} e mova para puxar a altura · as paredes podem ser dobradas depois pelas bolinhas das pontas · segure {align} para seguir uma peça girada",
+                "Drag a rectangle to create a room with four walls · let go and move to pull the height, click leaves it there · or hold {key} while drawing · the walls can be bent later by the balls at their ends · hold {align} to follow a turned part",
+                "Arraste um retângulo para criar uma sala com quatro paredes · solte e mova para puxar a altura, clique deixa pronto · ou segure {key} ao desenhar · as paredes podem ser dobradas depois pelas bolinhas das pontas · segure {align} para seguir uma peça girada",
             ),
             Tool::Floor => tr!(
                 "Drag a rectangle to create a floor · hold {key} and move to pull the thickness · hold {align} to follow a turned part",
                 "Arraste um retângulo para criar um piso · segure {key} e mova para puxar a espessura · segure {align} para seguir uma peça girada",
             ),
             Tool::Stairs => tr!(
-                "Drag in the climbing direction · over a platform they stop at its side, as tall as it · hold {key} and move to change the height · Alt ignores what is around",
-                "Arraste na direção da subida · sobre uma plataforma elas param no lado dela, na mesma altura · segure {key} e mova para mudar a altura · Alt ignora o que está em volta",
+                "Drag in the climbing direction · over a platform they stop at its side, as tall as it · mouse wheel: one step more or less · elsewhere, let go and move to pull the height, then click · or hold {key} while drawing · Alt ignores what is around",
+                "Arraste na direção da subida · sobre uma plataforma elas param no lado dela, na mesma altura · roda do mouse: um degrau a mais ou a menos · fora dela, solte e mova para puxar a altura e clique · ou segure {key} ao desenhar · Alt ignora o que está em volta",
             ),
             Tool::Ramp => tr!(
-                "Drag in the climbing direction · over a platform it stops at its side, as tall as it · hold {key} and move to change the height · Alt ignores what is around",
-                "Arraste na direção da subida · sobre uma plataforma ela para no lado dela, na mesma altura · segure {key} e mova para mudar a altura · Alt ignora o que está em volta",
+                "Drag in the climbing direction · over a platform it stops at its side, as tall as it · elsewhere, let go and move to pull the height, then click · or hold {key} while drawing · Alt ignores what is around",
+                "Arraste na direção da subida · sobre uma plataforma ela para no lado dela, na mesma altura · fora dela, solte e mova para puxar a altura e clique · ou segure {key} ao desenhar · Alt ignora o que está em volta",
             ),
             Tool::Door => tr!(
                 "Click a wall: near its foot it is a door, higher up a window · floors and ceilings take one too · with Negate on it opens the wall, as deep as you set; off, it is a solid door or window · hold {align} to follow a turned part",
@@ -93,6 +97,10 @@ impl Tool {
             Tool::Brush => tr!(
                 "Hold the button and sweep to scatter the presets · Ctrl erases what was painted · Shift + mouse wheel changes the size · {less} and {more} change the density · click presets in the library to put them in or take them out",
                 "Segure o botão e passe para espalhar os presets · Ctrl apaga o que foi pintado · Shift + roda do mouse muda o tamanho · {less} e {more} mudam a densidade · clique em presets na biblioteca para incluir ou tirar",
+            ),
+            Tool::Ruler => tr!(
+                "Click two points, or drag from one to the other, to measure · corners, middles and edges catch the mouse · Shift keeps it straight along one axis · over a part you see its size · Backspace takes the last one out",
+                "Clique em dois pontos, ou arraste de um até o outro, para medir · cantos, meios e arestas puxam o mouse · Shift mantém reto num eixo · sobre uma peça você vê o tamanho dela · Backspace tira a última",
             ),
             Tool::Stamp => tr!(
                 "Click to place the preset · {turn} rotates it · each click rerolls the variations · hold {align} to follow a turned part",
@@ -215,11 +223,20 @@ pub enum Confirm {
     Demo,
 }
 
-#[derive(Clone, Copy)]
-enum Ask {
+#[derive(Clone)]
+pub enum Ask {
     Open,
     Save,
     Export(export::Format),
+    /// The folder for one file for each model.
+    ExportEach(export::Format),
+    /// Images for new materials: some of them, or a whole folder.
+    Images,
+    ImageFolder,
+    /// One image of a material.
+    Map(u32, Slot),
+    /// Models from other programs, and what to do with them.
+    Model(crate::import::Goal),
 }
 
 pub struct ExportDlg {
@@ -241,10 +258,32 @@ pub struct Rename {
 struct FileDoc {
     greybox: u32,
     root: Vec<Tree>,
+    /// The materials made by the user that the parts have, images and all.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    materials: Vec<materials::Packed>,
+}
+
+impl FileDoc {
+    fn read(b: &[u8]) -> serde_json::Result<FileDoc> {
+        crate::mesh::shared::file(|| serde_json::from_slice(b))
+    }
 }
 
 pub struct App {
     pub scene: Scene,
+    /// The materials parts can be made of.
+    pub mats: Library,
+    /// Models being read, the ones already read and where they were fitted.
+    pub loading: Vec<crate::import::Loading>,
+    pub models: Vec<std::rc::Rc<crate::import::Ready>>,
+    pub fitted: Vec<crate::import::Fitted>,
+    pub swaps: Vec<crate::import::Swap>,
+    pub photo: Option<crate::photo::Photo>,
+    showing: Showing,
+    /// The mode starts between two frames, not in the middle of one.
+    photo_wanted: bool,
+    /// The picture that was still being saved when the photo mode was left.
+    pub late_photo: Option<std::sync::mpsc::Receiver<Result<(PathBuf, [u32; 2]), String>>>,
     undo: Vec<Scene>,
     redo: Vec<Scene>,
     pub sel: Vec<Id>,
@@ -257,6 +296,9 @@ pub struct App {
     pub cam: Camera,
     pub tool: Tool,
     pub params: layout::Params,
+    params_kept: Option<layout::Params>,
+    /// What the wheel turned and is not a whole notch yet.
+    pub notch: f32,
     pub cfg: Config,
     pub theme: usize,
 
@@ -281,6 +323,12 @@ pub struct App {
     pub hover_el: Option<(usize, El)>,
     /// What the mouse is lined up with this frame, and what caught it.
     pub guides: Vec<crate::snap::Guide>,
+    /// Distances shown around what is being changed, and other parts it is as long as.
+    pub gaps: Vec<crate::snap::Gap>,
+    /// The ones around what is selected, kept while nothing changes.
+    pub rest_gaps: Option<Vec<crate::snap::Gap>>,
+    pub ruler: crate::ruler::Ruler,
+    pub alike: Vec<crate::snap::Gap>,
     pub mark: Option<crate::snap::Mark>,
     /// The parts around the selection and all of them, to line up with.
     pub near: Option<Rc<crate::snap::Targets>>,
@@ -294,16 +342,30 @@ pub struct App {
     pub swallow_right: bool,
     pub want_frame: bool,
     pub now: f64,
+    /// When the left button last went down.
+    pub press_t: f64,
     /// Keys that ran a command since they were pressed: the camera ignores them.
     pub eaten: Vec<egui::Key>,
     /// Presses of Tab, which egui would use to go from button to button.
     tabs: Vec<egui::Modifiers>,
+    /// Tab is down. The system repeats a key that is held, and egui only says
+    /// which presses are repeated after they were taken from it.
+    tab_down: bool,
     /// The parts being cut, as they will be.
     pub live: crate::cuts::Live,
     /// The cut being shown only goes through this part.
     pub live_only: Option<Id>,
     /// Triangles of the parts, in the static batch and in the one that moves.
     pub tris: [usize; 2],
+    /// Meshes the graphics card keeps a single copy of.
+    pub solids: crate::solids::Solids,
+    /// The parts of `flat` that are drawn again every time something moves,
+    /// and the box around all the others.
+    pub movers: Vec<usize>,
+    /// A ball around each part of `flat` (middle and squared radius), to tell
+    /// quickly what the mouse is not over.
+    pub balls: Vec<(Vec3, f32)>,
+    pub still_box: Option<(Vec3, Vec3)>,
     nudged: f64,
     prev_shade: Shade,
     pub palette: Option<crate::palette::Palette>,
@@ -320,6 +382,11 @@ pub struct App {
     /// The last point the mouse gave to what is being drawn.
     pub draw_last: Option<(Vec3, Vec3)>,
     pub laying: Option<crate::drawing::Laying>,
+    /// What meets what among walls: kept while nothing changes, and while a point is pulled.
+    pub joins_seen: Option<Rc<crate::joins::Joins>>,
+    pub joins_kept: Option<crate::joins::Joins>,
+    /// What goes along with the piece being moved.
+    pub follow: Option<crate::joins::Follow>,
     pub run_pt: Option<(Id, usize)>,
     /// Where the brush is, which way is up there, and whether it erases.
     pub brush_ring: Option<(Vec3, Vec3, bool)>,
@@ -338,17 +405,23 @@ pub struct App {
     pub renaming: Option<Rename>,
     pub search: String,
     pub last_row: Option<Id>,
+    /// The selection the explorer last showed, and the rows it opened for it.
+    pub shown_sel: Vec<Id>,
+    pub auto_open: Vec<Id>,
     pub prop_session: bool,
 
     pub path: Option<PathBuf>,
     pub modified: bool,
     title: String,
     pub clipboard: Vec<Tree>,
-    dialog: Option<mpsc::Receiver<(Ask, Option<PathBuf>)>>,
+    dialog: Option<mpsc::Receiver<(Ask, Vec<PathBuf>)>>,
+    pub mat_dlg: Option<crate::matui::MatDlg>,
     pub export_dlg: Option<ExportDlg>,
     export_trees: Vec<Tree>,
     export_scale: f32,
     pub confirm: Option<Confirm>,
+    /// What to go on with once the project is saved.
+    after_save: Option<Confirm>,
     allow_close: bool,
     pub show_help: bool,
     pub toast: Option<(String, f64, bool)>,
@@ -360,8 +433,8 @@ pub struct App {
     pub preset_sel: Option<usize>,
     pub stamp_seed: u64,
     pub stamp_yaw: i32,
-    /// Height adjustment in progress: locked point and height before snapping.
-    pub lift: Option<(Vec3, f32)>,
+    /// Height adjustment in progress.
+    pub lift: Option<crate::drawing::Lift>,
 
     pub audio: crate::audio::Audio,
     pub albums: Vec<crate::audio::Album>,
@@ -399,6 +472,15 @@ impl App {
         let audio = crate::audio::Audio::new(std::env::var_os("GREYBOX_SCRIPT").is_some());
         let mut app = App {
             scene: Scene::new(),
+            mats: Library::new(crate::config::dir().map(|d| d.join("materials"))),
+            loading: Vec::new(),
+            models: Vec::new(),
+            fitted: Vec::new(),
+            swaps: Vec::new(),
+            photo: None,
+            showing: Default::default(),
+            photo_wanted: false,
+            late_photo: None,
             undo: Vec::new(),
             redo: Vec::new(),
             sel: Vec::new(),
@@ -407,7 +489,9 @@ impl App {
             edit_root: ROOT,
             cam: Camera::new(),
             tool: Tool::Select,
-            params: layout::Params::default(),
+            params: serde_json::from_value(cfg.tools.clone()).unwrap_or_default(),
+            params_kept: None,
+            notch: 0.0,
             cfg,
             theme,
             renderer: Arc::new(Mutex::new(Renderer::default())),
@@ -425,6 +509,10 @@ impl App {
             mesh_mode: Elem::Face,
             hover_el: None,
             guides: Vec::new(),
+            gaps: Vec::new(),
+            rest_gaps: None,
+            ruler: Default::default(),
+            alike: Vec::new(),
             mark: None,
             near: None,
             near_all: None,
@@ -434,11 +522,17 @@ impl App {
             swallow_right: false,
             want_frame: false,
             now: 0.0,
+            press_t: f64::NEG_INFINITY,
             eaten: Vec::new(),
             tabs: Vec::new(),
+            tab_down: false,
             live: Default::default(),
             live_only: None,
             tris: [0; 2],
+            solids: Default::default(),
+            movers: Vec::new(),
+            balls: Vec::new(),
+            still_box: None,
             nudged: f64::NEG_INFINITY,
             prev_shade: Shade::Normal,
             palette: None,
@@ -448,6 +542,9 @@ impl App {
             hover: None,
             draw_last: None,
             laying: None,
+            joins_seen: None,
+            joins_kept: None,
+            follow: None,
             run_pt: None,
             brush_ring: None,
             fly: None,
@@ -461,16 +558,20 @@ impl App {
             renaming: None,
             search: String::new(),
             last_row: None,
+            shown_sel: Vec::new(),
+            auto_open: Vec::new(),
             prop_session: false,
             path: None,
             modified: false,
             title: String::new(),
             clipboard: Vec::new(),
             dialog: None,
+            mat_dlg: None,
             export_dlg: None,
             export_trees: Vec::new(),
             export_scale: 1.0,
             confirm: None,
+            after_save: None,
             allow_close: false,
             show_help: false,
             toast: None,
@@ -569,6 +670,7 @@ impl App {
             self.edit_root = ROOT;
         }
         self.modal = None;
+        self.follow = None;
         self.check_edit();
         self.drag = Drag::None;
         self.cam_drag = Drag::None;
@@ -692,6 +794,8 @@ impl App {
         }
         self.sel.clear();
         self.after_restore();
+        // Walls that ended against it are whole again.
+        self.rejoin_runs(&[]);
     }
 
     fn duplicate(&mut self) {
@@ -884,7 +988,7 @@ impl App {
             // The union may have been recolored since it was made.
             t.each_part_mut(&mut |p| {
                 if !p.negative {
-                    p.color = u.color;
+                    p.paint_like(&u);
                 }
             });
             self.scene.insert_tree(model, None, &t);
@@ -1042,6 +1146,8 @@ impl App {
             self.settings = None;
         } else if self.ambience.is_some() {
             self.ambience = None;
+        } else if self.mat_dlg.is_some() {
+            self.mat_dlg = None;
         } else if self.show_help {
             self.show_help = false;
         } else if self.export_dlg.is_some() {
@@ -1050,6 +1156,8 @@ impl App {
             self.drop_drag();
         } else if self.laying.is_some() {
             self.end_wall();
+        } else if self.tool == Tool::Ruler && self.ruler.cancel() {
+            // Only the measure that was being made.
         } else if self.picked_point().is_some() {
             self.run_pt = None;
         } else if self.open_sel.is_some() {
@@ -1175,13 +1283,17 @@ impl App {
     /// Abandons whatever the mouse was doing: what it was moving goes back to
     /// where it was.
     pub fn drop_drag(&mut self) {
+        self.follow = None;
+        self.lift = None;
         match std::mem::replace(&mut self.drag, Drag::None) {
-            Drag::Opening { before, .. } | Drag::OpenSize { before, .. } | Drag::WallEnd { before, pushed: true, .. } => {
+            Drag::Draw { rise: Some(r), .. } => *self.height_of(self.tool) = r.was,
+            Drag::Opening { before, .. } | Drag::WallEnd { before, pushed: true, .. } => {
                 self.scene = before;
                 self.dirty = true;
             }
+            Drag::OpenSize(d) => self.unsize(*d),
             Drag::RunPoint(d) if d.pushed => {
-                self.scene = d.before;
+                self.scene = d.mv.before;
                 self.dirty = true;
             }
             Drag::Brush(s) => {
@@ -1235,9 +1347,10 @@ impl App {
     fn load(&mut self, path: &Path, now: f64) {
         let res = std::fs::read(path)
             .map_err(|e| e.to_string())
-            .and_then(|b| serde_json::from_slice::<FileDoc>(&b).map_err(|e| e.to_string()));
+            .and_then(|b| FileDoc::read(&b).map_err(|e| e.to_string()));
         match res {
             Ok(doc) => {
+                self.mats.unpack(doc.materials);
                 let mut scene = Scene::new();
                 for t in &doc.root {
                     scene.insert_tree(ROOT, None, t);
@@ -1258,14 +1371,23 @@ impl App {
             let rect = ctx.screen_rect();
             let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("drop_overlay")));
             p.rect_filled(rect, 0.0, egui::Color32::from_black_alpha(140));
-            p.text(rect.center(), egui::Align2::CENTER_CENTER, tr!("Drop .greybox files to add them to the scene", "Solte arquivos .greybox para montar na cena"), egui::FontId::proportional(22.0), egui::Color32::WHITE);
+            p.text(rect.center(), egui::Align2::CENTER_CENTER, tr!("Drop models (.glb, .fbx, .obj, .blend, .stl), images for a material or .greybox files", "Solte modelos (.glb, .fbx, .obj, .blend, .stl), imagens para um material ou arquivos .greybox"), egui::FontId::proportional(22.0), egui::Color32::WHITE);
         }
         if dropped.is_empty() {
             return;
         }
+        let (images, dropped): (Vec<_>, Vec<_>) = dropped.into_iter().partition(|p| materials::is_image(p));
+        if !images.is_empty() {
+            self.import_images(images, now);
+        }
+        let (models, dropped): (Vec<_>, Vec<_>) = dropped.into_iter().partition(|p| crate::models::is_model(p));
+        if !models.is_empty() {
+            let at = self.landing(ctx, true);
+            self.import_models(models, crate::import::Goal::Place(at), ctx, now);
+        }
         let (maps, others): (Vec<_>, Vec<_>) = dropped.into_iter().partition(|p| p.extension().map_or(false, |e| e.eq_ignore_ascii_case("greybox")));
         if !others.is_empty() {
-            self.say(tr!("Only .greybox files can be dropped here", "Só dá para soltar arquivos .greybox aqui"), true, now);
+            self.say(tr!("This kind of file cannot be opened: use .glb, .gltf, .fbx, .obj, .blend, .stl, images or .greybox", "Esse tipo de arquivo não abre aqui: use .glb, .gltf, .fbx, .obj, .blend, .stl, imagens ou .greybox"), true, now);
         }
         let mut maps = maps.into_iter();
         if self.scene.count_parts() == 0 && !self.modified {
@@ -1277,9 +1399,10 @@ impl App {
         for path in maps {
             let res = std::fs::read(&path)
                 .map_err(|e| e.to_string())
-                .and_then(|b| serde_json::from_slice::<FileDoc>(&b).map_err(|e| e.to_string()));
+                .and_then(|b| FileDoc::read(&b).map_err(|e| e.to_string()));
             match res {
                 Ok(doc) => {
+                    self.mats.unpack(doc.materials);
                     if added.is_empty() {
                         self.push_undo();
                     }
@@ -1304,8 +1427,10 @@ impl App {
     }
 
     fn save(&mut self, path: &Path, now: f64) {
-        let doc = FileDoc { greybox: 1, root: self.scene.to_tree(ROOT).children };
-        let res = serde_json::to_vec(&doc).map_err(|e| e.to_string()).and_then(|b| std::fs::write(path, b).map_err(|e| e.to_string()));
+        let root = self.scene.to_tree(ROOT).children;
+        let materials = self.mats.pack(&used_materials(&root));
+        let doc = FileDoc { greybox: 1, root, materials };
+        let res = crate::mesh::shared::file(|| serde_json::to_vec(&doc)).map_err(|e| e.to_string()).and_then(|b| std::fs::write(path, b).map_err(|e| e.to_string()));
         match res {
             Ok(()) => {
                 self.path = Some(path.to_path_buf());
@@ -1316,7 +1441,7 @@ impl App {
         }
     }
 
-    fn ask(&mut self, ctx: &egui::Context, what: Ask) {
+    pub fn ask(&mut self, ctx: &egui::Context, what: Ask) {
         if self.dialog.is_some() {
             return;
         }
@@ -1331,6 +1456,11 @@ impl App {
         let filter = tr!("Greybox project", "Projeto Greybox");
         let (open_title, save_title, export_title) =
             (tr!("Open project", "Abrir projeto"), tr!("Save project", "Salvar projeto"), tr!("Export", "Exportar"));
+        let each_title = tr!("Choose where to put the folder with the models", "Escolha onde fica a pasta com os modelos");
+        let (model_filter, model_title) = (tr!("3D models", "Modelos 3D"), tr!("Choose the model", "Escolha o modelo"));
+        let (image_filter, images_title) = (tr!("Images", "Imagens"), tr!("Images of the material", "Imagens do material"));
+        // Images are somewhere else than the project, most of the time.
+        let dir = dir.filter(|_| !matches!(what, Ask::Images | Ask::ImageFolder | Ask::Map(..) | Ask::Model(_)));
         std::thread::spawn(move || {
             let mut d = rfd::FileDialog::new();
             if let Some(dir) = dir {
@@ -1348,47 +1478,116 @@ impl App {
                     .set_file_name(format!("{stem}.{}", f.ext()))
                     .set_title(export_title)
                     .save_file(),
+                Ask::ExportEach(_) => d.set_title(each_title).pick_folder(),
+                Ask::Images => {
+                    let _ = tx.send((what, d.add_filter(image_filter, &materials::IMAGES).set_title(images_title).pick_files().unwrap_or_default()));
+                    ctx.request_repaint();
+                    return;
+                }
+                Ask::Model(crate::import::Goal::Place(_)) => {
+                    let _ = tx.send((what, d.add_filter(model_filter, &crate::models::KINDS).set_title(model_title).pick_files().unwrap_or_default()));
+                    ctx.request_repaint();
+                    return;
+                }
+                Ask::Model(_) => d.add_filter(model_filter, &crate::models::KINDS).set_title(model_title).pick_file(),
+                Ask::ImageFolder => d.set_title(images_title).pick_folder(),
+                Ask::Map(..) => d.add_filter(image_filter, &materials::IMAGES).set_title(images_title).pick_file(),
             };
-            let _ = tx.send((what, res));
+            let _ = tx.send((what, res.into_iter().collect()));
             ctx.request_repaint();
         });
         self.dialog = Some(rx);
     }
 
-    fn poll_dialog(&mut self, now: f64) {
+    /// Saves the project and goes on with what was waiting for it. A project
+    /// that has no file yet asks for its name and place first; giving up on
+    /// that, or an error, leaves everything as it is.
+    pub fn save_then(&mut self, c: Confirm, ctx: &egui::Context, now: f64) {
+        self.after_save = Some(c);
+        match self.path.clone() {
+            Some(p) => {
+                self.save(&p, now);
+                self.saved(ctx);
+            }
+            None => self.ask(ctx, Ask::Save),
+        }
+    }
+
+    fn saved(&mut self, ctx: &egui::Context) {
+        if let Some(c) = self.after_save.take().filter(|_| !self.modified) {
+            self.confirmed(c, ctx);
+        }
+    }
+
+    fn poll_dialog(&mut self, ctx: &egui::Context, now: f64) {
         let Some(rx) = &self.dialog else { return };
-        let Ok((what, path)) = rx.try_recv() else { return };
+        let Ok((what, mut paths)) = rx.try_recv() else { return };
         self.dialog = None;
-        let Some(mut path) = path else { return };
+        if paths.is_empty() {
+            self.after_save = None;
+            return;
+        }
+        let mut path = paths[0].clone();
         match what {
+            Ask::Images => {
+                self.import_images(std::mem::take(&mut paths), now);
+            }
+            Ask::ImageFolder => {
+                let mut files: Vec<PathBuf> = std::fs::read_dir(&path).map(|d| d.flatten().map(|e| e.path()).filter(|p| materials::is_image(p)).collect()).unwrap_or_default();
+                files.sort();
+                if files.is_empty() {
+                    self.say(tr!("There are no images in that folder.", "Não há imagens nessa pasta."), true, now);
+                } else {
+                    self.import_images(files, now);
+                }
+            }
+            Ask::Map(slot, s) => self.put_map(slot, s, path, now),
+            Ask::Model(goal) => self.import_models(std::mem::take(&mut paths), goal, ctx, now),
             Ask::Open => self.load(&path, now),
             Ask::Save => {
                 if path.extension().is_none() {
                     path.set_extension("greybox");
                 }
                 self.save(&path, now);
+                self.saved(ctx);
             }
             Ask::Export(fmt) => {
                 if path.extension().is_none() {
                     path.set_extension(fmt.ext());
                 }
                 let trees = std::mem::take(&mut self.export_trees);
-                match export::export(&trees, &path, fmt, self.export_scale, &self.cfg.rbx_texture) {
-                    Ok(msg) => self.say(trf!("Exported to {} · {msg}", "Exportado para {} · {msg}", path.display()), false, now),
-                    Err(e) => self.say(e, true, now),
-                }
+                let rbx = export::Rbx { texture: &self.cfg.rbx_texture, materials: self.cfg.rbx_materials };
+                let res = export::export(&trees, &path, fmt, self.export_scale, rbx, &self.mats);
+                self.exported(&path, res, now);
+            }
+            Ask::ExportEach(fmt) => {
+                // A folder of its own, so the files do not mix with others.
+                let stem = self.path.as_ref().and_then(|p| p.file_stem()).map_or(tr!("map", "mapa").to_string(), |s| s.to_string_lossy().to_string());
+                let dir = path.join(format!("{stem}-{}", fmt.ext()));
+                let trees = std::mem::take(&mut self.export_trees);
+                let res = export::export_each(&trees, &dir, fmt, self.export_scale, &self.mats);
+                self.exported(&dir, res, now);
             }
         }
     }
 
+    fn exported(&mut self, to: &Path, res: Result<String, String>, now: f64) {
+        match res {
+            Ok(msg) => self.say(trf!("Exported to {} · {msg}", "Exportado para {} · {msg}", to.display()), false, now),
+            Err(e) => self.say(e, true, now),
+        }
+    }
+
     pub fn start_export(&mut self, ctx: &egui::Context, dlg: &ExportDlg) {
+        self.cfg.save();
         self.export_trees = if dlg.only_selection {
             self.scene.top_level(&self.sel).iter().map(|t| self.scene.to_tree(*t)).collect()
         } else {
             self.scene.to_tree(ROOT).children
         };
-        self.export_scale = if dlg.format == export::Format::Rbxm { 1.0 } else { dlg.scale.max(1e-4) };
-        self.ask(ctx, Ask::Export(dlg.format));
+        let rbxm = dlg.format == export::Format::Rbxm;
+        self.export_scale = if rbxm { 1.0 } else { dlg.scale.max(1e-4) };
+        self.ask(ctx, if self.cfg.export_each && !rbxm { Ask::ExportEach(dlg.format) } else { Ask::Export(dlg.format) });
     }
 
     /// Actions that discard the scene ask for confirmation if there are unsaved changes.
@@ -1438,7 +1637,12 @@ impl App {
                     self.export_dlg = Some(ExportDlg { format: export::Format::Fbx, scale: 1.0, only_selection: false });
                 }
             }
-            Act::Undo => self.undo(),
+            // What is being drawn is not there yet: it is what goes away.
+            Act::Undo if matches!(self.drag, Drag::Draw { .. }) => self.drop_drag(),
+            Act::Undo => {
+                self.lift = None;
+                self.undo()
+            }
             Act::Redo => self.redo(),
             Act::Cut => {
                 self.copy(ctx);
@@ -1458,6 +1662,8 @@ impl App {
             Act::Negate => self.negate(now),
             Act::Separate => self.separate(now),
             Act::Focus => self.focus(),
+            // Not in the middle of dragging something.
+            Act::EditMesh if !matches!(self.drag, Drag::None) => {}
             Act::EditMesh => self.toggle_edit_mesh(now),
             Act::EnterModel(id) => self.enter_model(id),
             Act::ExitModel => self.exit_model(),
@@ -1623,6 +1829,12 @@ impl App {
                 self.sound(Sfx::Select, 1.0);
             }
             Cmd::Nudge(axis, plus) => self.nudge(axis, plus, now),
+            Cmd::DropDown => self.drop_down(now),
+            Cmd::Import => {
+                let at = self.landing(ctx, false);
+                self.ask(ctx, Ask::Model(crate::import::Goal::Place(at)));
+            }
+            Cmd::Replace => self.ask_replacement(ctx, now),
             Cmd::GridUp | Cmd::GridDown if self.tool == Tool::Brush => self.brush_density(c == Cmd::GridUp, now),
             Cmd::GridUp | Cmd::GridDown => {
                 const STEPS: [f32; 9] = [0.05, 0.1, 0.25, 0.5, 1.0, 2.0, 4.0, 8.0, 16.0];
@@ -1686,11 +1898,7 @@ impl App {
             }
         } else {
             let ids = self.selected_parts();
-            for id in &ids {
-                if let Some(p) = self.scene.part_mut(*id) {
-                    p.pos += d;
-                }
-            }
+            self.shift_parts(&ids, d);
             self.glide_from(&before, &ids);
         }
         if self.scene.same_as(&before) {
@@ -1704,6 +1912,19 @@ impl App {
         self.redo.clear();
         self.touch();
         self.sound(crate::audio::Sfx::Snap, 1.0);
+    }
+
+    /// The options of the tools go to the settings when they change.
+    fn keep_tools(&mut self) {
+        if self.params_kept.as_ref() == Some(&self.params) {
+            return;
+        }
+        self.params_kept = Some(self.params.clone());
+        let v = serde_json::to_value(&self.params).unwrap_or_default();
+        if v != self.cfg.tools {
+            self.cfg.tools = v;
+            self.cfg.save();
+        }
     }
 
     /// Runs a command coming from a shortcut or a menu item.
@@ -1771,6 +1992,7 @@ impl App {
             Cmd::ToolRamp => Act::Tool(Tool::Ramp),
             Cmd::ToolDoor => Act::Tool(Tool::Door),
             Cmd::ToolBrush => Act::Tool(Tool::Brush),
+            Cmd::ToolRuler => Act::Tool(if self.tool == Tool::Ruler { Tool::Select } else { Tool::Ruler }),
             Cmd::ToolHole => Act::Tool(Tool::Hole),
             Cmd::Surface => Act::Flip(Opt::Surface),
             Cmd::AxisSpace => Act::Flip(Opt::Local),
@@ -1791,6 +2013,14 @@ impl App {
             Cmd::BuildWheel => return,
             Cmd::Library => Act::Library,
             Cmd::Ambience => Act::Ambience(self.ambience.unwrap_or(0)),
+            Cmd::Materials => {
+                self.mat_dlg = if self.mat_dlg.is_some() { None } else { Some(Default::default()) };
+                return;
+            }
+            Cmd::Photo => {
+                self.photo_wanted = true;
+                return;
+            }
             Cmd::Explorer => {
                 self.cfg.show_explorer = !self.cfg.show_explorer;
                 self.cfg.save();
@@ -1855,7 +2085,7 @@ impl App {
                         continue;
                     }
                 }
-                if key == egui::Key::Backspace && self.laying.is_some() {
+                if key == egui::Key::Backspace && (self.laying.is_some() || self.tool == Tool::Ruler) {
                     back = true;
                     continue;
                 }
@@ -1883,7 +2113,9 @@ impl App {
                 }
             }
         });
-        if back {
+        if back && self.tool == Tool::Ruler {
+            self.ruler.back();
+        } else if back {
             self.wall_back();
         }
         for c in cmds {
@@ -1905,6 +2137,33 @@ impl App {
         }
     }
 
+    /// The way in of the panels, and a light bounce of the ones that now show
+    /// something else.
+    fn pops(&mut self, ctx: &egui::Context) {
+        let on = self.cfg.effects;
+        let is = Showing {
+            sel: self.sel.clone(),
+            tool: self.tool,
+            preset: self.preset_sel,
+            tabs: [self.ambience.map(|t| t as usize), self.settings.as_ref().map(|s| s.tab)],
+        };
+        let was = std::mem::replace(&mut self.showing, is.clone());
+        if on && was != is {
+            // While pieces are drawn one after the other the panel stays still.
+            let new = [
+                (was.sel != is.sel && !is.sel.is_empty() && !self.tool.is_layout(), "island_props"),
+                (was.preset != is.preset, "island_preset"),
+                (was.tool != is.tool, "island_options"),
+                (was.tabs[0] != is.tabs[0], "ambience"),
+                (was.tabs[1] != is.tabs[1], "settings"),
+            ];
+            for (_, id) in new.into_iter().filter(|n| n.0) {
+                crate::pop::nudge(ctx, egui::Id::new(id));
+            }
+        }
+        crate::pop::run(ctx, on, self.cfg.anim_len());
+    }
+
     /// The scene and the selection as text, for the test scripts.
     fn print_scene(&self) {
         let r = |v: Vec3| v.to_array().map(|x| (x * 100.0).round() / 100.0 + 0.0);
@@ -1919,7 +2178,7 @@ impl App {
             let m = p.to_mesh();
             let cuts = self.openings(f.id).len();
             println!(
-                "{} {} {} at {:?} size {:?} rot {:?} · {}v {}f{}{}{}",
+                "{} {} {} at {:?} size {:?} rot {:?} · {}v {}f{}{}{} · #{:02x}{:02x}{:02x}{}{}",
                 if f.selected { "*" } else { " " },
                 f.id,
                 self.scene.node(f.id).name,
@@ -1931,6 +2190,11 @@ impl App {
                 if p.negative { " negative" } else { "" },
                 if p.merged.is_some() { " union" } else { "" },
                 if cuts > 0 { format!(" {cuts} cuts") } else { String::new() },
+                p.color[0],
+                p.color[1],
+                p.color[2],
+                p.mat.as_ref().map_or(String::new(), |m| format!(" {}{}", m.id, if m.tint { " tinted" } else { "" })),
+                p.grad.as_ref().map_or(String::new(), |g| format!(" gradient {} of {}", g.axis, g.stops.len())),
             );
         }
     }
@@ -1972,6 +2236,7 @@ impl App {
         }
         if script.quit && script.shots.is_empty() {
             if !self.allow_close {
+                crate::clock::print();
                 println!("sounds: {:?}", self.audio.log);
             }
             self.allow_close = true;
@@ -1981,25 +2246,64 @@ impl App {
     }
 }
 
+/// What the panels were about in the last frame.
+#[derive(Clone, PartialEq, Default)]
+struct Showing {
+    sel: Vec<Id>,
+    tool: Tool,
+    preset: Option<usize>,
+    /// Weather or music, and the page of the settings.
+    tabs: [Option<usize>; 2],
+}
+
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let _t = crate::clock::span("frame");
         let now = ctx.input(|i| i.time);
-        self.poll_dialog(now);
+        self.poll_dialog(ctx, now);
+        self.dirty |= self.mats.poll(ctx);
+        // Pictures of presets with materials that were asked for in the last frame.
+        let shots: Vec<_> = self.thumbs.borrow().values().filter_map(|t| t.shot.take().map(|s| (t.key, s))).collect();
+        for (key, shot) in shots {
+            self.mats.shoot(key, shot);
+        }
+        self.poll_models(ctx, now);
 
         if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close && self.modified && self.scene.count_parts() > 0 {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            self.confirm = Some(Confirm::Quit);
+            // Already choosing where to save it.
+            if self.after_save.is_none() {
+                self.leave_photo();
+                self.confirm = Some(Confirm::Quit);
+            }
         }
 
-        self.shortcuts(ctx);
-        self.drop_files(ctx, now);
+        self.poll_late_photo(now);
+        if std::mem::take(&mut self.photo_wanted) {
+            self.toggle_photo(now);
+        }
+        if self.photo.is_some() {
+            self.tabs.clear();
+            self.photo_keys(ctx, now);
+        } else {
+            self.shortcuts(ctx);
+            self.drop_files(ctx, now);
+        }
         self.shell_metrics(ctx);
         egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| self.viewport(ui));
-        self.shell(ctx);
-        self.windows(ctx);
-        self.palette_ui(ctx);
-        self.ambience_window(ctx);
-        self.wheel_ui(ctx);
+        if self.photo.is_some() {
+            self.photo_ui(ctx);
+        } else {
+            let _t = crate::clock::span("panels");
+            self.shell(ctx);
+            self.windows(ctx);
+            self.palette_ui(ctx);
+            self.ambience_window(ctx);
+            self.materials_window(ctx);
+            self.wheel_ui(ctx);
+        }
+
+        self.pops(ctx);
 
         let acts = std::mem::take(&mut self.acts);
         if !acts.is_empty() {
@@ -2012,6 +2316,9 @@ impl eframe::App for App {
             self.prop_session = false;
         }
         let mouse_down = ctx.input(|i| i.pointer.any_down());
+        if !mouse_down && !ctx.wants_keyboard_input() && matches!(self.drag, Drag::None) {
+            self.keep_tools();
+        }
         self.feedback(mouse_down);
         self.update_title(ctx);
         self.script_hook(ctx);
@@ -2024,28 +2331,51 @@ impl eframe::App for App {
             s.feed(raw, |p| v.project(p));
         }
         // Tab is a command here, except while filling in a field.
-        if !ctx.wants_keyboard_input() && self.settings.is_none() {
-            let tabs = &mut self.tabs;
-            raw.events.retain(|e| match e {
-                egui::Event::Key { key: egui::Key::Tab, pressed, modifiers, repeat, .. } => {
-                    if *pressed && !*repeat {
-                        tabs.push(*modifiers);
-                    }
-                    false
+        let ours = !ctx.wants_keyboard_input() && self.settings.is_none();
+        let (tabs, down) = (&mut self.tabs, &mut self.tab_down);
+        *down &= raw.focused;
+        raw.events.retain(|e| match e {
+            egui::Event::Key { key: egui::Key::Tab, pressed, modifiers, .. } => {
+                let first = *pressed && !std::mem::replace(down, *pressed);
+                if first && ours {
+                    tabs.push(*modifiers);
                 }
-                _ => true,
-            });
-        }
+                !ours
+            }
+            _ => true,
+        });
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.keep_tools();
         self.keep_track();
+        self.end_photos();
         self.cfg.save();
     }
 }
 
 /// Unions world-space trees (subtracting the negative parts) into a single
 /// part that remembers its sources, so it can be separated or edited later.
+/// The ids of the materials these trees have, inside unions too.
+pub fn used_materials(trees: &[Tree]) -> std::collections::BTreeSet<String> {
+    fn of(t: &Tree, out: &mut std::collections::BTreeSet<String>) {
+        t.each_part(&mut |p| {
+            if let Some(m) = &p.mat {
+                out.insert(m.id.clone());
+            }
+            if let Some(m) = &p.merged {
+                m.sources.iter().for_each(|t| of(t, out));
+            }
+        });
+    }
+    let mut out = Default::default();
+    trees.iter().for_each(|t| of(t, &mut out));
+    out
+}
+
+/// Most faces of a part that cuts and unions still work with.
+const MAX_CUT_FACES: usize = 8000;
+
 pub fn merge_trees(trees: &[Tree]) -> Result<Part, &'static str> {
     let mut parts: Vec<Part> = Vec::new();
     for t in trees {
@@ -2059,7 +2389,13 @@ pub fn merge_trees(trees: &[Tree]) -> Result<Part, &'static str> {
     };
     // The union keeps the orientation of its first part, so a wall drawn at
     // an angle still has a tight box after a door is cut into it.
-    let (frame, color) = (first.rot, first.color);
+    if parts.iter().any(|p| p.shape.mesh().faces.len() > MAX_CUT_FACES) {
+        return Err(tr!(
+            "This model has too much detail to be cut or joined here.",
+            "Este modelo tem detalhe demais para ser recortado ou unido aqui.",
+        ));
+    }
+    let (frame, color, mat) = (first.rot, first.color, first.mat.clone());
     let inv = frame.inverse();
     let local = |p: &mut Part| {
         p.pos = inv * p.pos;
@@ -2104,6 +2440,11 @@ pub fn merge_trees(trees: &[Tree]) -> Result<Part, &'static str> {
             [p] => p.tag,
             _ => 0,
         },
+        mat,
+        grad: match parts.iter().filter(|p| !p.negative).collect::<Vec<_>>()[..] {
+            [p] => p.grad.clone(),
+            _ => None,
+        },
     })
 }
 
@@ -2130,12 +2471,16 @@ fn bake(trees: Vec<Tree>) -> Vec<Tree> {
 }
 
 /// Headless conversion: `greybox --export input.greybox output.fbx [scale]`.
-pub fn export_cli(input: &str, output: &str, scale: f32, rbx_texture: &str) -> Result<String, String> {
+/// With `each`, "output" is a folder with one file for each model.
+pub fn export_cli(input: &str, output: &str, scale: f32, rbx: export::Rbx, each: bool) -> Result<String, String> {
+    let mut mats = Library::new(crate::config::dir().map(|d| d.join("materials")));
     let trees = if input == "--demo" {
         layout::demo()
     } else {
         let bytes = std::fs::read(input).map_err(|e| format!("{input}: {e}"))?;
-        bake(serde_json::from_slice::<FileDoc>(&bytes).map_err(|e| format!("{input}: {e}"))?.root)
+        let doc = FileDoc::read(&bytes).map_err(|e| format!("{input}: {e}"))?;
+        mats.unpack(doc.materials);
+        bake(doc.root)
     };
     let out = Path::new(output);
     let fmt = out
@@ -2145,5 +2490,8 @@ pub fn export_cli(input: &str, output: &str, scale: f32, rbx_texture: &str) -> R
             "Unknown output format (use .fbx, .glb, .gltf, .obj or .rbxm)",
             "Formato de saída desconhecido (use .fbx, .glb, .gltf, .obj ou .rbxm)",
         ))?;
-    export::export(&trees, out, fmt, scale, rbx_texture)
+    if each && fmt != export::Format::Rbxm {
+        return export::export_each(&trees, &out.with_extension(""), fmt, scale, &mats);
+    }
+    export::export(&trees, out, fmt, scale, rbx, &mats)
 }

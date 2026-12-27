@@ -8,8 +8,10 @@
 //! `plan cx cz height` shows the floor plan centered on (cx, cz), `height` studs tall.
 //! `drop file.greybox` drops a file on the window as if dragged from a file manager.
 //! `aim x y z` moves the mouse over a point of the scene and `pull x y z x y z`
-//! drags from one point to another, wherever the camera is. `list` prints what
-//! is in the scene and what is selected.
+//! drags from one point to another, wherever the camera is. `draw x y z x y z
+//! [h]` makes a piece: it pulls the base, goes `h` studs up over the end and
+//! clicks. `list` prints what is in the scene and what is selected. `clock`
+//! starts counting again (see `clock.rs`).
 //! `hold Name` and `release Name` keep a key down across the steps in between.
 
 use eframe::egui::{self, pos2, Event, Modifiers, PointerButton, Pos2};
@@ -30,6 +32,7 @@ enum Step {
     Drop(String),
     Aim(Vec3),
     List,
+    Clock,
     Quit,
 }
 
@@ -143,6 +146,20 @@ impl Script {
                     steps.extend((1..=8).map(|i| Step::Aim(a.lerp(z, i as f32 / 8.0))));
                     steps.push_back(Step::Up(button(&w)));
                 }
+                "draw" => {
+                    // A whole piece: the base, then as tall as `h` or as the last one.
+                    let (a, z) = (Vec3::new(num(&w, 1), num(&w, 2), num(&w, 3)), Vec3::new(num(&w, 4), num(&w, 5), num(&w, 6)));
+                    steps.push_back(Step::Aim(a));
+                    steps.push_back(Step::Down(PointerButton::Primary));
+                    steps.extend((1..=8).map(|i| Step::Aim(a.lerp(z, i as f32 / 8.0))));
+                    steps.push_back(Step::Up(PointerButton::Primary));
+                    if w.len() > 7 {
+                        steps.extend((1..=6).map(|i| Step::Aim(z + Vec3::Y * num(&w, 7) * i as f32 / 6.0)));
+                    }
+                    steps.push_back(Step::Down(PointerButton::Primary));
+                    steps.push_back(Step::Up(PointerButton::Primary));
+                }
+                "clock" => steps.push_back(Step::Clock),
                 "list" => steps.push_back(Step::List),
                 "quit" => steps.push_back(Step::Quit),
                 _ => {}
@@ -185,7 +202,7 @@ impl Script {
             Step::Sleep(ms) => std::thread::sleep(std::time::Duration::from_millis(ms)),
             Step::Cam(c) => self.cam = Some(c),
             Step::Plan(p) => self.plan = Some(p),
-            Step::Drop(path) => raw.dropped_files.push(egui::DroppedFile { path: Some(path.into()), ..Default::default() }),
+            Step::Drop(list) => raw.dropped_files.extend(list.split('|').map(|p| egui::DroppedFile { path: Some(p.trim().into()), ..Default::default() })),
             Step::Aim(p) => match see(p) {
                 Some(at) => {
                     self.pos = at;
@@ -193,6 +210,7 @@ impl Script {
                 }
                 None => eprintln!("script: {p} is not in view"),
             },
+            Step::Clock => crate::clock::reset(),
             Step::List => self.list = true,
             Step::Quit => self.quit = true,
         }

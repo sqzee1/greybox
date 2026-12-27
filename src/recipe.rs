@@ -8,6 +8,7 @@
 
 use crate::app::App;
 use crate::doors::Door;
+use crate::joins::Redo;
 use crate::layout::Align;
 use crate::scene::*;
 use crate::walls::{self, Run};
@@ -25,6 +26,8 @@ pub struct Piece {
     pub role: u8,
     /// The stretch of wall it belongs to.
     pub seg: Option<usize>,
+    /// The point of the wall it stands on.
+    pub pt: Option<usize>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -126,7 +129,13 @@ impl App {
         let (recipe, pieces, ids) = self.parts_made(id)?;
         let found: Vec<(&Part, Part)> = pieces.iter().zip(&ids).filter_map(|(p, i)| Some((&p.part, uncut(self.scene.part((*i)?)?)))).collect();
         let rot = turn_of(&found)?;
-        let spots: Vec<Vec3> = found.iter().map(|(p, k)| k.pos - rot * p.pos).collect();
+        // A wall is where its points are, however its ends were cut.
+        let walls = found.iter().any(|(p, k)| p.wall.is_some() && k.wall.is_some());
+        let spots: Vec<Vec3> = found
+            .iter()
+            .filter(|(p, k)| !walls || (p.wall.is_some() && k.wall.is_some()))
+            .map(|(p, k)| if walls { walls::ends(k).0 - rot * walls::ends(p).0 } else { k.pos - rot * p.pos })
+            .collect();
         let votes = |s: &Vec3| spots.iter().filter(|o| o.distance(*s) < 0.02).count();
         let pos = spots.iter().take(12).max_by_key(|s| votes(s)).filter(|s| votes(s) * 2 > spots.len()).copied()?;
         Some(Made { recipe, at: Align { rot, pos }, pieces, ids })
@@ -135,23 +144,65 @@ impl App {
     /// Makes a model again from a changed recipe. `from` says which stretches
     /// of the old run each new one comes from: it keeps their holes and colors,
     /// and stretches that were deleted stay deleted. Returns the new parts.
+    /// Walls that touch it, before or after, are closed against it again.
     pub fn remake(&mut self, id: Id, old: &Made, new: Recipe, at: &Align, from: &[Vec<usize>]) -> Vec<Id> {
+        match new {
+            Recipe::Run(run) => self.remake_runs(vec![Redo { id, made: old.clone(), run, at: *at, from: from.to_vec() }]),
+            other => self.remake_alone(id, old, other, at, from),
+        }
+    }
+
+    pub fn remake_alone(&mut self, id: Id, old: &Made, new: Recipe, at: &Align, from: &[Vec<usize>]) -> Vec<Id> {
         let kid = |k: usize| old.ids[k].and_then(|i| self.scene.part(i)).cloned();
         let gone = |s: &usize| !old.pieces.iter().zip(&old.ids).any(|(p, i)| p.seg == Some(*s) && i.is_some());
-        let first = (0..old.pieces.len()).find_map(kid).map(|p| p.color);
-        let mut made: Vec<(u32, String, Part)> = Vec::new();
+        let first = (0..old.pieces.len()).find_map(kid);
+        // The old pieces, by what they do: the nth of its role in that stretch.
+        let mut nth: HashMap<(u8, Option<usize>), usize> = HashMap::new();
+        let mut was: HashMap<(u8, Option<usize>, usize), usize> = HashMap::new();
+        for (k, p) in old.pieces.iter().enumerate().filter(|(_, p)| p.pt.is_none()) {
+            let n = nth.entry((p.role, p.seg)).or_default();
+            was.insert((p.role, p.seg, *n), k);
+            *n += 1;
+        }
+        nth.clear();
+        let points = |r: &Recipe| if let Recipe::Run(r) = r { r.pts.len() } else { 0 };
+        let same_points = points(&old.recipe) == points(&new);
+        let mut taken = vec![false; old.pieces.len()];
+        let mut made: Vec<(Option<usize>, String, Part)> = Vec::new();
         for piece in new.pieces() {
             let src: &[usize] = piece.seg.and_then(|s| from.get(s)).map_or(&[], |v| v);
             if !src.is_empty() && src.iter().all(gone) {
                 continue;
             }
+            let mut part = placed(&piece.part, at);
+            let twin = match piece.pt {
+                // A pillar is the one of the same point, or that was right there.
+                Some(k) => {
+                    let at_pt = |o: &usize| old.pieces[*o].pt.is_some() && if same_points { old.pieces[*o].pt == Some(k) } else { old.at.world(old.pieces[*o].part.pos).distance(part.pos) < 0.05 };
+                    (0..old.pieces.len()).find(at_pt)
+                }
+                None => {
+                    let key = (piece.role, src.first().copied().or(piece.seg.map(|s| usize::MAX - s)));
+                    let n = nth.entry(key).or_default();
+                    *n += 1;
+                    was.get(&(key.0, key.1, *n - 1)).copied()
+                }
+            }
+            .filter(|k| !taken[*k]);
+            if let Some(k) = twin {
+                taken[k] = true;
+                if piece.pt.is_some() && old.ids[k].is_none() {
+                    // The user took this pillar out.
+                    continue;
+                }
+            }
             // The color of the same piece, or else of one that does the same.
             let same = |k: &usize| old.pieces[*k].role == piece.role && old.ids[*k].is_some();
             let of_seg = (0..old.pieces.len()).find(|k| same(k) && !src.is_empty() && old.pieces[*k].seg == Some(src[0]));
-            let of_tag = || (0..old.pieces.len()).find(|k| same(k) && old.pieces[*k].part.tag == piece.part.tag);
-            let any = of_seg.or_else(of_tag).or_else(|| (0..old.pieces.len()).find(same));
-            let mut part = placed(&piece.part, at);
-            part.color = any.and_then(kid).map(|p| p.color).or(first.filter(|_| matches!(new, Recipe::Run(_)))).unwrap_or(part.color);
+            let any = twin.filter(same).or(of_seg).or_else(|| (0..old.pieces.len()).find(same));
+            if let Some(p) = any.and_then(kid).or_else(|| first.clone().filter(|_| matches!(new, Recipe::Run(_)))) {
+                part.paint_like(&p);
+            }
             if part.wall.is_some() {
                 let mut cuts = Vec::new();
                 for s in src {
@@ -165,12 +216,12 @@ impl App {
                 }
                 part = walls::with_cuts(part, &piece.name, cuts);
             }
-            made.push((piece.part.tag, piece.name, part));
+            made.push((twin.filter(|k| old.ids[*k].is_some()), piece.name, part));
         }
-        let mut left: HashMap<u32, Id> = old.pieces.iter().zip(&old.ids).filter_map(|(p, i)| Some((p.part.tag, (*i)?))).collect();
+        let mut left: Vec<Option<Id>> = old.ids.clone();
         let mut added = Vec::new();
-        for (tag, name, part) in made {
-            match left.remove(&tag) {
+        for (twin, name, part) in made {
+            match twin.and_then(|k| left[k].take()) {
                 Some(k) => {
                     if let Some(p) = self.scene.part_mut(k) {
                         *p = part;
@@ -179,7 +230,7 @@ impl App {
                 None => added.push(self.scene.add(id, None, &name, Kind::Part(part))),
             }
         }
-        for k in left.into_values() {
+        for k in left.into_iter().flatten() {
             self.scene.remove(k);
         }
         self.scene.node_mut(id).recipe = Some(Rc::new(new));
@@ -237,7 +288,7 @@ impl App {
             let was = found.iter().fold(none, |b, (p, _)| grow(b, p, Quat::IDENTITY));
             let is = found.iter().fold(none, |b, (_, k)| grow(b, k, rot.inverse()));
             let k = (is.1 - is.0) / (was.1 - was.0).max(Vec3::splat(1e-3));
-            if !k.is_finite() || k.min_element() < 1e-3 {
+            if !k.is_finite() || k.min_element() < 1e-3 || (k - Vec3::ONE).abs().max_element() < 1e-3 {
                 continue;
             }
             let new = recipe.scaled(k);

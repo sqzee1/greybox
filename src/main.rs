@@ -10,6 +10,7 @@ mod art;
 mod audio;
 mod brush;
 mod camera;
+mod clock;
 mod config;
 mod csg;
 mod cuts;
@@ -21,19 +22,31 @@ mod export;
 mod feel;
 mod fx;
 mod icons;
+mod joins;
+mod import;
 mod keys;
 mod layout;
+mod lineup;
+mod materials;
+mod matgen;
+mod matui;
 mod mesh;
 mod meshops;
 mod modal;
+mod models;
+mod paint;
 mod palette;
+mod photo;
+mod pop;
 mod panels;
 mod presets;
 mod recipe;
 mod render;
+mod ruler;
 mod scene;
 mod shell;
 mod snap;
+mod solids;
 mod theme;
 mod viewport;
 mod walls;
@@ -46,16 +59,18 @@ fn main() -> eframe::Result {
     let args: Vec<String> = std::env::args().collect();
     if args.get(1).map(String::as_str) == Some("--export") {
         let (Some(input), Some(output)) = (args.get(2), args.get(3)) else {
-            eprintln!("usage: greybox --export <input.greybox | --demo> <output.fbx|glb|gltf|obj|rbxm> [scale] [--texture <roblox asset id>]");
+            eprintln!("usage: greybox --export <input.greybox | --demo> <output.fbx|glb|gltf|obj|rbxm> [scale] [--each] [--texture <roblox asset id>] [--materials]");
             std::process::exit(2);
         };
         let scale = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(1.0);
-        // The grid texture of an .rbxm: the id given here, or the one saved in the app.
+        let flag = |f: &str| args.iter().any(|a| a == f);
+        // The image for the parts of an .rbxm: the id given here, or the one saved in the app.
         let texture = match args.iter().position(|a| a == "--texture") {
             Some(i) => args.get(i + 1).cloned().unwrap_or_default(),
             None => config::Config::load().rbx_texture,
         };
-        match app::export_cli(input, output, scale, &texture) {
+        let rbx = export::Rbx { texture: &texture, materials: flag("--materials") };
+        match app::export_cli(input, output, scale, rbx, flag("--each")) {
             Ok(msg) => println!("{output}: {msg}"),
             Err(e) => {
                 eprintln!("error: {e}");

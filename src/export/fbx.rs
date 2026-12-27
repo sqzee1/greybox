@@ -1,7 +1,8 @@
-//! Binary FBX 7.4, with hierarchy, normals, UVs and per-color materials.
+//! Binary FBX 7.4, with hierarchy, normals, UVs, one material per color and
+//! the images of the materials inside the file.
 //! File unit: meters (UnitScaleFactor = 100), Y axis up.
 
-use super::{mat_name, materials, ExKind, ExNode};
+use super::{ExKind, ExMat, ExNode, Img};
 use glam::EulerRot;
 
 enum Prop {
@@ -140,8 +141,8 @@ struct Scene {
     objects: Vec<Node>,
     connections: Vec<Node>,
     next_id: i64,
-    colors: Vec<[u8; 3]>,
     mat_ids: Vec<i64>,
+    textures: usize,
     models: usize,
     geometries: usize,
 }
@@ -203,13 +204,14 @@ impl Scene {
                 let mut normals = Vec::new();
                 let mut uvs = Vec::new();
                 let mut uv_index = Vec::new();
+                let mut at = 0;
                 for f in &m.faces {
-                    let nrm = m.face_normal(f);
                     for (k, i) in f.iter().enumerate() {
                         // The last index of each polygon is marked with a bitwise complement.
                         index.push(if k + 1 == f.len() { !(*i as i32) } else { *i as i32 });
-                        normals.extend(nrm.as_dvec3().to_array());
-                        let uv = m.uv(nrm, m.verts[*i as usize]);
+                        normals.extend(m.nrms[at].as_dvec3().to_array());
+                        let uv = m.uvs[at];
+                        at += 1;
                         uv_index.push((uvs.len() / 2) as i32);
                         uvs.extend([uv.x as f64, uv.y as f64]);
                     }
@@ -273,10 +275,8 @@ impl Scene {
                     ],
                 ));
                 self.connect(geo, model);
-                if let Some(i) = self.colors.iter().position(|c| *c == m.color) {
-                    let mat = self.mat_ids[i];
-                    self.connect(mat, model);
-                }
+                let mat = self.mat_ids[m.mat];
+                self.connect(mat, model);
             }
         }
     }
@@ -341,11 +341,16 @@ fn definitions(sc: &Scene) -> Node {
             )),
         ));
     }
-    if !sc.colors.is_empty() {
-        total += sc.colors.len();
+    if sc.textures > 0 {
+        total += sc.textures * 2;
+        types.push(object_type("Texture", sc.textures, None));
+        types.push(object_type("Video", sc.textures, None));
+    }
+    if !sc.mat_ids.is_empty() {
+        total += sc.mat_ids.len();
         types.push(object_type(
             "Material",
-            sc.colors.len(),
+            sc.mat_ids.len(),
             Some((
                 "FbxSurfaceLambert",
                 vec![
@@ -369,39 +374,82 @@ fn definitions(sc: &Scene) -> Node {
     node("Definitions", vec![], ch)
 }
 
-pub fn write(nodes: &[ExNode]) -> Vec<u8> {
+pub fn write(nodes: &[ExNode], mats: &[&ExMat]) -> Vec<u8> {
     let mut sc = Scene {
         objects: Vec::new(),
         connections: Vec::new(),
         next_id: 1_000_000,
-        colors: Vec::new(),
         mat_ids: Vec::new(),
+        textures: 0,
         models: 0,
         geometries: 0,
     };
-    materials(nodes, &mut sc.colors);
-    for c in sc.colors.clone() {
+    for m in mats {
         let id = sc.id();
         sc.mat_ids.push(id);
-        let rgb = [c[0] as f64 / 255.0, c[1] as f64 / 255.0, c[2] as f64 / 255.0];
+        let shiny = m.paint.mat.is_some();
+        let mut props = vec![
+            p_vec("DiffuseColor", "Color", "", "A", m.color.map(|v| v as f64)),
+            p("DiffuseFactor", "Number", "", "A", vec![Prop::F64(1.0)]),
+            p_vec("AmbientColor", "Color", "", "A", [0.0; 3]),
+        ];
+        if shiny {
+            // Roughness and metal the way Blender reads and writes them.
+            let gloss = 1.0 - m.rough as f64;
+            props.extend([
+                p_vec("EmissiveColor", "Color", "", "A", m.glow.map(|v| v as f64)),
+                p("EmissiveFactor", "Number", "", "A", vec![Prop::F64(1.0)]),
+                p_vec("SpecularColor", "Color", "", "A", [0.8; 3]),
+                p("SpecularFactor", "Number", "", "A", vec![Prop::F64(0.25)]),
+                p("ShininessExponent", "Number", "", "A", vec![Prop::F64(gloss * gloss * 100.0)]),
+                p("ReflectionFactor", "Number", "", "A", vec![Prop::F64(m.metal as f64)]),
+                p("TransparencyFactor", "Number", "", "A", vec![Prop::F64(1.0 - m.alpha as f64)]),
+                p("Opacity", "Number", "", "A", vec![Prop::F64(m.alpha as f64)]),
+            ]);
+        }
         sc.objects.push(node(
             "Material",
-            vec![Prop::I64(id), obj_name(&mat_name(c), "Material"), s("")],
+            vec![Prop::I64(id), obj_name(&m.name, "Material"), s("")],
             vec![
                 leaf("Version", vec![Prop::I32(102)]),
-                leaf("ShadingModel", vec![s("lambert")]),
+                leaf("ShadingModel", vec![s(if shiny { "phong" } else { "lambert" })]),
                 leaf("MultiLayer", vec![Prop::I32(0)]),
-                node(
-                    "Properties70",
-                    vec![],
-                    vec![
-                        p_vec("DiffuseColor", "Color", "", "A", rgb),
-                        p("DiffuseFactor", "Number", "", "A", vec![Prop::F64(1.0)]),
-                        p_vec("AmbientColor", "Color", "", "A", [0.0; 3]),
-                    ],
-                ),
+                node("Properties70", vec![], props),
             ],
         ));
+        for (k, slot) in [(Img::Color, "DiffuseColor"), (Img::Normal, "NormalMap"), (Img::Rough, "ShininessExponent"), (Img::Metal, "ReflectionFactor"), (Img::Glow, "EmissiveColor")] {
+            let Some(data) = m.images.get(&k) else { continue };
+            let file = m.file(k);
+            let (tex, video) = (sc.id(), sc.id());
+            sc.textures += 1;
+            sc.objects.push(node(
+                "Video",
+                vec![Prop::I64(video), obj_name(&file, "Video"), s("Clip")],
+                vec![
+                    leaf("Type", vec![s("Clip")]),
+                    node("Properties70", vec![], vec![p("Path", "KString", "XRefUrl", "", vec![s(&file)])]),
+                    leaf("UseMipMap", vec![Prop::I32(0)]),
+                    leaf("Filename", vec![s(&file)]),
+                    leaf("RelativeFilename", vec![s(&file)]),
+                    leaf("Content", vec![Prop::Raw(data.clone())]),
+                ],
+            ));
+            sc.objects.push(node(
+                "Texture",
+                vec![Prop::I64(tex), obj_name(&file, "Texture"), s("")],
+                vec![
+                    leaf("Type", vec![s("TextureVideoClip")]),
+                    leaf("Version", vec![Prop::I32(202)]),
+                    leaf("TextureName", vec![obj_name(&file, "Texture")]),
+                    leaf("Media", vec![obj_name(&file, "Video")]),
+                    leaf("FileName", vec![s(&file)]),
+                    leaf("RelativeFilename", vec![s(&file)]),
+                    node("Properties70", vec![], vec![p("UVSet", "KString", "", "", vec![s("UVMap")]), p("UseMaterial", "bool", "", "", vec![Prop::I32(1)])]),
+                ],
+            ));
+            sc.connect(video, tex);
+            sc.connections.push(leaf("C", vec![s("OP"), Prop::I64(tex), Prop::I64(id), s(slot)]));
+        }
     }
     for n in nodes {
         sc.add(n, 0);

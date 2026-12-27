@@ -10,7 +10,11 @@ glam = { version = "0.30", features = ["serde"] }
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
 rfd = "0.15"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "tga", "bmp", "webp"] }
 rodio = { version = "0.23", default-features = false, features = ["playback", "vorbis", "mp3", "wav"] }
+ufbx = "0.11"
+gltf = { version = "1.4", default-features = false, features = ["import", "utils", "names", "KHR_materials_emissive_strength", "KHR_texture_transform", "KHR_materials_transmission"] }
+miniz_oxide = "0.8"
 
 [features]
 default = ["music"]
@@ -22,6 +26,7 @@ music = []
 [dev-dependencies]
 rbx_binary = "1"
 rbx_dom_weak = "3"
+rbx_reflection_database = "1"
 
 [profile.dev]
 opt-level = 1

@@ -10,6 +10,7 @@ pub enum View {
     Side,
 }
 
+#[derive(Clone)]
 pub struct Camera {
     pub view: View,
     pub pos: Vec3,

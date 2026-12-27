@@ -7,15 +7,18 @@ map you make to test its size and flow before any art goes in. Draw blocks, room
 walls, fences, stairs, doors and windows straight in the 3D view, and export to FBX,
 GLB, glTF, OBJ or RBXM (Roblox Studio).
 
-- **Quick to build with:** drag and let go to place a piece; a radial wheel, a key for
+- **Quick to build with:** drag the base, pull the height with the mouse and click; a radial wheel, a key for
   every tool, yellow lines and snapping that line things up.
 - **Doors and windows** that open the wall, stop at the depth you want or come as a
   solid piece, with flat, arched or pointed tops.
 - **Walls and fences** drawn point by point that you can bend, restyle and close later.
 - **Materials:** wood, brick, metal, glass, neon and 30 more, plus your own made from
-  colour, normal, roughness and metal images. They go along in the exports.
+  colour, normal, roughness and metal images, with any color over them. **Gradients**, too.
+- **Ruler and distances:** the selection shows how far it is from what is around it.
 - **Models from Blender and others:** drop a GLB, glTF, FBX, OBJ, BLEND or STL in, or put
   one in the place of a block, already in its size.
+- **Made for Roblox too:** the whole map in greybox as RBXM, and each model as a GLB or FBX
+  that lands in its place.
 - **Photo mode:** hides everything and takes pictures in up to 8K.
 - **A preset brush:** hold the mouse and sweep to scatter trees, rocks or anything you saved.
 - **Blender-style editing:** G, R, T, mesh editing, bevel, loop cut and knife, with a

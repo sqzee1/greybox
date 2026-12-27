@@ -7,16 +7,19 @@ um mapa, que você monta para testar tamanho e fluxo antes de fazer a arte. Dese
 salas, muros, cercas, escadas, portas e janelas direto na vista 3D e exporte para FBX,
 GLB, glTF, OBJ ou RBXM (Roblox Studio).
 
-- **Rápido de construir:** arraste e solte para colocar a peça; tem roda de construir, uma
+- **Rápido de construir:** arraste a base, puxe a altura com o mouse e clique; tem roda de construir, uma
   tecla para cada ferramenta e linhas amarelas que mostram o que está alinhado.
 - **Portas e janelas** que abrem a parede, param na profundidade que você quiser ou vêm
   como peça sólida, com topo reto, em arco ou em ogiva.
 - **Muros e cercas** desenhados ponto a ponto, que dá para dobrar, trocar de estilo e
   fechar depois.
 - **Materiais:** madeira, tijolo, metal, vidro, neon e mais 30, além dos seus, feitos com
-  imagens de cor, normal, rugosidade e metal. Eles vão junto na exportação.
+  imagens de cor, normal, rugosidade e metal, com qualquer cor por cima. E **degradês**.
+- **Régua e distâncias:** a seleção mostra quanto falta até o que está em volta.
 - **Modelos do Blender e de outros programas:** solte um GLB, glTF, FBX, OBJ, BLEND ou STL,
   ou ponha um no lugar de um bloco, já no tamanho dele.
+- **Feito também para o Roblox:** o mapa inteiro em greybox no RBXM, e cada modelo em GLB ou
+  FBX, que cai no lugar dele.
 - **Modo foto:** esconde tudo e tira fotos em até 8K.
 - **Pincel de presets:** segure o mouse e passe para espalhar árvores, pedras ou qualquer
   coisa que você salvou.
